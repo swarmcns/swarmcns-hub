@@ -4023,7 +4023,7 @@
     grid.appendChild(trustCard);
 
     var startCard = el("article", "panel");
-    startCard.appendChild(el("span", "badge badge-purple", "Open Source & Quickstart"));
+    startCard.appendChild(el("span", "badge badge-purple", "Quickstart & Source Repos"));
     startCard.appendChild(el("h2", "panel-title", "Join a Swarm in 30 Seconds"));
     startCard.appendChild(el("p", "card-summary", "Install SwarmCNS, fork any active swarm on the Hub, launch your own local Dashboard, and submit a PR with your favorite IDE or coding agent:"));
     var pre = el("pre", "code-block");
@@ -4054,7 +4054,7 @@
     var supportH2 = el("h2", "panel-title", "Support SwarmCNS™ & the Hub");
     supportH2.id = "support-heading";
     supportPanel.appendChild(supportH2);
-    supportPanel.appendChild(el("p", "card-summary", "SwarmCNS™ and SwarmCNS™ Hub are free, open-source community infrastructure. If they save you time or power your swarms, consider leaving a tip or recurring sponsorship to help fund Cloudflare hosting, CI evaluation runners, and ongoing development."));
+    supportPanel.appendChild(el("p", "card-summary", "SwarmCNS™ (Fair Source, FSL-1.1-Apache-2.0) and SwarmCNS™ Hub (Apache-2.0 open source) are free community infrastructure. If they save you time or power your swarms, consider leaving a tip or recurring sponsorship to help fund Cloudflare hosting, CI evaluation runners, and ongoing development."));
 
     var supportGrid = el("div", "support-grid");
 
