@@ -1,0 +1,199 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "swarmcns-hub",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*",
+      "/auth/*",
+      "/og/*",
+      "/u/*/badge.svg",
+      "/feed.atom",
+      "/h/*",
+      "/s/*",
+      "/@*"
+    ]
+  },
+  // Production bindings (Workers Paid $5/mo baseline for Queues + resvg-wasm headroom).
+  // Replace placeholder database_id UUIDs after running `wrangler d1 create`.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "swarmcns-hub-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "ARTIFACTS",
+      "bucket_name": "swarmcns-hub-artifacts"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "HUB_SYNC_QUEUE",
+        "queue": "swarmcns-hub-sync"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "swarmcns-hub-sync",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 3
+      }
+    ]
+  },
+  "ai": {
+    "binding": "AI"
+  },
+  "ratelimits": [
+    {
+      "name": "RATE_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 60,
+        "period": 60
+      }
+    }
+  ],
+  "triggers": {
+    "crons": ["*/15 * * * *", "0 3 * * *"]
+  },
+  "vars": {
+    "HUB_ENV": "production",
+    "HUB_ORIGIN": "https://hub.swarmcns.ai",
+    "HUB_ALLOW_PRIVATE_REPOS": "false",
+    "HUB_TURNSTILE_TEST_MODE": "false",
+    "HUB_STAGING_GATE_REQUIRED": "false"
+  },
+  "env": {
+    // Isolated Wave 3.5 Private Sim Lab staging environment.
+    "staging": {
+      "name": "swarmcns-hub-staging",
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "swarmcns-hub-db-staging",
+          "database_id": "00000000-0000-0000-0000-000000000001",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "ARTIFACTS",
+          "bucket_name": "swarmcns-hub-artifacts-staging"
+        }
+      ],
+      "queues": {
+        "producers": [
+          {
+            "binding": "HUB_SYNC_QUEUE",
+            "queue": "swarmcns-hub-sync-staging"
+          }
+        ],
+        "consumers": [
+          {
+            "queue": "swarmcns-hub-sync-staging",
+            "max_batch_size": 10,
+            "max_batch_timeout": 5,
+            "max_retries": 3
+          }
+        ]
+      },
+      "ai": {
+        "binding": "AI"
+      },
+      "ratelimits": [
+        {
+          "name": "RATE_LIMITER",
+          "namespace_id": "1002",
+          "simple": {
+            "limit": 120,
+            "period": 60
+          }
+        }
+      ],
+      "triggers": {
+        "crons": ["*/15 * * * *", "0 3 * * *"]
+      },
+      "vars": {
+        "HUB_ENV": "staging",
+        "HUB_ORIGIN": "https://staging-hub.swarmcns.ai",
+        "HUB_ALLOWED_ORGS": "swarmcns,swarmcns-arena",
+        "HUB_ALLOW_PRIVATE_REPOS": "true",
+        "HUB_TURNSTILE_TEST_MODE": "true",
+        "HUB_STAGING_GATE_REQUIRED": "true"
+      }
+    },
+    // Isolated preview environment for pre-promotion smoke verification.
+    "preview": {
+      "name": "swarmcns-hub-preview",
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "swarmcns-hub-db-preview",
+          "database_id": "00000000-0000-0000-0000-000000000002",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "ARTIFACTS",
+          "bucket_name": "swarmcns-hub-artifacts-preview"
+        }
+      ],
+      "queues": {
+        "producers": [
+          {
+            "binding": "HUB_SYNC_QUEUE",
+            "queue": "swarmcns-hub-sync-preview"
+          }
+        ],
+        "consumers": [
+          {
+            "queue": "swarmcns-hub-sync-preview",
+            "max_batch_size": 10,
+            "max_batch_timeout": 5,
+            "max_retries": 3
+          }
+        ]
+      },
+      "ai": {
+        "binding": "AI"
+      },
+      "ratelimits": [
+        {
+          "name": "RATE_LIMITER",
+          "namespace_id": "1003",
+          "simple": {
+            "limit": 120,
+            "period": 60
+          }
+        }
+      ],
+      "triggers": {
+        "crons": []
+      },
+      "vars": {
+        "HUB_ENV": "preview",
+        "HUB_ORIGIN": "https://preview-hub.swarmcns.ai",
+        "HUB_ALLOW_PRIVATE_REPOS": "false",
+        "HUB_TURNSTILE_TEST_MODE": "true",
+        "HUB_STAGING_GATE_REQUIRED": "false"
+      }
+    }
+  }
+}

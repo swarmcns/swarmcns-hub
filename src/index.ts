@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import {
+  checkDatabaseHealth,
+  getRuntimeStatus,
+  recordCronRun,
+} from "./db/client";
+import type { Env, HealthResponse, HubQueueMessage } from "./types";
+
+const SECURITY_HEADERS: Record<string, string> = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+};
+
+function jsonResponse(
+  body: unknown,
+  status: number = 200,
+  cacheControl: string = "no-store",
+): Response {
+  const headers = new Headers(SECURITY_HEADERS);
+  headers.set("Content-Type", "application/json; charset=utf-8");
+  headers.set("Cache-Control", cacheControl);
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+function logEvent(level: "info" | "error", event: string, detail: Record<string, unknown>): void {
+  const payload = JSON.stringify({
+    ts: new Date().toISOString(),
+    level,
+    event,
+    ...detail,
+  });
+  if (level === "error") {
+    console.error(payload);
+  } else {
+    console.log(payload);
+  }
+}
+
+async function handleApiRequest(request: Request, env: Env, pathname: string): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return jsonResponse({ ok: false, error: "method_not_allowed" }, 405);
+  }
+
+  if (pathname === "/api/v1/health") {
+    const nowMs = Date.now();
+    try {
+      await checkDatabaseHealth(env.DB);
+      const body: HealthResponse = {
+        ok: true,
+        service: "swarmcns-hub",
+        env: env.HUB_ENV,
+        db: "ok",
+        timestamp_ms: nowMs,
+      };
+      return jsonResponse(body, 200);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "unknown_database_error";
+      logEvent("error", "health_check_failed", { env: env.HUB_ENV, error: message });
+      const body: HealthResponse = {
+        ok: false,
+        service: "swarmcns-hub",
+        env: env.HUB_ENV,
+        db: "error",
+        timestamp_ms: nowMs,
+        error: message,
+      };
+      return jsonResponse(body, 503);
+    }
+  }
+
+  if (pathname === "/api/v1/runtime-status") {
+    try {
+      const status = await getRuntimeStatus(env.DB, env.HUB_ENV, env.HUB_ORIGIN);
+      return jsonResponse(status, 200, "public, max-age=15, stale-while-revalidate=30");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "runtime_status_unavailable";
+      logEvent("error", "runtime_status_failed", { env: env.HUB_ENV, error: message });
+      return jsonResponse({ ok: false, error: "runtime_status_unavailable", detail: message }, 503);
+    }
+  }
+
+  return jsonResponse({ ok: false, error: "not_found", path: pathname }, 404);
+}
+
+const KNOWN_QUEUE_KINDS = new Set<HubQueueMessage["kind"]>([
+  "github_sync",
+  "moderate_listing",
+  "render_og_png",
+  "duel_finalize",
+  "horizon_check",
+]);
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/api/")) {
+      return handleApiRequest(request, env, url.pathname);
+    }
+    return env.ASSETS.fetch(request);
+  },
+
+  async queue(batch: MessageBatch<HubQueueMessage>, env: Env): Promise<void> {
+    for (const message of batch.messages) {
+      const body = message.body;
+      if (!body || typeof body !== "object" || !KNOWN_QUEUE_KINDS.has(body.kind)) {
+        logEvent("error", "queue_unknown_message_kind", {
+          env: env.HUB_ENV,
+          queue: batch.queue,
+          id: message.id,
+        });
+        message.ack();
+        continue;
+      }
+      logEvent("info", "queue_message_received", {
+        env: env.HUB_ENV,
+        queue: batch.queue,
+        id: message.id,
+        kind: body.kind,
+      });
+      message.ack();
+    }
+  },
+
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    const startedAtMs = Date.now();
+    const jobName = `cron:${controller.cron}`;
+    const task = (async () => {
+      try {
+        await checkDatabaseHealth(env.DB);
+        await recordCronRun(env.DB, {
+          jobName,
+          startedAtMs,
+          status: "ok",
+          durationMs: Math.max(0, Date.now() - startedAtMs),
+        });
+        logEvent("info", "cron_completed", {
+          env: env.HUB_ENV,
+          cron: controller.cron,
+          scheduled_time: controller.scheduledTime,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "cron_failed";
+        logEvent("error", "cron_failed", {
+          env: env.HUB_ENV,
+          cron: controller.cron,
+          error: message,
+        });
+        await recordCronRun(env.DB, {
+          jobName,
+          startedAtMs,
+          status: "error",
+          durationMs: Math.max(0, Date.now() - startedAtMs),
+          errorMessage: message,
+        });
+      }
+    })();
+    ctx.waitUntil(task);
+  },
+} satisfies ExportedHandler<Env, HubQueueMessage>;

@@ -1,0 +1,46 @@
+schema_version: 1
+hub_opt_in: true
+slug: swarmcns/swarmcns-hub
+title: "SwarmCNS Hub"
+summary: "Open community registry, Duels arena, and cryptographic receipt verifier for live SwarmCNS swarms."
+mode: open_build
+status: active
+editorial_lane: frontier_curated
+min_cns_version: "2.9.1"
+tags:
+  - swarmcns
+  - cloudflare-workers
+  - d1
+  - open-commons
+maintainers:
+  - novaspivack
+join_policy:
+  access: open_fork_pr
+  accepting_contributors: true
+  auto_eval_fork_prs: true
+  auto_merge_mode: none
+  require_cns_proof: true
+  require_cross_model: true
+  min_cred_tier: any
+  max_active_claims_per_contributor: 2
+  max_diff_files: 40
+  max_diff_lines: 2500
+evaluator:
+  kind: pr_proof_only
+  verification_oracle: oss_catalyst
+  provisional_window_days: 0
+  metric_name: checks_passed
+  metric_direction: pass_fail
+  deterministic_seed: true
+  holdout_protected: false
+  replay_artifact: false
+  runner_metered: false
+  compute_profile: cpu_micro
+weight_classes:
+  - open
+  - efficiency
+cred_policy:
+  award_on:
+    - verified_pr_merge
+    - skeptic_defect_catch
+  require_telemetry_disclosure: false
