@@ -336,4 +336,72 @@ describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
     expect(appJsText).toContain("mountTurnstileWidget");
     expect(appJsText).toContain("getTurnstileSubmissionToken");
   });
+
+  it("wires S3-09 multi-leaderboard boards, public /status page, and Owner /admin dashboard with zero placeholders", () => {
+    const htmlText = fs.readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8");
+    expect(htmlText).toContain('href="/status" data-nav="/status"');
+    expect(htmlText).toContain(">Status</a>");
+    expect(htmlText).toContain(">Health JSON</a>");
+    expect(htmlText).toContain(">Runtime JSON</a>");
+
+    const cssText = fs.readFileSync(path.join(PUBLIC_DIR, "styles.css"), "utf8");
+    expect(cssText).toContain(".board-switcher");
+    expect(cssText).toContain(".domain-banner");
+    expect(cssText).toContain(".status-grid-7");
+    expect(cssText).toContain(".flag-grid");
+    expect(cssText).toContain(".admin-quad-grid");
+    expect(cssText).toContain(".inline-admin-link");
+
+    const appJsText = fs.readFileSync(path.join(PUBLIC_DIR, "app.js"), "utf8");
+
+    // Multi-leaderboard boards (global, 5 domains, swarm, rigs)
+    expect(appJsText).toContain('id: "global", label: "Global Overall"');
+    expect(appJsText).toContain('domain: "duels"');
+    expect(appJsText).toContain('domain: "lean4"');
+    expect(appJsText).toContain('domain: "oss_catalyst"');
+    expect(appJsText).toContain('domain: "bug_hunts"');
+    expect(appJsText).toContain('domain: "empirical"');
+    expect(appJsText).toContain('id: "swarm", label: "By Challenge"');
+    expect(appJsText).toContain('id: "rigs", label: "Verified Rigs"');
+    expect(appJsText).toContain('board: "swarm"');
+    expect(appJsText).toContain('q.set("board", "rigs")');
+    expect(appJsText).toContain("/api/v1/leaderboards?board=rigs");
+
+    // Public /status route, cmd-K entry, and all 8 system_flags
+    expect(appJsText).toContain('pathname === "/status"');
+    expect(appJsText).toContain("renderStatusScreen");
+    expect(appJsText).toContain('"/api/v1/status"');
+    expect(appJsText).toContain("System Status (/status)");
+    [
+      "broadcast_mode",
+      "read_only_mode",
+      "registrations_paused",
+      "voting_paused",
+      "auto_merge_paused",
+      "broadcast_paused",
+      "ai_moderation_paused",
+      "auto_rotation_paused",
+    ].forEach((flag) => {
+      expect(appJsText).toContain(flag);
+    });
+    expect(appJsText).toContain("Scheduled Cron Liveness");
+
+    // Owner/Steward /admin route, gating, pulse, kill-switches, and broadcast approvals
+    expect(appJsText).toContain('pathname === "/admin"');
+    expect(appJsText).toContain("renderAdminScreen");
+    expect(appJsText).toContain("state.user.is_admin === true");
+    expect(appJsText).toContain('navLink("/admin", "Admin"');
+    expect(appJsText).toContain("Owner / Steward Access Required");
+    expect(appJsText).toContain('"/api/v1/admin/pulse"');
+    expect(appJsText).toContain('"/api/v1/admin/escalations?limit=25"');
+    expect(appJsText).toContain('"/api/v1/admin/flags/"');
+    expect(appJsText).toContain('"/api/v1/admin/broadcasts/"');
+    expect(appJsText).toContain('"/decision"');
+
+    // Zero inline HTML sinks, inline styles, or placeholder strings
+    expect(appJsText).not.toContain("TODO");
+    expect(appJsText).not.toContain("lorem ipsum");
+    expect(appJsText).not.toMatch(/\.innerHTML\s*=|\.outerHTML\s*=|document\.write\s*\(|insertAdjacentHTML\s*\(|setAttribute\(\s*["']style["']/);
+    expect(appJsText).not.toMatch(/\.style\./);
+  });
 });

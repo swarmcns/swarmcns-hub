@@ -88,6 +88,78 @@
     { id: "repro_failure", label: "Reproducibility Failure (Class A · Machine-Verifiable)" }
   ];
 
+  var LEADERBOARD_BOARDS = [
+    { id: "global", label: "Global Overall", type: "global" },
+    {
+      id: "duels",
+      label: "Duels & Bot Arena",
+      type: "domain",
+      domain: "duels",
+      desc: "Head-to-head Duelist & Bot Arena Cred aggregated strictly from settled ranked ledger entries on Duel challenges."
+    },
+    {
+      id: "lean4",
+      label: "Formal Proofs (Lean 4)",
+      type: "domain",
+      domain: "lean4",
+      desc: "Kernel-checked Lean 4 formal proofs verified against locked theorem statements with disallowed-axiom screening."
+    },
+    {
+      id: "oss_catalyst",
+      label: "OSS & Catalyst",
+      type: "domain",
+      domain: "oss_catalyst",
+      desc: "Verified pull requests and contributions across open-source Open Build and Catalyst swarms."
+    },
+    {
+      id: "bug_hunts",
+      label: "Bug Hunts & Skeptics",
+      type: "domain",
+      domain: "bug_hunts",
+      desc: "Skeptic catches, counterexamples, reproducibility failures, and verified bug-hunt findings."
+    },
+    {
+      id: "empirical",
+      label: "Empirical Research",
+      type: "domain",
+      domain: "empirical",
+      desc: "Reproducible blind-reseed empirical research results with verified evaluation receipts."
+    },
+    { id: "swarm", label: "By Challenge", type: "swarm" },
+    { id: "rigs", label: "Verified Rigs", type: "rigs" }
+  ];
+
+  var PUBLIC_STATUS_CARDS = [
+    { id: "active", label: "Active" },
+    { id: "provisional", label: "Provisional" },
+    { id: "proposed", label: "Proposed" },
+    { id: "needs_host", label: "Needs Host" },
+    { id: "judging", label: "Judging" },
+    { id: "completed", label: "Completed" },
+    { id: "resolved_externally", label: "Solved Elsewhere" }
+  ];
+
+  var SYSTEM_FLAG_META = [
+    { key: "broadcast_mode", label: "Broadcast Mode", desc: "Approval mode for outbound syndication queue.", type: "mode" },
+    { key: "read_only_mode", label: "Read-Only Mode", desc: "Blocks all mutating public submissions and votes.", type: "bool" },
+    { key: "registrations_paused", label: "Registrations Paused", desc: "Pauses new swarm registrations and repo proposals.", type: "bool" },
+    { key: "voting_paused", label: "Voting Paused", desc: "Pauses community upvote and pairwise jury mutations.", type: "bool" },
+    { key: "auto_merge_paused", label: "Auto-Merge Paused", desc: "Stops automated PR merge decisions across swarms.", type: "bool" },
+    { key: "broadcast_paused", label: "Broadcast Paused", desc: "Halts outbound highlight syndication leasing.", type: "bool" },
+    { key: "ai_moderation_paused", label: "AI Moderation Paused", desc: "Pauses automated Layer B policy classification.", type: "bool" },
+    { key: "auto_rotation_paused", label: "Auto-Rotation Paused", desc: "Pauses scheduled biweekly Duel rotations.", type: "bool" }
+  ];
+
+  var ADMIN_BOOL_FLAGS = [
+    "read_only_mode",
+    "registrations_paused",
+    "voting_paused",
+    "auto_merge_paused",
+    "broadcast_paused",
+    "ai_moderation_paused",
+    "auto_rotation_paused"
+  ];
+
   var BOUNTY_DISCLAIMER =
     "Non-custodial sponsorship: SwarmCNS™ Hub never holds funds, escrow, crypto keys, or tax/KYC data. Payouts occur directly on the sponsor's external rail.";
 
@@ -217,6 +289,27 @@
     } catch (_err) {
       return "—";
     }
+  }
+
+  function formatTimestamp(ms) {
+    if (!ms || !Number.isFinite(Number(ms))) return "—";
+    try {
+      return new Date(Number(ms)).toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit"
+      });
+    } catch (_err) {
+      return "—";
+    }
+  }
+
+  function formatDurationMs(ms) {
+    if (ms === null || ms === undefined || !Number.isFinite(Number(ms)) || Number(ms) < 0) return "—";
+    var n = Number(ms);
+    if (n < 1000) return Math.round(n) + " ms";
+    return (n / 1000).toFixed(2) + " s";
   }
 
   function showAlert(msg, kind) {
@@ -366,6 +459,11 @@
     chip.appendChild(el("span", "", "@" + state.user.handle));
     authSlotEl.appendChild(chip);
 
+    if (state.user.is_admin === true) {
+      var adminLink = navLink("/admin", "Admin", "btn-outline btn-sm inline-admin-link");
+      authSlotEl.appendChild(adminLink);
+    }
+
     var logoutBtn = el("button", "btn-ghost btn-sm", "Sign out");
     logoutBtn.type = "button";
     logoutBtn.addEventListener("click", function () {
@@ -374,6 +472,7 @@
           state.user = null;
           state.csrfToken = "";
           renderAuthSlot();
+          if (window.location.pathname === "/admin") routeCurrentUrl();
           showAlert("Signed out.", "ok");
         } else {
           var errCode = (res.data && (res.data.message || res.data.error)) || "";
@@ -550,6 +649,7 @@
   }
 
   function loadAuthState() {
+    var prevAdmin = Boolean(state.user && state.user.is_admin === true);
     return apiRequest("GET", "/auth/me").then(function (res) {
       if (res.ok && res.data && res.data.authenticated && res.data.user) {
         state.user = res.data.user;
@@ -559,6 +659,10 @@
         state.csrfToken = "";
       }
       renderAuthSlot();
+      var nowAdmin = Boolean(state.user && state.user.is_admin === true);
+      if (window.location.pathname === "/admin" && prevAdmin !== nowAdmin) {
+        routeCurrentUrl();
+      }
     }).catch(function () {
       state.user = null;
       state.csrfToken = "";
@@ -579,6 +683,12 @@
         (target === "/leaderboard" && (pathname === "/leaderboard" || pathname.startsWith("/@"))) ||
         (target === "/propose" && pathname === "/propose");
       if (active) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    });
+    var footerLinks = document.querySelectorAll(".footer-links a[data-nav]");
+    footerLinks.forEach(function (link) {
+      var target = link.getAttribute("data-nav");
+      if (target === pathname) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     });
   }
@@ -620,6 +730,10 @@
       renderHighlightDetailScreen(hlId, version);
     } else if (pathname === "/leaderboard") {
       renderLeaderboardScreen(params, version);
+    } else if (pathname === "/status") {
+      renderStatusScreen(version);
+    } else if (pathname === "/admin") {
+      renderAdminScreen(version);
     } else if (pathname.startsWith("/@")) {
       var handle = decodeURIComponent(pathname.slice(2).replace(/\/+$/, ""));
       renderProfileScreen(handle, version);
@@ -1946,74 +2060,151 @@
     });
   }
 
-  /* ── Screen 5: Leaderboard (/leaderboard) & Profile (/@handle) ───────── */
+  /* ── Screen 5: Multi-Leaderboard (/leaderboard) & Profile (/@handle) ── */
+
+  function findLeaderboardBoard(id) {
+    for (var i = 0; i < LEADERBOARD_BOARDS.length; i += 1) {
+      if (LEADERBOARD_BOARDS[i].id === id) return LEADERBOARD_BOARDS[i];
+    }
+    return LEADERBOARD_BOARDS[0];
+  }
+
+  function renderRigBadgeCell(badges) {
+    var td = el("td");
+    var row = el("div", "badge-row");
+    var list = Array.isArray(badges) ? badges.slice(0, 3) : [];
+    list.forEach(function (rb) { row.appendChild(badge(rb)); });
+    if (list.length === 0) row.appendChild(el("span", "muted-text", "—"));
+    td.appendChild(row);
+    return td;
+  }
 
   function renderLeaderboardScreen(params, version) {
     clearNode(mainEl);
     var head = el("div", "section-head");
     var left = el("div", "");
-    left.appendChild(el("h1", "detail-title", "Player Leaderboard"));
-    left.appendChild(el("p", "section-sub", "4-axis Cred minted solely from GitHub OIDC-verified work. Community-tier Cred lives in a separate bucket."));
+    left.appendChild(el("h1", "detail-title", "Leaderboards"));
+    left.appendChild(el("p", "section-sub", "Verified rankings across global Cred, domains, individual challenges, and attested rigs."));
     head.appendChild(left);
     mainEl.appendChild(head);
 
+    var requestedBoard = (params.get("board") || "").trim().toLowerCase();
+    var requestedDomain = (params.get("domain") || "").trim().toLowerCase();
+    var requestedSwarm = (params.get("swarm") || "").trim();
+    var initialBoardId = "global";
+    if (requestedBoard === "rigs") {
+      initialBoardId = "rigs";
+    } else if (requestedBoard === "swarm" || requestedSwarm) {
+      initialBoardId = "swarm";
+    } else if (requestedDomain) {
+      var matchedDomain = LEADERBOARD_BOARDS.find(function (b) { return b.type === "domain" && b.domain === requestedDomain; });
+      if (matchedDomain) initialBoardId = matchedDomain.id;
+    }
+
     var filters = {
+      board: initialBoardId,
       axis: params.get("axis") || "overall",
       window: params.get("window") || "season0",
-      weightClass: params.get("weight_class") || ""
+      weightClass: params.get("weight_class") || "",
+      swarm: requestedSwarm
     };
 
-    var bar = el("div", "filter-row mb-2");
-    var axisStrip = el("div", "tab-strip");
-    var axisBtns = [];
-    ["overall", "duelist", "builder", "skeptic", "host"].forEach(function (ax) {
-      var label = ax.charAt(0).toUpperCase() + ax.slice(1);
-      var b = el("button", "tab-btn", label);
-      b.type = "button";
-      b.setAttribute("aria-pressed", String(filters.axis === ax));
-      b.addEventListener("click", function () {
-        filters.axis = ax;
-        axisBtns.forEach(function (ab) { ab.el.setAttribute("aria-pressed", String(ab.id === ax)); });
-        loadLb();
+    var boardStrip = el("div", "tab-strip board-switcher");
+    boardStrip.setAttribute("role", "tablist");
+    boardStrip.setAttribute("aria-label", "Leaderboard views");
+    var boardBtns = [];
+
+    LEADERBOARD_BOARDS.forEach(function (bd) {
+      var btn = el("button", "tab-btn", bd.label);
+      btn.type = "button";
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-pressed", String(filters.board === bd.id));
+      btn.setAttribute("aria-selected", String(filters.board === bd.id));
+      btn.addEventListener("click", function () {
+        filters.board = bd.id;
+        if (bd.type !== "global" && bd.id !== "duels" && bd.type !== "swarm") {
+          filters.weightClass = "";
+        }
+        syncBoardButtons();
+        renderControlsAndLoad();
       });
-      axisBtns.push({ id: ax, el: b });
-      axisStrip.appendChild(b);
+      boardBtns.push({ id: bd.id, el: btn });
+      boardStrip.appendChild(btn);
     });
-    bar.appendChild(axisStrip);
+    mainEl.appendChild(boardStrip);
 
-    var winSel = el("select", "select-control");
-    [["season0", "Season 0"], ["all", "All-Time"]].forEach(function (p) {
-      var o = el("option", "", p[1]);
-      o.value = p[0];
-      if (filters.window === p[0]) o.selected = true;
-      winSel.appendChild(o);
-    });
-    winSel.addEventListener("change", function () { filters.window = winSel.value; loadLb(); });
-    bar.appendChild(winSel);
+    var bannerHost = el("div", "");
+    mainEl.appendChild(bannerHost);
 
-    var wcSel = el("select", "select-control");
-    [["", "All Weight Classes"], ["open", "Open"], ["efficiency", "Efficiency"], ["local_open_weight", "Local / Open-Weight"], ["bot_bracket", "Bot Brackets"]].forEach(function (p) {
-      var o = el("option", "", p[1]);
-      o.value = p[0];
-      if (filters.weightClass === p[0]) o.selected = true;
-      wcSel.appendChild(o);
-    });
-    wcSel.addEventListener("change", function () { filters.weightClass = wcSel.value; loadLb(); });
-    bar.appendChild(wcSel);
-    mainEl.appendChild(bar);
+    var controlsHost = el("div", "filter-row mb-2");
+    mainEl.appendChild(controlsHost);
 
     var host = el("div", "");
     mainEl.appendChild(host);
 
-    function loadLb() {
-      var q = new URLSearchParams({ axis: filters.axis, window: filters.window, limit: "50" });
+    var swarmsSelectList = null;
+    var reqSeq = 0;
+
+    function syncBoardButtons() {
+      boardBtns.forEach(function (item) {
+        var active = filters.board === item.id;
+        item.el.setAttribute("aria-pressed", String(active));
+        item.el.setAttribute("aria-selected", String(active));
+      });
+    }
+
+    function syncLeaderboardUrl() {
+      var bd = findLeaderboardBoard(filters.board);
+      var q = new URLSearchParams();
+      if (bd.type === "global") {
+        q.set("board", "global");
+        if (filters.axis && filters.axis !== "overall") q.set("axis", filters.axis);
+        if (filters.window && filters.window !== "season0") q.set("window", filters.window);
+        if (filters.weightClass) q.set("weight_class", filters.weightClass);
+      } else if (bd.type === "domain") {
+        q.set("domain", bd.domain);
+        if (bd.id === "duels" && filters.weightClass) q.set("weight_class", filters.weightClass);
+      } else if (bd.type === "swarm") {
+        q.set("board", "swarm");
+        if (filters.swarm) q.set("swarm", filters.swarm);
+        if (filters.weightClass) q.set("weight_class", filters.weightClass);
+      } else if (bd.type === "rigs") {
+        q.set("board", "rigs");
+      }
+      var qs = q.toString();
+      window.history.replaceState({}, "", qs ? "/leaderboard?" + qs : "/leaderboard");
+    }
+
+    function makeWeightClassSelect(onChange) {
+      var wcSel = el("select", "select-control");
+      wcSel.setAttribute("aria-label", "Weight class");
+      [["", "All Weight Classes"], ["open", "Open"], ["efficiency", "Efficiency ($/solve)"], ["local_open_weight", "Local / Open-Weight"], ["bot_bracket", "Bot Brackets"]].forEach(function (p) {
+        var o = el("option", "", p[1]);
+        o.value = p[0];
+        if (filters.weightClass === p[0]) o.selected = true;
+        wcSel.appendChild(o);
+      });
+      wcSel.addEventListener("change", function () {
+        filters.weightClass = wcSel.value;
+        onChange();
+      });
+      return wcSel;
+    }
+
+    function loadGlobalBoard(mySeq) {
+      var q = new URLSearchParams({
+        board: "global",
+        axis: filters.axis,
+        window: filters.window,
+        limit: "50"
+      });
       if (filters.weightClass) q.set("weight_class", filters.weightClass);
-      window.history.replaceState({}, "", "/leaderboard?" + q.toString());
+
       clearNode(host);
       host.appendChild(el("p", "muted-text", "Loading leaderboard…"));
 
       apiRequest("GET", "/api/v1/leaderboards?" + q.toString()).then(function (res) {
-        if (state.routeVersion !== version) return;
+        if (state.routeVersion !== version || reqSeq !== mySeq) return;
         clearNode(host);
         if (!res.ok || !res.data || !res.data.ok) {
           host.appendChild(el("div", "callout-danger", "Failed to load leaderboard (HTTP " + res.status + ")."));
@@ -2046,23 +2237,887 @@
           tr.appendChild(el("td", "num", String(e.skeptic_cred)));
           tr.appendChild(el("td", "num", String(e.host_cred)));
           tr.appendChild(el("td", "num muted-text", String(e.community_cred)));
-          var rTd = el("td");
-          var rRow = el("div", "badge-row");
-          (Array.isArray(e.rig_badges) ? e.rig_badges.slice(0, 3) : []).forEach(function (rb) { rRow.appendChild(badge(rb)); });
-          rTd.appendChild(rRow);
-          tr.appendChild(rTd);
+          tr.appendChild(renderRigBadgeCell(e.rig_badges));
           tb.appendChild(tr);
         });
         tbl.appendChild(tb);
         wrap.appendChild(tbl);
         host.appendChild(wrap);
       }).catch(function (err) {
-        if (state.routeVersion !== version) return;
+        if (state.routeVersion !== version || reqSeq !== mySeq) return;
         showAlert(err.message, "error");
       });
     }
 
-    loadLb();
+    function loadDomainBoard(bd, mySeq) {
+      var q = new URLSearchParams({
+        board: "domain",
+        domain: bd.domain,
+        limit: "50"
+      });
+      if (bd.id === "duels" && filters.weightClass) {
+        q.set("weight_class", filters.weightClass);
+      }
+
+      clearNode(host);
+      host.appendChild(el("p", "muted-text", "Loading " + bd.label + " standings…"));
+
+      apiRequest("GET", "/api/v1/leaderboards?" + q.toString()).then(function (res) {
+        if (state.routeVersion !== version || reqSeq !== mySeq) return;
+        clearNode(host);
+        if (!res.ok || !res.data || !res.data.ok) {
+          host.appendChild(el("div", "callout-danger", "Failed to load domain leaderboard (HTTP " + res.status + ")."));
+          return;
+        }
+        var entries = Array.isArray(res.data.entries) ? res.data.entries : [];
+        if (entries.length === 0) {
+          host.appendChild(el("div", "empty-state", "No settled ranked entries in " + bd.label + " yet."));
+          return;
+        }
+        var wrap = el("div", "table-wrap");
+        var tbl = el("table", "data-table");
+        var th = el("thead");
+        var hr = el("tr");
+        ["Rank", "@handle", "Domain Cred", "Verified Solves", "Overall Ranked", "Attested Rigs"].forEach(function (c) {
+          hr.appendChild(el("th", "", c));
+        });
+        th.appendChild(hr);
+        tbl.appendChild(th);
+        var tb = el("tbody");
+        entries.forEach(function (e) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "num", "#" + e.rank));
+          var hTd = el("td");
+          hTd.appendChild(navLink("/@" + encodeURIComponent(e.handle), "@" + e.handle));
+          tr.appendChild(hTd);
+          tr.appendChild(el("td", "num", String(e.score)));
+          tr.appendChild(el("td", "num", String(e.verified_count !== undefined ? e.verified_count : 0)));
+          tr.appendChild(el("td", "num", String(e.total_cred)));
+          tr.appendChild(renderRigBadgeCell(e.rig_badges));
+          tb.appendChild(tr);
+        });
+        tbl.appendChild(tb);
+        wrap.appendChild(tbl);
+        host.appendChild(wrap);
+      }).catch(function (err) {
+        if (state.routeVersion !== version || reqSeq !== mySeq) return;
+        showAlert(err.message, "error");
+      });
+    }
+
+    function loadSwarmStandings(mySeq) {
+      clearNode(host);
+      if (!filters.swarm) {
+        host.appendChild(el("div", "empty-state", "Choose a challenge above to view native standings."));
+        return;
+      }
+      host.appendChild(el("p", "muted-text", "Loading standings for " + filters.swarm + "…"));
+      var q = new URLSearchParams({ board: "swarm", swarm: filters.swarm, limit: "50" });
+      if (filters.weightClass) q.set("weight_class", filters.weightClass);
+
+      apiRequest("GET", "/api/v1/leaderboards?" + q.toString()).then(function (res) {
+        if (state.routeVersion !== version || reqSeq !== mySeq) return;
+        clearNode(host);
+        if (!res.ok || !res.data || !res.data.ok) {
+          host.appendChild(el("div", "callout-danger", "Failed to load challenge standings (HTTP " + res.status + ")."));
+          return;
+        }
+        var sw = res.data.swarm || {};
+        var entries = Array.isArray(res.data.entries) ? res.data.entries : [];
+
+        var swHead = el("div", "swarm-standings-head panel");
+        var swInfo = el("div", "");
+        swInfo.appendChild(el("strong", "", sw.title || filters.swarm));
+        var metaRow = el("div", "badge-row mt-1");
+        if (sw.mode) metaRow.appendChild(badge(MODE_LABELS[sw.mode] || sw.mode, sw.mode === "duel" ? "coral" : "claimed"));
+        if (sw.verification_oracle) metaRow.appendChild(badge(ORACLE_LABELS[sw.verification_oracle] || sw.verification_oracle, sw.verification_oracle === "lean4_kernel" ? "purple" : ""));
+        if (sw.metric_direction) metaRow.appendChild(badge("Direction: " + sw.metric_direction));
+        swInfo.appendChild(metaRow);
+        swHead.appendChild(swInfo);
+        if (sw.slug) {
+          swHead.appendChild(navLink("/s/" + encodeURIComponent(sw.slug), "Open Challenge →", "btn-outline btn-sm"));
+        }
+        host.appendChild(swHead);
+
+        if (entries.length === 0) {
+          host.appendChild(el("div", "empty-state", "No verified submissions recorded for this challenge yet."));
+          return;
+        }
+        var wrap = el("div", "table-wrap");
+        var tbl = el("table", "data-table");
+        var th = el("thead");
+        var hr = el("tr");
+        ["Rank", "@handle", sw.metric_name || "Metric", "Cost $/solve", "PR / Commit", "Bracket", "Action"].forEach(function (c) {
+          hr.appendChild(el("th", "", c));
+        });
+        th.appendChild(hr);
+        tbl.appendChild(th);
+        var tb = el("tbody");
+        entries.forEach(function (e) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "num", "#" + e.rank));
+          var hTd = el("td");
+          var hWrap = el("div", "badge-row");
+          hWrap.appendChild(navLink("/@" + encodeURIComponent(e.handle), "@" + e.handle));
+          if (e.is_par_bot) hWrap.appendChild(badge("Par Bot", "purple"));
+          hTd.appendChild(hWrap);
+          tr.appendChild(hTd);
+          tr.appendChild(el("td", "num", e.primary_metric_value !== null && e.primary_metric_value !== undefined ? String(e.primary_metric_value) : "—"));
+          tr.appendChild(el("td", "num", formatUsdMicros(e.verified_cost_usd_micros)));
+          var prText = (e.pr_number ? "#" + e.pr_number + " · " : "") + shortSha(e.commit_sha);
+          tr.appendChild(el("td", "mono", prText));
+          tr.appendChild(el("td", "", WEIGHT_LABELS[e.weight_class] || e.weight_class || "—"));
+          var acTd = el("td");
+          var targetSlug = sw.slug || filters.swarm;
+          acTd.appendChild(navLink(
+            "/s/" + encodeURIComponent(targetSlug),
+            e.replay_r2_key ? "Replay" : "Inspect",
+            e.replay_r2_key ? "btn-primary btn-sm" : "btn-outline btn-sm"
+          ));
+          tr.appendChild(acTd);
+          tb.appendChild(tr);
+        });
+        tbl.appendChild(tb);
+        wrap.appendChild(tbl);
+        host.appendChild(wrap);
+      }).catch(function (err) {
+        if (state.routeVersion !== version || reqSeq !== mySeq) return;
+        showAlert(err.message, "error");
+      });
+    }
+
+    function loadRigsBoard(mySeq) {
+      clearNode(host);
+      host.appendChild(el("p", "muted-text", "Loading verified rigs leaderboard…"));
+      apiRequest("GET", "/api/v1/leaderboards?board=rigs&limit=50").then(function (res) {
+        if (state.routeVersion !== version || reqSeq !== mySeq) return;
+        clearNode(host);
+        if (!res.ok || !res.data || !res.data.ok) {
+          host.appendChild(el("div", "callout-danger", "Failed to load rigs leaderboard (HTTP " + res.status + ")."));
+          return;
+        }
+        var entries = Array.isArray(res.data.entries) ? res.data.entries : [];
+        if (entries.length === 0) {
+          host.appendChild(el("div", "empty-state", "No OIDC-verified rig receipts recorded yet."));
+          return;
+        }
+        var wrap = el("div", "table-wrap");
+        var tbl = el("table", "data-table");
+        var th = el("thead");
+        var hr = el("tr");
+        ["Rank", "Attested Rig", "Verified Solves", "Unique Contributors", "Median $/solve", "Top Modes"].forEach(function (c) {
+          hr.appendChild(el("th", "", c));
+        });
+        th.appendChild(hr);
+        tbl.appendChild(th);
+        var tb = el("tbody");
+        entries.forEach(function (e) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "num", "#" + e.rank));
+          var rigTd = el("td");
+          rigTd.appendChild(badge(e.rig, "ok"));
+          tr.appendChild(rigTd);
+          tr.appendChild(el("td", "num", String(e.verified_solves)));
+          tr.appendChild(el("td", "num", String(e.unique_users)));
+          tr.appendChild(el("td", "num", formatUsdMicros(e.median_cost_usd_micros)));
+          var modesTd = el("td");
+          var mRow = el("div", "badge-row");
+          (Array.isArray(e.modes) ? e.modes.slice(0, 4) : []).forEach(function (m) {
+            mRow.appendChild(badge(MODE_LABELS[m] || m));
+          });
+          if (mRow.childNodes.length === 0) mRow.appendChild(el("span", "muted-text", "—"));
+          modesTd.appendChild(mRow);
+          tr.appendChild(modesTd);
+          tb.appendChild(tr);
+        });
+        tbl.appendChild(tb);
+        wrap.appendChild(tbl);
+        host.appendChild(wrap);
+      }).catch(function (err) {
+        if (state.routeVersion !== version || reqSeq !== mySeq) return;
+        showAlert(err.message, "error");
+      });
+    }
+
+    function renderControlsAndLoad() {
+      reqSeq += 1;
+      var mySeq = reqSeq;
+      var bd = findLeaderboardBoard(filters.board);
+      clearNode(bannerHost);
+      clearNode(controlsHost);
+      syncLeaderboardUrl();
+
+      if (bd.type === "global") {
+        controlsHost.hidden = false;
+        var axisStrip = el("div", "tab-strip");
+        var axisBtns = [];
+        ["overall", "duelist", "builder", "skeptic", "host"].forEach(function (ax) {
+          var label = ax.charAt(0).toUpperCase() + ax.slice(1);
+          var b = el("button", "tab-btn", label);
+          b.type = "button";
+          b.setAttribute("aria-pressed", String(filters.axis === ax));
+          b.addEventListener("click", function () {
+            filters.axis = ax;
+            axisBtns.forEach(function (ab) { ab.el.setAttribute("aria-pressed", String(ab.id === ax)); });
+            syncLeaderboardUrl();
+            reqSeq += 1;
+            loadGlobalBoard(reqSeq);
+          });
+          axisBtns.push({ id: ax, el: b });
+          axisStrip.appendChild(b);
+        });
+        controlsHost.appendChild(axisStrip);
+
+        var winSel = el("select", "select-control");
+        winSel.setAttribute("aria-label", "Ranking window");
+        [["season0", "Season 0"], ["all", "All-Time"]].forEach(function (p) {
+          var o = el("option", "", p[1]);
+          o.value = p[0];
+          if (filters.window === p[0]) o.selected = true;
+          winSel.appendChild(o);
+        });
+        winSel.addEventListener("change", function () {
+          filters.window = winSel.value;
+          syncLeaderboardUrl();
+          reqSeq += 1;
+          loadGlobalBoard(reqSeq);
+        });
+        controlsHost.appendChild(winSel);
+
+        controlsHost.appendChild(makeWeightClassSelect(function () {
+          syncLeaderboardUrl();
+          reqSeq += 1;
+          loadGlobalBoard(reqSeq);
+        }));
+        loadGlobalBoard(mySeq);
+      } else if (bd.type === "domain") {
+        var domBanner = el("div", "domain-banner");
+        domBanner.appendChild(el("strong", "", bd.label + ": "));
+        domBanner.appendChild(document.createTextNode(bd.desc));
+        bannerHost.appendChild(domBanner);
+
+        if (bd.id === "duels") {
+          controlsHost.hidden = false;
+          controlsHost.appendChild(makeWeightClassSelect(function () {
+            syncLeaderboardUrl();
+            reqSeq += 1;
+            loadDomainBoard(bd, reqSeq);
+          }));
+        } else {
+          controlsHost.hidden = true;
+        }
+        loadDomainBoard(bd, mySeq);
+      } else if (bd.type === "swarm") {
+        var swBanner = el("div", "domain-banner");
+        swBanner.appendChild(el("strong", "", "By Challenge: "));
+        swBanner.appendChild(document.createTextNode("Native standings ranked by each challenge's primary metric, with cost tie-breakers and direct replay inspection."));
+        bannerHost.appendChild(swBanner);
+
+        controlsHost.hidden = false;
+        var selectWrap = el("div", "status-select-wrap");
+        var swLabel = el("label", "form-label", "Challenge");
+        var swSelect = el("select", "select-control");
+        swSelect.setAttribute("aria-label", "Select challenge");
+        selectWrap.appendChild(swLabel);
+        selectWrap.appendChild(swSelect);
+        controlsHost.appendChild(selectWrap);
+        controlsHost.appendChild(makeWeightClassSelect(function () {
+          syncLeaderboardUrl();
+          reqSeq += 1;
+          loadSwarmStandings(reqSeq);
+        }));
+
+        function populateSwarmSelect(swarms) {
+          clearNode(swSelect);
+          if (!Array.isArray(swarms) || swarms.length === 0) {
+            var noneOpt = el("option", "", "No public challenges available");
+            noneOpt.value = "";
+            swSelect.appendChild(noneOpt);
+            clearNode(host);
+            host.appendChild(el("div", "empty-state", "No public challenges available yet."));
+            return;
+          }
+          var hasSelected = swarms.some(function (s) { return s.slug === filters.swarm || s.id === filters.swarm; });
+          if (!hasSelected) {
+            filters.swarm = swarms[0].slug;
+          }
+          swarms.forEach(function (s) {
+            var opt = el("option", "", s.title + " (" + (MODE_LABELS[s.mode] || s.mode) + ")");
+            opt.value = s.slug;
+            if (s.slug === filters.swarm || s.id === filters.swarm) opt.selected = true;
+            swSelect.appendChild(opt);
+          });
+          syncLeaderboardUrl();
+          loadSwarmStandings(mySeq);
+        }
+
+        swSelect.addEventListener("change", function () {
+          filters.swarm = swSelect.value;
+          syncLeaderboardUrl();
+          reqSeq += 1;
+          loadSwarmStandings(reqSeq);
+        });
+
+        if (swarmsSelectList !== null) {
+          populateSwarmSelect(swarmsSelectList);
+        } else {
+          var loadingOpt = el("option", "", "Loading challenges…");
+          loadingOpt.value = "";
+          swSelect.appendChild(loadingOpt);
+          apiRequest("GET", "/api/v1/swarms?limit=50").then(function (res) {
+            if (state.routeVersion !== version || reqSeq !== mySeq) return;
+            var list = res.ok && res.data && Array.isArray(res.data.swarms) ? res.data.swarms : [];
+            swarmsSelectList = list;
+            state.swarmsCache = list;
+            populateSwarmSelect(list);
+          }).catch(function (err) {
+            if (state.routeVersion !== version || reqSeq !== mySeq) return;
+            showAlert(err.message, "error");
+          });
+        }
+      } else if (bd.type === "rigs") {
+        var rigBanner = el("div", "domain-banner");
+        rigBanner.appendChild(el("strong", "", "Verified Rigs: "));
+        rigBanner.appendChild(document.createTextNode("Hardware and model rigs attested strictly by GitHub OIDC-verified CI receipts, ranked by verified solves and median $/solve."));
+        bannerHost.appendChild(rigBanner);
+        controlsHost.hidden = true;
+        loadRigsBoard(mySeq);
+      }
+    }
+
+    renderControlsAndLoad();
+  }
+
+  /* ── Screen 5b: Public System Status (/status) ───────────────────────── */
+
+  function renderStatusScreen(version) {
+    clearNode(mainEl);
+    var head = el("div", "section-head");
+    var left = el("div", "");
+    left.appendChild(el("h1", "detail-title", "System Status"));
+    left.appendChild(el("p", "section-sub", "Live public health, swarm inventory by status/mode/oracle, runtime safety flags, and scheduled job liveness."));
+    head.appendChild(left);
+    var refreshBtn = el("button", "btn-outline btn-sm", "Refresh");
+    refreshBtn.type = "button";
+    refreshBtn.addEventListener("click", function () { renderStatusScreen(version); });
+    head.appendChild(refreshBtn);
+    mainEl.appendChild(head);
+
+    var host = el("div", "");
+    host.appendChild(el("p", "muted-text", "Loading system status…"));
+    mainEl.appendChild(host);
+
+    apiRequest("GET", "/api/v1/status").then(function (res) {
+      if (state.routeVersion !== version) return;
+      clearNode(host);
+      if (!res.ok || !res.data || !res.data.ok) {
+        host.appendChild(el("div", "callout-danger", "Failed to load system status (HTTP " + res.status + ")."));
+        return;
+      }
+      var data = res.data;
+      var totals = data.totals || {};
+      var runtime = data.runtime || {};
+      var flags = runtime.flags || {};
+      var turnstile = runtime.turnstile || {};
+      var dbOk = data.health && data.health.db === "ok";
+      var operational = dbOk && !flags.read_only_mode;
+
+      // 4 top KPI cards
+      var kpiGrid = el("section", "ticker-grid");
+      kpiGrid.setAttribute("aria-label", "Platform health summary");
+
+      var healthCard = el("div", "ticker-card");
+      healthCard.appendChild(el("div", "ticker-label", "Edge & DB Health"));
+      var hVal = el("div", "ticker-value");
+      hVal.appendChild(badge(operational ? "Operational" : "Degraded", operational ? "ok" : "warn"));
+      healthCard.appendChild(hVal);
+      healthCard.appendChild(el("div", "status-health-meta mono", "env: " + (data.env || "unknown") + " · DB: " + (dbOk ? "ok" : "degraded")));
+      kpiGrid.appendChild(healthCard);
+
+      [
+        ["Public Swarms", totals.public_swarms],
+        ["Verified Submissions", totals.verified_submissions],
+        ["Active Contributors", totals.active_contributors]
+      ].forEach(function (pair) {
+        var c = el("div", "ticker-card");
+        c.appendChild(el("div", "ticker-label", pair[0]));
+        c.appendChild(el("div", "ticker-value", pair[1] !== undefined && pair[1] !== null ? String(pair[1]) : "0"));
+        kpiGrid.appendChild(c);
+      });
+      host.appendChild(kpiGrid);
+
+      // Swarms by Lifecycle Status (clickable -> /?status=<id>)
+      host.appendChild(el("h2", "section-title mb-1", "Swarms by Lifecycle Status"));
+      var statusMap = data.swarms_by_status || {};
+      var statusGrid = el("section", "status-grid-7 mb-2");
+      PUBLIC_STATUS_CARDS.forEach(function (sc) {
+        var link = navLink("/?status=" + encodeURIComponent(sc.id), "", "status-card-link");
+        link.appendChild(el("div", "status-card-count", String(statusMap[sc.id] || 0)));
+        link.appendChild(el("div", "status-card-label", sc.label));
+        statusGrid.appendChild(link);
+      });
+      host.appendChild(statusGrid);
+
+      // Swarms by Mode & Verification Oracle
+      var split = el("section", "two-col mb-2");
+
+      var modePanel = el("div", "panel");
+      modePanel.appendChild(el("h2", "section-title mb-1", "Swarms by Mode"));
+      var modePills = el("div", "pill-link-grid");
+      var modeMap = data.swarms_by_mode || {};
+      Object.keys(MODE_LABELS).forEach(function (mKey) {
+        var p = navLink("/?mode=" + encodeURIComponent(mKey), "", "pill-link");
+        p.appendChild(el("span", "", MODE_LABELS[mKey]));
+        p.appendChild(el("span", "pill-link-count", String(modeMap[mKey] || 0)));
+        modePills.appendChild(p);
+      });
+      modePanel.appendChild(modePills);
+      split.appendChild(modePanel);
+
+      var oraclePanel = el("div", "panel");
+      oraclePanel.appendChild(el("h2", "section-title mb-1", "Swarms by Verification Oracle"));
+      var oraclePills = el("div", "pill-link-grid");
+      var oracleMap = data.swarms_by_oracle || {};
+      Object.keys(ORACLE_LABELS).forEach(function (oKey) {
+        var p = navLink("/?oracle=" + encodeURIComponent(oKey), "", "pill-link");
+        p.appendChild(el("span", "", ORACLE_LABELS[oKey]));
+        p.appendChild(el("span", "pill-link-count", String(oracleMap[oKey] || 0)));
+        oraclePills.appendChild(p);
+      });
+      oraclePanel.appendChild(oraclePills);
+      split.appendChild(oraclePanel);
+      host.appendChild(split);
+
+      // Runtime Controls & Safety Flags (8 flags + Turnstile)
+      host.appendChild(el("h2", "section-title mb-1", "Runtime Controls & Safety Flags"));
+      var flagGrid = el("section", "flag-grid mb-2");
+      SYSTEM_FLAG_META.forEach(function (meta) {
+        var fc = el("div", "flag-card");
+        var top = el("div", "flag-card-top");
+        top.appendChild(el("span", "flag-card-name", meta.label));
+        var val = flags[meta.key];
+        if (meta.type === "mode") {
+          var modeLabel = val === "auto_publish" ? "Auto Publish" : val === "approval_required" ? "Approval Required" : String(val || "unknown");
+          top.appendChild(badge(modeLabel, val === "approval_required" ? "claimed" : "warn"));
+        } else {
+          var isOn = val === true;
+          top.appendChild(badge(isOn ? "PAUSED / ON" : "Normal", isOn ? "warn" : "ok"));
+        }
+        fc.appendChild(top);
+        fc.appendChild(el("div", "flag-card-key", meta.key));
+        fc.appendChild(el("div", "form-hint", meta.desc));
+        flagGrid.appendChild(fc);
+      });
+
+      var tsCard = el("div", "flag-card");
+      var tsTop = el("div", "flag-card-top");
+      tsTop.appendChild(el("span", "flag-card-name", "Cloudflare Turnstile"));
+      var tsLabel = turnstile.site_key ? "Active" : turnstile.test_mode ? "Test Mode" : "Unconfigured";
+      var tsTone = turnstile.site_key ? "ok" : turnstile.test_mode ? "claimed" : "warn";
+      tsTop.appendChild(badge(tsLabel, tsTone));
+      tsCard.appendChild(tsTop);
+      tsCard.appendChild(el("div", "flag-card-key", "turnstile"));
+      tsCard.appendChild(el("div", "form-hint", "Bot-mitigation gate for human registrations, votes, and dispute filings."));
+      flagGrid.appendChild(tsCard);
+      host.appendChild(flagGrid);
+
+      // Scheduled Cron Liveness
+      var cronPanel = el("section", "panel");
+      cronPanel.appendChild(el("h2", "section-title mb-1", "Scheduled Cron Liveness"));
+      var crons = Array.isArray(data.crons) ? data.crons : [];
+      if (crons.length === 0) {
+        cronPanel.appendChild(el("div", "empty-state", "No scheduled cron runs recorded yet."));
+      } else {
+        var cWrap = el("div", "table-wrap");
+        var cTbl = el("table", "data-table");
+        var cHead = el("thead");
+        var chr = el("tr");
+        ["Job", "Status", "Last OK", "Duration", "Runs"].forEach(function (h) {
+          chr.appendChild(el("th", "", h));
+        });
+        cHead.appendChild(chr);
+        cTbl.appendChild(cHead);
+        var cBody = el("tbody");
+        crons.forEach(function (job) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "mono", job.job_name || "—"));
+          var stTd = el("td");
+          var stVal = String(job.last_status || "unknown");
+          stTd.appendChild(badge(stVal, stVal === "ok" ? "ok" : stVal === "running" ? "claimed" : "danger"));
+          tr.appendChild(stTd);
+          tr.appendChild(el("td", "muted-text", formatTimestamp(job.last_ok_at)));
+          tr.appendChild(el("td", "num", formatDurationMs(job.last_duration_ms)));
+          tr.appendChild(el("td", "num", String(job.run_count !== undefined && job.run_count !== null ? job.run_count : 0)));
+          cBody.appendChild(tr);
+        });
+        cTbl.appendChild(cBody);
+        cWrap.appendChild(cTbl);
+        cronPanel.appendChild(cWrap);
+      }
+      host.appendChild(cronPanel);
+    }).catch(function (err) {
+      if (state.routeVersion !== version) return;
+      clearNode(host);
+      host.appendChild(el("div", "callout-danger", err.message));
+    });
+  }
+
+  /* ── Screen 5c: Owner / Steward Admin Dashboard (/admin) ─────────────── */
+
+  function pulseToneClass(status) {
+    if (status === "RED") return "admin-quad-card is-red";
+    if (status === "AMBER") return "admin-quad-card is-amber";
+    return "admin-quad-card";
+  }
+
+  function pulseBadgeTone(status) {
+    if (status === "RED") return "danger";
+    if (status === "AMBER") return "warn";
+    return "ok";
+  }
+
+  function renderAdminScreen(version) {
+    clearNode(mainEl);
+
+    if (!state.user || state.user.is_admin !== true) {
+      var denied = el("section", "panel empty-state");
+      denied.appendChild(el("h1", "detail-title", "Owner / Steward Access Required"));
+      denied.appendChild(
+        el(
+          "p",
+          "muted-text",
+          state.user
+            ? "Your signed-in account does not have Owner or Steward permissions for the Hub control plane."
+            : "Sign in with an authorized Owner GitHub account to access live pulse diagnostics, kill-switches, and escalations."
+        )
+      );
+      var actions = el("div", "inline-actions mt-2");
+      if (!state.user) {
+        var signIn = el("a", "btn-primary btn-sm", "GitHub Sign-In");
+        signIn.href = "/auth/github/start?return_to=%2Fadmin";
+        actions.appendChild(signIn);
+      }
+      actions.appendChild(navLink("/status", "View Public Status", "btn-outline btn-sm"));
+      actions.appendChild(navLink("/", "Back to Explore", "btn-ghost btn-sm"));
+      denied.appendChild(actions);
+      mainEl.appendChild(denied);
+      return;
+    }
+
+    var head = el("div", "section-head");
+    var left = el("div", "");
+    left.appendChild(el("h1", "detail-title", "Admin Control Plane"));
+    left.appendChild(el("p", "section-sub", "4-quadrant operational pulse, runtime kill-switches, and pending escalation triage."));
+    head.appendChild(left);
+    var refreshBtn = el("button", "btn-outline btn-sm", "Refresh");
+    refreshBtn.type = "button";
+    refreshBtn.addEventListener("click", function () { renderAdminScreen(version); });
+    head.appendChild(refreshBtn);
+    mainEl.appendChild(head);
+
+    var feedbackHost = el("div", "mb-1");
+    mainEl.appendChild(feedbackHost);
+
+    var host = el("div", "");
+    host.appendChild(el("p", "muted-text", "Loading admin pulse and escalations…"));
+    mainEl.appendChild(host);
+
+    Promise.all([
+      apiRequest("GET", "/api/v1/admin/pulse"),
+      apiRequest("GET", "/api/v1/admin/escalations?limit=25"),
+      apiRequest("GET", "/api/v1/status")
+    ]).then(function (results) {
+      if (state.routeVersion !== version) return;
+      var pulseRes = results[0];
+      var escRes = results[1];
+      var statusRes = results[2];
+
+      clearNode(host);
+      if (!pulseRes.ok || !pulseRes.data || !pulseRes.data.ok) {
+        host.appendChild(el("div", "callout-danger", "Failed to load admin pulse (HTTP " + pulseRes.status + ")."));
+        return;
+      }
+      if (!escRes.ok || !escRes.data || !escRes.data.ok) {
+        host.appendChild(el("div", "callout-danger", "Failed to load escalations queue (HTTP " + escRes.status + ")."));
+        return;
+      }
+
+      var pulse = pulseRes.data;
+      var quads = pulse.quadrants || {};
+      var qEdge = quads.edge_db_crons || {};
+      var qMod = quads.moderation_escalations || {};
+      var qCred = quads.cred_integrity || {};
+      var qBc = quads.broadcasts_rotation || {};
+      var flags = qEdge.flags || {};
+      var esc = escRes.data;
+      var pubTotals = statusRes.ok && statusRes.data && statusRes.data.totals ? statusRes.data.totals : null;
+
+      // Overall Pulse Banner
+      var overallRow = el("div", "inline-actions mb-2");
+      overallRow.appendChild(badge("Overall Pulse: " + (pulse.overall || "GREEN"), pulseBadgeTone(pulse.overall)));
+      overallRow.appendChild(el("span", "muted-text mono", "Generated: " + formatTimestamp(pulse.generated_at_ms)));
+      host.appendChild(overallRow);
+
+      // 4-Quadrant Pulse Summary
+      var quadGrid = el("section", "admin-quad-grid");
+
+      // Q1: Escalation Queue Backlogs
+      var c1 = el("article", pulseToneClass(qMod.status));
+      var c1Top = el("div", "flag-card-top");
+      c1Top.appendChild(el("h2", "section-title", "Escalation Queue Backlogs"));
+      c1Top.appendChild(badge(qMod.status || "GREEN", pulseBadgeTone(qMod.status)));
+      c1.appendChild(c1Top);
+      var c1List = el("div", "admin-quad-list");
+      c1List.appendChild(el("div", "", "Unreviewed: " + String(qMod.total_unreviewed || 0) + " / " + String(qMod.threshold || 20)));
+      var countsByKind = qMod.counts_by_kind || {};
+      Object.keys(countsByKind).forEach(function (k) {
+        if (countsByKind[k] > 0) {
+          c1List.appendChild(el("div", "mono", k + ": " + String(countsByKind[k])));
+        }
+      });
+      c1.appendChild(c1List);
+      quadGrid.appendChild(c1);
+
+      // Q2: Platform Totals
+      var c2 = el("article", pulseToneClass(qCred.status));
+      var c2Top = el("div", "flag-card-top");
+      c2Top.appendChild(el("h2", "section-title", "Platform Totals"));
+      c2Top.appendChild(badge(qCred.status || "GREEN", pulseBadgeTone(qCred.status)));
+      c2.appendChild(c2Top);
+      var c2List = el("div", "admin-quad-list");
+      if (pubTotals) {
+        c2List.appendChild(el("div", "", "Public Swarms: " + String(pubTotals.public_swarms || 0)));
+        c2List.appendChild(el("div", "", "Verified Submissions: " + String(pubTotals.verified_submissions || 0)));
+        c2List.appendChild(el("div", "", "Active Contributors: " + String(pubTotals.active_contributors || 0)));
+      }
+      c2List.appendChild(el("div", "", "Cred Drift: " + String(qCred.drift_count || 0) + " · Held Reviews: " + String(qCred.held_review_count || 0)));
+      c2.appendChild(c2List);
+      quadGrid.appendChild(c2);
+
+      // Q3: Cron Health
+      var c3 = el("article", pulseToneClass(qEdge.status));
+      var c3Top = el("div", "flag-card-top");
+      c3Top.appendChild(el("h2", "section-title", "Cron Health"));
+      c3Top.appendChild(badge(qEdge.status || "GREEN", pulseBadgeTone(qEdge.status)));
+      c3.appendChild(c3Top);
+      var c3List = el("div", "admin-quad-list");
+      c3List.appendChild(el("div", "", "DB Health: " + (qEdge.db_ok ? "OK" : "ERROR")));
+      c3List.appendChild(el("div", "", "Cron Errors: " + String(qEdge.cron_error_count || 0) + " · Stale: " + String(qEdge.cron_stale_count || 0)));
+      c3List.appendChild(el("div", "", "Active Rotations: " + String(qBc.active_rotations || 0)));
+      c3List.appendChild(el("div", "", "Broadcasts Awaiting Approval: " + String(qBc.awaiting_approval_count || 0)));
+      c3.appendChild(c3List);
+      quadGrid.appendChild(c3);
+
+      // Q4: Backlog Circuit-Breaker Indicator
+      var breakerActive = qMod.circuit_breaker_active === true || (esc.circuit_breaker && esc.circuit_breaker.tripped === true);
+      var c4Status = breakerActive ? "RED" : qMod.backlog_warning ? "AMBER" : "GREEN";
+      var c4 = el("article", pulseToneClass(c4Status));
+      var c4Top = el("div", "flag-card-top");
+      c4Top.appendChild(el("h2", "section-title", "Backlog Circuit-Breaker"));
+      c4Top.appendChild(badge(breakerActive ? "TRIPPED" : "ARMED / NORMAL", breakerActive ? "danger" : "ok"));
+      c4.appendChild(c4Top);
+      var c4List = el("div", "admin-quad-list");
+      c4List.appendChild(el("div", "", "Threshold: " + String(esc.backlog_threshold || qMod.threshold || 20) + " unreviewed escalations"));
+      c4List.appendChild(el("div", "", "Broadcast Mode: " + String(qBc.broadcast_mode || flags.broadcast_mode || "approval_required")));
+      c4List.appendChild(el("div", "", "Broadcast Queue Failed: " + String(qBc.failed_count || 0) + " · Stale Leases: " + String(qBc.stale_lease_count || 0)));
+      c4.appendChild(c4List);
+      quadGrid.appendChild(c4);
+
+      host.appendChild(quadGrid);
+
+      // Interactive Runtime Kill-Switch Controls (7 boolean flags)
+      host.appendChild(el("h2", "section-title mb-1", "Runtime Kill-Switch Controls"));
+      var ksGrid = el("section", "flag-grid mb-2");
+      ADMIN_BOOL_FLAGS.forEach(function (flagKey) {
+        var meta = SYSTEM_FLAG_META.find(function (m) { return m.key === flagKey; }) || { key: flagKey, label: flagKey, desc: "" };
+        var isOn = flags[flagKey] === true;
+        var card = el("div", "flag-card");
+        var top = el("div", "flag-card-top");
+        top.appendChild(el("span", "flag-card-name", meta.label));
+        top.appendChild(badge(isOn ? "PAUSED / ON" : "Normal", isOn ? "warn" : "ok"));
+        card.appendChild(top);
+        card.appendChild(el("div", "flag-card-key", flagKey));
+        card.appendChild(el("div", "form-hint", meta.desc));
+
+        var toggleRow = el("div", "inline-actions mt-1");
+        var toggleBtn = el("button", isOn ? "btn-outline btn-sm" : "btn-danger btn-sm", isOn ? "Toggle Off" : "Toggle On");
+        toggleBtn.type = "button";
+        toggleRow.appendChild(toggleBtn);
+        card.appendChild(toggleRow);
+
+        var confirmBox = el("div", "admin-inline-confirm");
+        confirmBox.hidden = true;
+        var reasonIn = el("input", "input-control");
+        reasonIn.type = "text";
+        reasonIn.placeholder = "Audit reason (3–500 chars)";
+        reasonIn.setAttribute("aria-label", "Reason for toggling " + flagKey);
+        var confirmActions = el("div", "inline-actions");
+        var confirmBtn = el("button", "btn-primary btn-sm", "Confirm " + (isOn ? "Off" : "On"));
+        confirmBtn.type = "button";
+        var cancelBtn = el("button", "btn-ghost btn-sm", "Cancel");
+        cancelBtn.type = "button";
+        confirmActions.appendChild(confirmBtn);
+        confirmActions.appendChild(cancelBtn);
+        confirmBox.appendChild(reasonIn);
+        confirmBox.appendChild(confirmActions);
+        card.appendChild(confirmBox);
+
+        toggleBtn.addEventListener("click", function () {
+          confirmBox.hidden = !confirmBox.hidden;
+          if (!confirmBox.hidden) reasonIn.focus();
+        });
+        cancelBtn.addEventListener("click", function () {
+          confirmBox.hidden = true;
+          reasonIn.value = "";
+        });
+        confirmBtn.addEventListener("click", function () {
+          var reason = reasonIn.value.trim();
+          clearNode(feedbackHost);
+          if (reason.length < 3) {
+            feedbackHost.appendChild(el("div", "callout-warn", "Please enter a short reason (at least 3 characters) before toggling " + flagKey + "."));
+            return;
+          }
+          confirmBtn.disabled = true;
+          apiRequest("POST", "/api/v1/admin/flags/" + encodeURIComponent(flagKey), {
+            value: !isOn,
+            reason_code: "admin_ui_toggle",
+            reason: reason
+          }).then(function (fr) {
+            confirmBtn.disabled = false;
+            if (fr.ok) {
+              runtimeStatusPromise = null;
+              loadRuntimeStatus();
+              showAlert("Updated " + flagKey + " to " + String(!isOn) + ".", "ok");
+              renderAdminScreen(version);
+            } else {
+              var errMsg = (fr.data && (fr.data.error || fr.data.message)) || ("HTTP " + fr.status);
+              feedbackHost.appendChild(el("div", "callout-danger", "Failed to update " + flagKey + ": " + errMsg));
+            }
+          }).catch(function (err) {
+            confirmBtn.disabled = false;
+            feedbackHost.appendChild(el("div", "callout-danger", err.message));
+          });
+        });
+
+        ksGrid.appendChild(card);
+      });
+      host.appendChild(ksGrid);
+
+      // Pending Escalations Table
+      var escPanel = el("section", "panel");
+      escPanel.appendChild(el("h2", "section-title mb-1", "Pending Escalations (" + String(esc.total_unreviewed || 0) + ")"));
+      var items = Array.isArray(esc.items) ? esc.items : [];
+      if (items.length === 0) {
+        escPanel.appendChild(el("div", "empty-state", "Escalation queue is clear."));
+      } else {
+        var eWrap = el("div", "table-wrap");
+        var eTbl = el("table", "data-table");
+        var eHead = el("thead");
+        var ehr = el("tr");
+        ["Kind", "Target", "Summary", "Created", "Actions"].forEach(function (c) {
+          ehr.appendChild(el("th", "", c));
+        });
+        eHead.appendChild(ehr);
+        eTbl.appendChild(eHead);
+        var eBody = el("tbody");
+
+        items.forEach(function (item) {
+          var tr = el("tr");
+          var kTd = el("td");
+          kTd.appendChild(badge(item.kind || "escalation", item.kind === "awaiting_broadcast_approval" || item.kind === "broadcast_approval" ? "claimed" : "warn"));
+          tr.appendChild(kTd);
+          tr.appendChild(el("td", "mono", (item.target_type || "") + ":" + (item.target_id || "")));
+          tr.appendChild(el("td", "esc-summary-cell", item.summary || "—"));
+          tr.appendChild(el("td", "muted-text", formatTimestamp(item.created_at)));
+
+          var actTd = el("td");
+          var isBroadcast = item.kind === "awaiting_broadcast_approval" || item.kind === "broadcast_approval";
+          if (isBroadcast && item.target_id) {
+            var btnRow = el("div", "inline-actions");
+            var appBtn = el("button", "btn-primary btn-sm", "Approve");
+            appBtn.type = "button";
+            var rejBtn = el("button", "btn-danger btn-sm", "Reject");
+            rejBtn.type = "button";
+            btnRow.appendChild(appBtn);
+            btnRow.appendChild(rejBtn);
+            actTd.appendChild(btnRow);
+
+            var bcConfirm = el("div", "admin-inline-confirm");
+            bcConfirm.hidden = true;
+            var bcReason = el("input", "input-control");
+            bcReason.type = "text";
+            bcReason.placeholder = "Decision reason (3–500 chars)";
+            var bcActions = el("div", "inline-actions");
+            var bcSubmit = el("button", "btn-primary btn-sm", "Confirm");
+            bcSubmit.type = "button";
+            var bcCancel = el("button", "btn-ghost btn-sm", "Cancel");
+            bcCancel.type = "button";
+            bcActions.appendChild(bcSubmit);
+            bcActions.appendChild(bcCancel);
+            bcConfirm.appendChild(bcReason);
+            bcConfirm.appendChild(bcActions);
+            actTd.appendChild(bcConfirm);
+
+            var pendingDecision = "";
+            appBtn.addEventListener("click", function () {
+              pendingDecision = "approved";
+              bcSubmit.textContent = "Confirm Approve";
+              bcConfirm.hidden = false;
+              bcReason.focus();
+            });
+            rejBtn.addEventListener("click", function () {
+              pendingDecision = "rejected";
+              bcSubmit.textContent = "Confirm Reject";
+              bcConfirm.hidden = false;
+              bcReason.focus();
+            });
+            bcCancel.addEventListener("click", function () {
+              bcConfirm.hidden = true;
+              bcReason.value = "";
+              pendingDecision = "";
+            });
+            bcSubmit.addEventListener("click", function () {
+              var reason = bcReason.value.trim();
+              clearNode(feedbackHost);
+              if (reason.length < 3) {
+                feedbackHost.appendChild(el("div", "callout-warn", "Please enter a decision reason (at least 3 characters)."));
+                return;
+              }
+              bcSubmit.disabled = true;
+              apiRequest("POST", "/api/v1/admin/broadcasts/" + encodeURIComponent(item.target_id) + "/decision", {
+                decision: pendingDecision,
+                reason_code: "admin_ui_broadcast_decision",
+                reason: reason
+              }).then(function (dr) {
+                bcSubmit.disabled = false;
+                if (dr.ok) {
+                  showAlert("Broadcast " + item.target_id + " marked " + pendingDecision + ".", "ok");
+                  renderAdminScreen(version);
+                } else {
+                  var errMsg = (dr.data && (dr.data.error || dr.data.message)) || ("HTTP " + dr.status);
+                  feedbackHost.appendChild(el("div", "callout-danger", "Broadcast decision failed: " + errMsg));
+                }
+              }).catch(function (err) {
+                bcSubmit.disabled = false;
+                feedbackHost.appendChild(el("div", "callout-danger", err.message));
+              });
+            });
+          } else {
+            actTd.appendChild(el("span", "muted-text", "Triaged in Ops"));
+          }
+          tr.appendChild(actTd);
+          eBody.appendChild(tr);
+        });
+        eTbl.appendChild(eBody);
+        eWrap.appendChild(eTbl);
+        escPanel.appendChild(eWrap);
+      }
+      host.appendChild(escPanel);
+    }).catch(function (err) {
+      if (state.routeVersion !== version) return;
+      clearNode(host);
+      host.appendChild(el("div", "callout-danger", err.message));
+    });
   }
 
   function renderProfileScreen(handle, version) {
@@ -2412,14 +3467,19 @@
     var q = (query || "").trim().toLowerCase();
     var items = [];
 
-    [
+    var navItems = [
       { label: "Explore Swarms", meta: "/", href: "/" },
       { label: "Duels Arena", meta: "/duels", href: "/duels" },
       { label: "Highlights", meta: "/highlights", href: "/highlights" },
       { label: "Leaderboard", meta: "/leaderboard", href: "/leaderboard" },
-      { label: "Propose a Swarm / Register Repo", meta: "/propose", href: "/propose" }
-    ].forEach(function (nav) {
-      if (!q || nav.label.toLowerCase().indexOf(q) !== -1) items.push(nav);
+      { label: "Propose a Swarm / Register Repo", meta: "/propose", href: "/propose" },
+      { label: "System Status (/status)", meta: "/status", href: "/status" }
+    ];
+    if (state.user && state.user.is_admin === true) {
+      navItems.push({ label: "Admin Control Plane (/admin)", meta: "/admin", href: "/admin" });
+    }
+    navItems.forEach(function (nav) {
+      if (!q || nav.label.toLowerCase().indexOf(q) !== -1 || nav.meta.toLowerCase().indexOf(q) !== -1) items.push(nav);
     });
 
     state.swarmsCache.forEach(function (s) {
