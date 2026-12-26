@@ -925,6 +925,86 @@
       container.appendChild(grid);
     }
 
+    _renderGantt(container, data) {
+      var cards = Array.isArray(data.cards) ? data.cards : [];
+      if (cards.length === 0) {
+        container.appendChild(el("div", "cns-micro-stats", wt(this._locale, "waiting")));
+        return;
+      }
+      var rowH = 26;
+      var padTop = 26;
+      var labelW = 148;
+      var chartW = 540;
+      var totalW = labelW + chartW + 20;
+      var totalH = padTop + cards.length * rowH + 16;
+
+      var dated = cards.filter(function (c) {
+        return typeof c.start_ms === "number" && Number.isFinite(c.start_ms);
+      });
+      var minMs = dated.length > 0 ? dated[0].start_ms : 0;
+      var maxMs = minMs + 1;
+      for (var d = 0; d < dated.length; d += 1) {
+        var s = dated[d].start_ms;
+        var e = typeof dated[d].end_ms === "number" && dated[d].end_ms >= s ? dated[d].end_ms : s + 3600000;
+        if (s < minMs) minMs = s;
+        if (e > maxMs) maxMs = e;
+      }
+      var spanMs = Math.max(1, maxMs - minMs);
+
+      var svg = svgEl("svg", {
+        viewBox: "0 0 " + totalW + " " + totalH,
+        class: "cns-svg",
+        role: "img",
+        "aria-label": wt(this._locale, "gantt")
+      });
+
+      svg.appendChild(svgEl("line", {
+        x1: labelW, y1: 18, x2: labelW + chartW, y2: 18,
+        stroke: "#94a3b8", "stroke-width": 1, "stroke-opacity": 0.45
+      }));
+
+      var self = this;
+      for (var i = 0; i < cards.length; i += 1) {
+        (function (card, idx) {
+          var y = padTop + idx * rowH;
+          var barX;
+          var barW;
+          if (typeof card.start_ms === "number" && Number.isFinite(card.start_ms) && dated.length > 0) {
+            var cEnd = typeof card.end_ms === "number" && card.end_ms >= card.start_ms ? card.end_ms : card.start_ms + spanMs * 0.08;
+            barX = labelW + ((card.start_ms - minMs) / spanMs) * chartW;
+            barW = Math.max(18, ((cEnd - card.start_ms) / spanMs) * chartW);
+            if (barX + barW > labelW + chartW) barW = Math.max(12, labelW + chartW - barX);
+          } else {
+            var slot = chartW / Math.max(1, cards.length);
+            barX = labelW + idx * slot;
+            barW = Math.max(24, slot - 4);
+          }
+
+          var g = svgEl("g", {});
+          var lbl = svgEl("text", {
+            x: 8, y: y + 14, fill: "currentColor", "font-size": 10, "font-weight": 600
+          });
+          lbl.textContent = String(card.id || card.title || ("item-" + (idx + 1))).slice(0, 22);
+          g.appendChild(lbl);
+
+          g.appendChild(svgEl("rect", {
+            x: labelW, y: y + 6, width: chartW, height: 10, rx: 4,
+            fill: "#334155", "fill-opacity": 0.14
+          }));
+          g.appendChild(svgEl("rect", {
+            x: barX.toFixed(1), y: y + 5, width: barW.toFixed(1), height: 12, rx: 4,
+            fill: nodeFillColor(card, self._color)
+          }));
+          g.addEventListener("click", function () {
+            self._selectedNode = card;
+            self.render();
+          });
+          svg.appendChild(g);
+        })(cards[i], i);
+      }
+      container.appendChild(svg);
+    }
+
     render() {
       var shadow = this._shadow;
       while (shadow.firstChild) {
@@ -970,8 +1050,13 @@
       var controls = el("div", "cns-controls");
       var modeGroup = el("div", "cns-btn-group");
       var self = this;
-      var labels = { subway: wt(loc, "subway"), grid: wt(loc, "grid"), micro: wt(loc, "micro") };
-      ["subway", "grid", "micro"].forEach(function (mKey) {
+      var labels = {
+        subway: wt(loc, "subway"),
+        grid: wt(loc, "grid"),
+        gantt: wt(loc, "gantt"),
+        micro: wt(loc, "micro")
+      };
+      ["subway", "grid", "gantt", "micro"].forEach(function (mKey) {
         var b = el("button", "cns-btn", labels[mKey]);
         b.type = "button";
         b.setAttribute("aria-pressed", String(self._mode === mKey));
@@ -1004,6 +1089,7 @@
 
       var wrap = el("div", "cns-canvas-wrap");
       if (this._mode === "grid") this._renderGrid(wrap, this._data);
+      else if (this._mode === "gantt") this._renderGantt(wrap, this._data);
       else this._renderSubway(wrap, this._data);
       shell.appendChild(wrap);
 

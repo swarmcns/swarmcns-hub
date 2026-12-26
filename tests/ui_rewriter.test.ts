@@ -406,4 +406,49 @@ describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
     expect(appJsText).not.toMatch(/\.innerHTML\s*=|\.outerHTML\s*=|document\.write\s*\(|insertAdjacentHTML\s*\(|setAttribute\(\s*["']style["']/);
     expect(appJsText).not.toMatch(/\.style\./);
   });
+
+  it("wires Cards/List toggles, sortable headers, debounced search, Load More, Reset filters, and read-only SwarmCNS Board tab", () => {
+    const cssText = fs.readFileSync(path.join(PUBLIC_DIR, "styles.css"), "utf8");
+    expect(cssText).toContain(".view-toggle");
+    expect(cssText).toContain(".search-control");
+    expect(cssText).toContain(".sort-th-btn");
+    expect(cssText).toContain(".pagination-bar");
+    expect(cssText).toContain(".reset-filters-btn");
+    expect(cssText).toContain(".board-panel-head");
+
+    const widgetText = fs.readFileSync(path.join(PUBLIC_DIR, "cns-widget.js"), "utf8");
+    expect(widgetText).toContain("_renderGantt(");
+    expect(widgetText).toContain('["subway", "grid", "gantt", "micro"]');
+    expect(widgetText).not.toMatch(/\.innerHTML\s*=|\.outerHTML\s*=|document\.write\s*\(|insertAdjacentHTML\s*\(|setAttribute\(\s*["']style["']/);
+    expect(widgetText).not.toMatch(/\.style\./);
+
+    const appJsText = fs.readFileSync(path.join(PUBLIC_DIR, "app.js"), "utf8");
+    // View mode toggles & persistence
+    expect(appJsText).toContain("cns_hub_view_explore");
+    expect(appJsText).toContain("cns_hub_view_duels");
+    expect(appJsText).toContain("cns_hub_view_highlights");
+    expect(appJsText).toContain("function buildViewToggle(");
+    // Debounced inline search + clear + Reset filters
+    expect(appJsText).toContain("function buildSearchControl(");
+    expect(appJsText).toContain("function buildResetFiltersBtn(");
+    expect(appJsText).toContain("}, 200);");
+    // Sortable columns with aria-sort
+    expect(appJsText).toContain('th.setAttribute("aria-sort", ariaSort)');
+    expect(appJsText).toContain("function buildSwarmListTable(");
+    // Progressive Load more pagination
+    expect(appJsText).toContain("function buildPaginationBar(");
+    expect(appJsText).toContain('"Showing " + shownCount + " of " + totalCount');
+    expect(appJsText).toContain('"Load more"');
+    // Duels status filter + Highlights kind pills
+    expect(appJsText).toContain('label: "Live / Active"');
+    expect(appJsText).toContain('record_broken: "#1 Takeover"');
+    expect(appJsText).toContain('efficiency_upset: "Efficiency Upset"');
+    // Read-only SwarmCNS Board tab on /s/:slug
+    expect(appJsText).toContain('id: "board", label: "SwarmCNS Board"');
+    expect(appJsText).toContain("Read-only public view · Fork & PR via cns join to contribute");
+    expect(appJsText).toContain("cns join ");
+    expect(appJsText).toContain(" && cns ui");
+    expect(appJsText).toContain("/specs");
+    expect(appJsText).toContain("/cns/hub.yaml");
+  });
 });

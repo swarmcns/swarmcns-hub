@@ -51,14 +51,33 @@
   };
 
   var NOTABLE_KIND_LABELS = {
-    record_broken: "Arena Record Broken",
+    record_broken: "#1 Takeover",
     efficiency_upset: "Efficiency Upset",
-    proof_cracked: "Proof Cracked",
-    mega_swarm_shipped: "Mega-Swarm Shipped",
-    skeptic_catch: "Skeptic Catch",
-    bot_match_of_the_day: "Bot Match of the Day",
-    weekly_duel_kickoff: "Weekly Duel Kickoff"
+    proof_cracked: "Proofs Cracked",
+    mega_swarm_shipped: "Mega-Swarms",
+    skeptic_catch: "Skeptic Catches",
+    bot_match_of_the_day: "Bot Matches",
+    weekly_duel_kickoff: "Duel Kickoffs"
   };
+
+  var VIEW_KEY_EXPLORE = "cns_hub_view_explore";
+  var VIEW_KEY_DUELS = "cns_hub_view_duels";
+  var VIEW_KEY_HIGHLIGHTS = "cns_hub_view_highlights";
+
+  var SWARM_SORT_OPTIONS = [
+    ["popular", "Sort: Most Popular"],
+    ["bounty", "Sort: Highest Bounty"],
+    ["newest", "Sort: Newest"],
+    ["updated", "Sort: Recently Updated"],
+    ["title", "Sort: Title (A–Z)"],
+    ["mode", "Sort: Mode"],
+    ["oracle", "Sort: Oracle"],
+    ["progress", "Sort: Progress"],
+    ["submissions", "Sort: Submissions"],
+    ["stars", "Sort: Stars"]
+  ];
+
+  var SWARM_ASC_DEFAULT_SORTS = { title: true, mode: true, oracle: true };
 
   var LIFECYCLE_TABS = [
     { id: "active", label: "Active" },
@@ -880,6 +899,290 @@
     else joinDialog.setAttribute("open", "");
   }
 
+  /* ── List UX Helpers (View Toggle, Typeahead Search, Sort, Pagination) ─ */
+
+  function getStoredViewMode(storageKey, urlValue) {
+    if (urlValue === "list" || urlValue === "cards") return urlValue;
+    try {
+      var saved = window.localStorage.getItem(storageKey);
+      if (saved === "list" || saved === "cards") return saved;
+    } catch (_err) {
+      // Ignore storage access errors in private contexts.
+    }
+    return "cards";
+  }
+
+  function saveViewMode(storageKey, mode) {
+    var normalized = mode === "list" ? "list" : "cards";
+    try {
+      window.localStorage.setItem(storageKey, normalized);
+    } catch (_err) {
+      // Ignore storage access errors in private contexts.
+    }
+  }
+
+  function buildViewToggle(activeView, onChange) {
+    var group = el("div", "view-toggle");
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", "View layout");
+
+    var cardsBtn = el("button", "view-toggle-btn", "Cards");
+    cardsBtn.type = "button";
+    var listBtn = el("button", "view-toggle-btn", "List");
+    listBtn.type = "button";
+
+    function sync(mode) {
+      cardsBtn.setAttribute("aria-pressed", String(mode === "cards"));
+      listBtn.setAttribute("aria-pressed", String(mode === "list"));
+    }
+
+    cardsBtn.addEventListener("click", function () {
+      sync("cards");
+      onChange("cards");
+    });
+    listBtn.addEventListener("click", function () {
+      sync("list");
+      onChange("list");
+    });
+
+    sync(activeView === "list" ? "list" : "cards");
+    group.appendChild(cardsBtn);
+    group.appendChild(listBtn);
+    return { el: group, sync: sync };
+  }
+
+  function buildSearchControl(initialValue, placeholder, ariaLabel, onSearch) {
+    var wrap = el("div", "search-control");
+    var icon = el("span", "search-icon", "⌕");
+    icon.setAttribute("aria-hidden", "true");
+    wrap.appendChild(icon);
+
+    var input = document.createElement("input");
+    input.type = "search";
+    input.className = "search-input";
+    input.placeholder = placeholder;
+    input.setAttribute("aria-label", ariaLabel);
+    input.autocomplete = "off";
+    input.value = initialValue || "";
+    wrap.appendChild(input);
+
+    var clearBtn = el("button", "search-clear-btn", "×");
+    clearBtn.type = "button";
+    clearBtn.setAttribute("aria-label", "Clear search");
+    clearBtn.hidden = !input.value;
+    wrap.appendChild(clearBtn);
+
+    var timerId = null;
+
+    function emitNow(val) {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      var trimmed = String(val || "").trim();
+      clearBtn.hidden = !String(val || "");
+      onSearch(trimmed);
+    }
+
+    input.addEventListener("input", function () {
+      var val = input.value;
+      clearBtn.hidden = !val;
+      if (timerId !== null) window.clearTimeout(timerId);
+      timerId = window.setTimeout(function () {
+        timerId = null;
+        onSearch(val.trim());
+      }, 200);
+    });
+
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape") {
+        input.value = "";
+        emitNow("");
+      } else if (ev.key === "Enter") {
+        ev.preventDefault();
+        emitNow(input.value);
+      }
+    });
+
+    clearBtn.addEventListener("click", function () {
+      input.value = "";
+      input.focus();
+      emitNow("");
+    });
+
+    return {
+      el: wrap,
+      input: input,
+      setValue: function (val) {
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+        input.value = val || "";
+        clearBtn.hidden = !input.value;
+      }
+    };
+  }
+
+  function buildResetFiltersBtn(onClick) {
+    var btn = el("button", "pill-btn reset-filters-btn", "Reset filters");
+    btn.type = "button";
+    btn.hidden = true;
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  function buildSortableHeader(label, key, activeSort, activeDir, onSort) {
+    var th = el("th");
+    var isActive = activeSort === key;
+    var ariaSort = isActive ? (activeDir === "asc" ? "ascending" : "descending") : "none";
+    th.setAttribute("aria-sort", ariaSort);
+
+    var btn = el("button", "sort-th-btn" + (isActive ? " is-sorted" : ""));
+    btn.type = "button";
+    btn.appendChild(el("span", "", label));
+    var arrow = isActive ? (activeDir === "asc" ? "↑" : "↓") : "↕";
+    var ind = el("span", "sort-indicator", arrow);
+    ind.setAttribute("aria-hidden", "true");
+    btn.appendChild(ind);
+
+    btn.addEventListener("click", function () {
+      onSort(key);
+    });
+    th.appendChild(btn);
+    return th;
+  }
+
+  function compareSortValues(a, b, dir) {
+    var aNil = a === null || a === undefined || a === "";
+    var bNil = b === null || b === undefined || b === "";
+    if (aNil && bNil) return 0;
+    if (aNil) return 1;
+    if (bNil) return -1;
+    var cmp = 0;
+    if (typeof a === "number" && typeof b === "number") {
+      cmp = a - b;
+    } else {
+      var sa = String(a).toLowerCase();
+      var sb = String(b).toLowerCase();
+      cmp = sa < sb ? -1 : sa > sb ? 1 : 0;
+    }
+    return dir === "asc" ? cmp : -cmp;
+  }
+
+  function buildPaginationBar(shownCount, totalCount, hasMore, isLoading, onLoadMore) {
+    var bar = el("div", "pagination-bar");
+    var metaText = totalCount !== null && totalCount !== undefined
+      ? "Showing " + shownCount + " of " + totalCount
+      : "Showing " + shownCount;
+    bar.appendChild(el("span", "pagination-meta", metaText));
+    if (hasMore) {
+      var btn = el("button", "btn-outline btn-sm load-more-btn", isLoading ? "Loading…" : "Load more");
+      btn.type = "button";
+      btn.disabled = Boolean(isLoading);
+      btn.addEventListener("click", function () {
+        if (!btn.disabled) onLoadMore();
+      });
+      bar.appendChild(btn);
+    }
+    return bar;
+  }
+
+  function buildSwarmListTable(swarms, sortKey, sortDir, onSort) {
+    var wrap = el("div", "table-wrap");
+    var table = el("table", "data-table swarm-list-table");
+    var thead = el("thead");
+    var hr = el("tr");
+    var normalizedSort = sortKey === "votes" ? "popular" : sortKey;
+
+    hr.appendChild(buildSortableHeader("Swarm / Title", "title", normalizedSort, sortDir, onSort));
+    hr.appendChild(buildSortableHeader("Mode", "mode", normalizedSort, sortDir, onSort));
+    hr.appendChild(buildSortableHeader("Oracle", "oracle", normalizedSort, sortDir, onSort));
+    hr.appendChild(buildSortableHeader("Progress", "progress", normalizedSort, sortDir, onSort));
+    hr.appendChild(buildSortableHeader("Submissions", "submissions", normalizedSort, sortDir, onSort));
+    hr.appendChild(buildSortableHeader("Votes / Stars", "popular", normalizedSort, sortDir, onSort));
+    hr.appendChild(buildSortableHeader("Updated", "updated", normalizedSort, sortDir, onSort));
+    hr.appendChild(el("th", "", "Action"));
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    var tbody = el("tbody");
+    swarms.forEach(function (swarm) {
+      var tr = el("tr");
+
+      // Swarm / Title
+      var titleTd = el("td", "list-swarm-cell");
+      var titleWrap = el("div", "list-swarm-title");
+      titleWrap.appendChild(navLink("/s/" + encodeURIComponent(swarm.slug), swarm.title));
+      if (swarm.has_bounty && swarm.bounty_usd_cents > 0) {
+        titleWrap.appendChild(badge(formatUsdCents(swarm.bounty_usd_cents), "warn"));
+      }
+      if (swarm.status === "provisional") titleWrap.appendChild(badge("Provisional", "warn"));
+      else if (swarm.status === "completed") titleWrap.appendChild(badge("Done", "ok"));
+      else if (swarm.status === "resolved_externally") titleWrap.appendChild(badge("Solved Elsewhere", "warn"));
+      titleTd.appendChild(titleWrap);
+      titleTd.appendChild(el("div", "list-swarm-sub", swarm.repo_full_name || "Path B idea · needs host"));
+      tr.appendChild(titleTd);
+
+      // Mode
+      var modeTd = el("td");
+      modeTd.appendChild(badge(MODE_LABELS[swarm.mode] || swarm.mode, swarm.mode === "duel" ? "coral" : "claimed"));
+      tr.appendChild(modeTd);
+
+      // Oracle
+      var oracleTd = el("td");
+      oracleTd.appendChild(badge(ORACLE_LABELS[swarm.verification_oracle] || swarm.verification_oracle, swarm.verification_oracle === "lean4_kernel" ? "purple" : ""));
+      tr.appendChild(oracleTd);
+
+      // Ready Cards / Progress
+      var progTd = el("td", "list-progress-cell");
+      var done = Number(swarm.done_card_count || 0);
+      var ready = Number(swarm.ready_card_count || 0);
+      var totalCards = done + ready;
+      if (totalCards > 0) {
+        var pct = Math.round((done / totalCards) * 100);
+        progTd.appendChild(el("div", "num", done + "/" + totalCards + " (" + pct + "%)"));
+        progTd.appendChild(el("div", "list-swarm-sub", ready + " ready"));
+      } else {
+        progTd.appendChild(el("span", "muted-text", "—"));
+      }
+      tr.appendChild(progTd);
+
+      // Submissions
+      var subTd = el("td", "num");
+      subTd.appendChild(el("div", "", String(swarm.submission_count || 0)));
+      if ((swarm.verified_submission_count || 0) > 0) {
+        subTd.appendChild(el("div", "list-swarm-sub", swarm.verified_submission_count + " verified"));
+      }
+      tr.appendChild(subTd);
+
+      // Votes / Stars
+      var vsTd = el("td", "num");
+      vsTd.appendChild(el("div", "", String(swarm.vote_count || 0) + " votes"));
+      vsTd.appendChild(el("div", "list-swarm-sub", String(swarm.github_stars || 0) + " ★"));
+      tr.appendChild(vsTd);
+
+      // Updated
+      tr.appendChild(el("td", "num muted-text", formatDate(swarm.updated_at || swarm.created_at)));
+
+      // Action
+      var actTd = el("td");
+      var actRow = el("div", "inline-actions");
+      actRow.appendChild(navLink("/s/" + encodeURIComponent(swarm.slug), "Inspect", "btn-outline btn-sm"));
+      var joinBtn = el("button", "btn-primary btn-sm", "Join");
+      joinBtn.type = "button";
+      joinBtn.addEventListener("click", function () { openJoinDrawer(swarm); });
+      actRow.appendChild(joinBtn);
+      actTd.appendChild(actRow);
+      tr.appendChild(actTd);
+
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    return wrap;
+  }
+
   /* ── Shared Swarm Card Builder (4-row scannable layout) ──────────────── */
 
   function buildSwarmBadges(swarm) {
@@ -983,6 +1286,8 @@
     var spotGrid = el("section", "spotlight-grid");
     mainEl.appendChild(spotGrid);
 
+    var initialSort = params.get("sort") || "popular";
+    var initialDir = params.get("dir");
     var filterState = {
       status: params.get("status") || "all",
       mode: params.get("mode") || "",
@@ -990,12 +1295,22 @@
       hasBounty: params.get("has_bounty") === "true",
       oracle: params.get("oracle") || "",
       weightClass: params.get("weight_class") || "",
-      sort: params.get("sort") || "popular"
+      sort: initialSort,
+      dir: (initialDir === "asc" || initialDir === "desc") ? initialDir : (SWARM_ASC_DEFAULT_SORTS[initialSort] ? "asc" : "desc"),
+      q: (params.get("q") || "").trim(),
+      view: getStoredViewMode(VIEW_KEY_EXPLORE, params.get("view"))
     };
+
+    var exploreItems = [];
+    var exploreTotal = 0;
+    var exploreHasMore = false;
+    var exploreLoadingMore = false;
+    var exploreReqSeq = 0;
+    var EXPLORE_PAGE_SIZE = 20;
 
     var filterBar = el("section", "filter-bar");
     filterBar.setAttribute("aria-label", "Filter swarms");
-    var row1 = el("div", "filter-row");
+    var row1 = el("div", "filter-row toolbar-split");
     var lifeTabs = el("div", "tab-strip");
     var lifeBtns = [];
     LIFECYCLE_TABS.forEach(function (t) {
@@ -1010,6 +1325,28 @@
       lifeTabs.appendChild(b);
     });
     row1.appendChild(lifeTabs);
+
+    var rightTools = el("div", "toolbar-tools");
+    var searchCtrl = buildSearchControl(
+      filterState.q,
+      "Search swarms, repos, tags…",
+      "Search swarms",
+      function (val) {
+        if (filterState.q === val) return;
+        filterState.q = val;
+        syncFiltersAndLoad();
+      }
+    );
+    rightTools.appendChild(searchCtrl.el);
+
+    var viewToggle = buildViewToggle(filterState.view, function (nextView) {
+      filterState.view = nextView;
+      saveViewMode(VIEW_KEY_EXPLORE, nextView);
+      syncUrl();
+      renderExploreResults();
+    });
+    rightTools.appendChild(viewToggle.el);
+    row1.appendChild(rightTools);
 
     var row2 = el("div", "filter-row");
     var modeBtns = [];
@@ -1073,25 +1410,59 @@
 
     var sortSelect = el("select", "select-control");
     sortSelect.setAttribute("aria-label", "Sort swarms");
-    [["popular", "Sort: Most Popular"], ["bounty", "Sort: Highest Bounty"], ["newest", "Sort: Newest"]].forEach(function (o) {
+    SWARM_SORT_OPTIONS.forEach(function (o) {
       var opt = el("option", "", o[1]);
       opt.value = o[0];
-      if (filterState.sort === o[0]) opt.selected = true;
+      if ((filterState.sort === "votes" ? "popular" : filterState.sort) === o[0]) opt.selected = true;
       sortSelect.appendChild(opt);
     });
     sortSelect.addEventListener("change", function () {
       filterState.sort = sortSelect.value;
+      filterState.dir = SWARM_ASC_DEFAULT_SORTS[filterState.sort] ? "asc" : "desc";
       syncFiltersAndLoad();
     });
     row2.appendChild(sortSelect);
+
+    var resetBtn = buildResetFiltersBtn(function () {
+      filterState.status = "all";
+      filterState.mode = "";
+      filterState.lane = "";
+      filterState.hasBounty = false;
+      filterState.oracle = "";
+      filterState.weightClass = "";
+      filterState.sort = "popular";
+      filterState.dir = "desc";
+      filterState.q = "";
+      searchCtrl.setValue("");
+      oracleSelect.value = "";
+      weightSelect.value = "";
+      sortSelect.value = "popular";
+      syncFiltersAndLoad();
+    });
+    row2.appendChild(resetBtn);
 
     filterBar.appendChild(row1);
     filterBar.appendChild(row2);
     mainEl.appendChild(filterBar);
 
-    var listContainer = el("section", "swarm-grid");
+    var listContainer = el("section", "");
     listContainer.appendChild(el("div", "muted-text", "Loading swarms…"));
     mainEl.appendChild(listContainer);
+
+    var paginationHost = el("div", "");
+    mainEl.appendChild(paginationHost);
+
+    function hasActiveExploreFilters() {
+      return Boolean(
+        (filterState.status && filterState.status !== "all") ||
+        filterState.mode ||
+        filterState.lane ||
+        filterState.hasBounty ||
+        filterState.oracle ||
+        filterState.weightClass ||
+        filterState.q
+      );
+    }
 
     function syncUrl() {
       var q = new URLSearchParams();
@@ -1102,8 +1473,59 @@
       if (filterState.oracle) q.set("oracle", filterState.oracle);
       if (filterState.weightClass) q.set("weight_class", filterState.weightClass);
       if (filterState.sort && filterState.sort !== "popular") q.set("sort", filterState.sort);
+      var defDir = SWARM_ASC_DEFAULT_SORTS[filterState.sort] ? "asc" : "desc";
+      if (filterState.dir && filterState.dir !== defDir) q.set("dir", filterState.dir);
+      if (filterState.q) q.set("q", filterState.q);
+      if (filterState.view === "list") q.set("view", "list");
       var qs = q.toString();
       window.history.replaceState({}, "", qs ? "/?" + qs : "/");
+    }
+
+    function handleExploreColumnSort(colKey) {
+      var currentKey = filterState.sort === "votes" ? "popular" : filterState.sort;
+      if (currentKey === colKey) {
+        filterState.dir = filterState.dir === "asc" ? "desc" : "asc";
+      } else {
+        filterState.sort = colKey;
+        filterState.dir = SWARM_ASC_DEFAULT_SORTS[colKey] ? "asc" : "desc";
+      }
+      sortSelect.value = colKey;
+      syncFiltersAndLoad();
+    }
+
+    function renderExploreResults() {
+      clearNode(listContainer);
+      clearNode(paginationHost);
+      if (exploreItems.length === 0) {
+        var empty = el("div", "empty-state");
+        empty.appendChild(el("h3", "", "No swarms match these filters"));
+        empty.appendChild(el("p", "", "Try clearing filters or propose a new community swarm."));
+        var emptyActions = el("div", "inline-actions mt-1");
+        if (hasActiveExploreFilters()) {
+          var clearEmptyBtn = el("button", "btn-outline btn-sm", "Reset filters");
+          clearEmptyBtn.type = "button";
+          clearEmptyBtn.addEventListener("click", function () { resetBtn.click(); });
+          emptyActions.appendChild(clearEmptyBtn);
+        }
+        emptyActions.appendChild(navLink("/propose", "Propose a Swarm", "btn-primary btn-sm"));
+        empty.appendChild(emptyActions);
+        listContainer.appendChild(empty);
+        return;
+      }
+
+      if (filterState.view === "list") {
+        listContainer.appendChild(buildSwarmListTable(exploreItems, filterState.sort, filterState.dir, handleExploreColumnSort));
+      } else {
+        var grid = el("div", "swarm-grid");
+        exploreItems.forEach(function (sw) { grid.appendChild(buildSwarmCard(sw)); });
+        listContainer.appendChild(grid);
+      }
+
+      paginationHost.appendChild(
+        buildPaginationBar(exploreItems.length, exploreTotal, exploreHasMore, exploreLoadingMore, function () {
+          loadSwarms(true);
+        })
+      );
     }
 
     function syncFiltersAndLoad() {
@@ -1111,11 +1533,27 @@
       modeBtns.forEach(function (b) { b.el.setAttribute("aria-pressed", String(filterState.mode === b.id)); });
       frontierBtn.setAttribute("aria-pressed", String(filterState.lane === "frontier_curated"));
       bountyBtn.setAttribute("aria-pressed", String(filterState.hasBounty));
+      sortSelect.value = filterState.sort === "votes" ? "popular" : filterState.sort;
+      resetBtn.hidden = !hasActiveExploreFilters();
       syncUrl();
-      loadSwarms();
+      loadSwarms(false);
     }
 
-    function loadSwarms() {
+    function loadSwarms(append) {
+      exploreReqSeq += 1;
+      var mySeq = exploreReqSeq;
+      var offset = append ? exploreItems.length : 0;
+      if (append) {
+        exploreLoadingMore = true;
+        clearNode(paginationHost);
+        paginationHost.appendChild(buildPaginationBar(exploreItems.length, exploreTotal, true, true, function () {}));
+      } else {
+        exploreLoadingMore = false;
+        clearNode(listContainer);
+        clearNode(paginationHost);
+        listContainer.appendChild(el("div", "muted-text", "Loading swarms…"));
+      }
+
       var q = new URLSearchParams();
       if (filterState.status && filterState.status !== "all") q.set("status", filterState.status);
       if (filterState.mode) q.set("mode", filterState.mode);
@@ -1124,31 +1562,39 @@
       if (filterState.oracle) q.set("oracle", filterState.oracle);
       if (filterState.weightClass) q.set("weight_class", filterState.weightClass);
       if (filterState.sort) q.set("sort", filterState.sort);
-      q.set("limit", "40");
+      if (filterState.dir) q.set("dir", filterState.dir);
+      if (filterState.q) q.set("q", filterState.q);
+      q.set("limit", String(EXPLORE_PAGE_SIZE));
+      q.set("offset", String(offset));
 
       apiRequest("GET", "/api/v1/swarms?" + q.toString()).then(function (res) {
-        if (state.routeVersion !== version) return;
-        clearNode(listContainer);
+        if (state.routeVersion !== version || exploreReqSeq !== mySeq) return;
+        exploreLoadingMore = false;
         if (!res.ok || !res.data || !res.data.ok) {
-          showAlert("Failed to load swarms catalog (HTTP " + res.status + ").", "error");
-          listContainer.appendChild(el("div", "empty-state", "Unable to load swarms right now."));
+          if (!append) {
+            clearNode(listContainer);
+            showAlert("Failed to load swarms catalog (HTTP " + res.status + ").", "error");
+            listContainer.appendChild(el("div", "empty-state", "Unable to load swarms right now."));
+          } else {
+            showAlert("Failed to load more swarms (HTTP " + res.status + ").", "error");
+            renderExploreResults();
+          }
           return;
         }
-        var swarms = Array.isArray(res.data.swarms) ? res.data.swarms : [];
-        if (swarms.length === 0) {
-          var empty = el("div", "empty-state");
-          empty.appendChild(el("h3", "", "No swarms match these filters"));
-          empty.appendChild(el("p", "", "Try clearing filters or propose a new community swarm."));
-          empty.appendChild(navLink("/propose", "Propose a Swarm", "btn-primary mt-1"));
-          listContainer.appendChild(empty);
-          return;
-        }
-        swarms.forEach(function (sw) { listContainer.appendChild(buildSwarmCard(sw)); });
+        var batch = Array.isArray(res.data.swarms) ? res.data.swarms : [];
+        exploreItems = append ? exploreItems.concat(batch) : batch;
+        exploreTotal = typeof res.data.total === "number" ? res.data.total : exploreItems.length;
+        exploreHasMore = typeof res.data.has_more === "boolean" ? res.data.has_more : exploreItems.length < exploreTotal;
+        renderExploreResults();
       }).catch(function (err) {
-        if (state.routeVersion !== version) return;
+        if (state.routeVersion !== version || exploreReqSeq !== mySeq) return;
+        exploreLoadingMore = false;
         showAlert(err.message, "error");
+        if (append) renderExploreResults();
       });
     }
+
+    resetBtn.hidden = !hasActiveExploreFilters();
 
     // Load overview ticker + spotlight trio + initial filtered catalog.
     Promise.all([
@@ -1236,7 +1682,7 @@
       // Errors handled inside loadSwarms().
     });
 
-    loadSwarms();
+    loadSwarms(false);
   }
 
   /* ── Screen 2: Duels Arena (/duels) ──────────────────────────────────── */
@@ -1261,8 +1707,28 @@
       bot_bracket: WEIGHT_LABELS.bot_bracket
     };
 
+    var DUEL_STATUS_TABS = [
+      { id: "active", label: "Live / Active" },
+      { id: "judging", label: "Judging" },
+      { id: "completed", label: "Completed" },
+      { id: "all", label: "All" }
+    ];
+
     var requestedWeight = params.get("weight_class") || "all";
-    var activeWeight = DUEL_BRACKET_TABS.indexOf(requestedWeight) !== -1 ? requestedWeight : "all";
+    var requestedStatus = params.get("status") || "all";
+    var validDuelStatuses = { active: true, judging: true, completed: true, all: true };
+    var initialSort = params.get("sort") || "popular";
+    var initialDir = params.get("dir");
+
+    var duelState = {
+      weight: DUEL_BRACKET_TABS.indexOf(requestedWeight) !== -1 ? requestedWeight : "all",
+      status: validDuelStatuses[requestedStatus] ? requestedStatus : "all",
+      q: (params.get("q") || "").trim(),
+      sort: initialSort,
+      dir: (initialDir === "asc" || initialDir === "desc") ? initialDir : (SWARM_ASC_DEFAULT_SORTS[initialSort] ? "asc" : "desc"),
+      view: getStoredViewMode(VIEW_KEY_DUELS, params.get("view"))
+    };
+
     var weightDesc = {
       all: "All Brackets: combined verified Duelist standings across Open, Efficiency, Local / Open-Weight, and Bot Brackets.",
       open: "Open class: any frontier or local model rig. Ranked strictly on verified holdout score.",
@@ -1271,139 +1737,387 @@
       bot_bracket: "Bot Brackets: autonomous Autopilot (0 human commits) competing vs published Par Bots."
     };
 
-    var tabs = el("div", "tab-strip mb-2");
-    var infoBox = el("div", "callout-info mb-2", weightDesc[activeWeight] || weightDesc.all);
-    var tableHost = el("div", "");
+    var DUEL_PAGE_SIZE = 12;
     var loadedDuels = [];
+    var duelsTotal = 0;
+    var duelsHasMore = false;
+    var duelsLoadingMore = false;
+    var duelsReqSeq = 0;
 
-    var duelStrip = el("div", "swarm-grid mb-2");
+    var standingsItems = [];
+    var standingsTotal = 0;
+    var standingsHasMore = false;
+    var standingsLoadingMore = false;
+    var standingsReqSeq = 0;
+    var standingsSortKey = "rank";
+    var standingsSortDir = "asc";
 
-    function renderDuelStrip() {
-      clearNode(duelStrip);
-      if (loadedDuels.length === 0) {
-        duelStrip.appendChild(el("div", "empty-state", "No duels listed yet. Flagship Duels appear here as they launch."));
-        return;
-      }
-      var matching = activeWeight === "all"
-        ? loadedDuels
-        : loadedDuels.filter(function (d) {
-          var wcList = Array.isArray(d.weight_classes) && d.weight_classes.length > 0 ? d.weight_classes : ["open"];
-          return wcList.indexOf(activeWeight) !== -1;
-        });
-      if (matching.length === 0) {
-        duelStrip.appendChild(el("div", "empty-state", "No active duels listed in " + DUEL_BRACKET_LABELS[activeWeight] + " yet."));
-        return;
-      }
-      matching.forEach(function (d) { duelStrip.appendChild(buildSwarmCard(d)); });
-    }
+    var filterBar = el("section", "filter-bar");
+    filterBar.setAttribute("aria-label", "Filter duels");
 
+    var row1 = el("div", "filter-row toolbar-split");
+    var tabs = el("div", "tab-strip");
     var tabBtns = [];
     DUEL_BRACKET_TABS.forEach(function (wc) {
       var b = el("button", "tab-btn", DUEL_BRACKET_LABELS[wc]);
       b.type = "button";
-      b.setAttribute("aria-pressed", String(activeWeight === wc));
+      b.setAttribute("aria-pressed", String(duelState.weight === wc));
       b.addEventListener("click", function () {
-        activeWeight = wc;
-        tabBtns.forEach(function (tb) { tb.el.setAttribute("aria-pressed", String(tb.id === wc)); });
-        infoBox.textContent = weightDesc[wc];
-        var nextUrl = wc === "all" ? "/duels" : "/duels?weight_class=" + encodeURIComponent(wc);
-        window.history.replaceState({}, "", nextUrl);
-        renderDuelStrip();
-        loadStandings();
+        duelState.weight = wc;
+        syncDuelControlsAndLoad();
       });
       tabBtns.push({ id: wc, el: b });
       tabs.appendChild(b);
     });
-    mainEl.appendChild(tabs);
+    row1.appendChild(tabs);
+
+    var duelTools = el("div", "toolbar-tools");
+    var duelSearch = buildSearchControl(
+      duelState.q,
+      "Search duels or @handle…",
+      "Search duels and standings",
+      function (val) {
+        if (duelState.q === val) return;
+        duelState.q = val;
+        syncDuelControlsAndLoad();
+      }
+    );
+    duelTools.appendChild(duelSearch.el);
+
+    var duelViewToggle = buildViewToggle(duelState.view, function (nextView) {
+      duelState.view = nextView;
+      saveViewMode(VIEW_KEY_DUELS, nextView);
+      syncDuelUrl();
+      renderDuelStrip();
+    });
+    duelTools.appendChild(duelViewToggle.el);
+    row1.appendChild(duelTools);
+
+    var row2 = el("div", "filter-row");
+    var statusBtns = [];
+    DUEL_STATUS_TABS.forEach(function (st) {
+      var b = el("button", "pill-btn", st.label);
+      b.type = "button";
+      b.setAttribute("aria-pressed", String(duelState.status === st.id));
+      b.addEventListener("click", function () {
+        duelState.status = st.id;
+        statusBtns.forEach(function (sb) { sb.el.setAttribute("aria-pressed", String(sb.id === duelState.status)); });
+        syncDuelUrl();
+        resetDuelBtn.hidden = !hasActiveDuelFilters();
+        loadDuels(false);
+      });
+      statusBtns.push({ id: st.id, el: b });
+      row2.appendChild(b);
+    });
+
+    var duelSortSelect = el("select", "select-control");
+    duelSortSelect.setAttribute("aria-label", "Sort duels");
+    SWARM_SORT_OPTIONS.forEach(function (o) {
+      var opt = el("option", "", o[1]);
+      opt.value = o[0];
+      if ((duelState.sort === "votes" ? "popular" : duelState.sort) === o[0]) opt.selected = true;
+      duelSortSelect.appendChild(opt);
+    });
+    duelSortSelect.addEventListener("change", function () {
+      duelState.sort = duelSortSelect.value;
+      duelState.dir = SWARM_ASC_DEFAULT_SORTS[duelState.sort] ? "asc" : "desc";
+      syncDuelUrl();
+      loadDuels(false);
+    });
+    row2.appendChild(duelSortSelect);
+
+    var resetDuelBtn = buildResetFiltersBtn(function () {
+      duelState.weight = "all";
+      duelState.status = "all";
+      duelState.q = "";
+      duelState.sort = "popular";
+      duelState.dir = "desc";
+      duelSearch.setValue("");
+      duelSortSelect.value = "popular";
+      syncDuelControlsAndLoad();
+    });
+    row2.appendChild(resetDuelBtn);
+
+    filterBar.appendChild(row1);
+    filterBar.appendChild(row2);
+    mainEl.appendChild(filterBar);
+
+    var infoBox = el("div", "callout-info mb-2", weightDesc[duelState.weight] || weightDesc.all);
     mainEl.appendChild(infoBox);
 
+    var duelStrip = el("div", "mb-1");
+    duelStrip.appendChild(el("p", "muted-text", "Loading duels…"));
     mainEl.appendChild(duelStrip);
+
+    var duelPaginationHost = el("div", "mb-2");
+    mainEl.appendChild(duelPaginationHost);
+
     mainEl.appendChild(el("h2", "section-title mb-1", "Bracket Standings"));
+    var tableHost = el("div", "");
     mainEl.appendChild(tableHost);
 
-    function loadStandings() {
+    var standingsPaginationHost = el("div", "");
+    mainEl.appendChild(standingsPaginationHost);
+
+    function hasActiveDuelFilters() {
+      return Boolean(
+        duelState.weight !== "all" ||
+        duelState.status !== "all" ||
+        duelState.q
+      );
+    }
+
+    function syncDuelUrl() {
+      var q = new URLSearchParams();
+      if (duelState.weight !== "all") q.set("weight_class", duelState.weight);
+      if (duelState.status !== "all") q.set("status", duelState.status);
+      if (duelState.q) q.set("q", duelState.q);
+      if (duelState.sort && duelState.sort !== "popular") q.set("sort", duelState.sort);
+      var defDir = SWARM_ASC_DEFAULT_SORTS[duelState.sort] ? "asc" : "desc";
+      if (duelState.dir && duelState.dir !== defDir) q.set("dir", duelState.dir);
+      if (duelState.view === "list") q.set("view", "list");
+      var qs = q.toString();
+      window.history.replaceState({}, "", qs ? "/duels?" + qs : "/duels");
+    }
+
+    function handleDuelColumnSort(colKey) {
+      var currentKey = duelState.sort === "votes" ? "popular" : duelState.sort;
+      if (currentKey === colKey) {
+        duelState.dir = duelState.dir === "asc" ? "desc" : "asc";
+      } else {
+        duelState.sort = colKey;
+        duelState.dir = SWARM_ASC_DEFAULT_SORTS[colKey] ? "asc" : "desc";
+      }
+      duelSortSelect.value = colKey;
+      syncDuelUrl();
+      loadDuels(false);
+    }
+
+    function renderDuelStrip() {
+      clearNode(duelStrip);
+      clearNode(duelPaginationHost);
+      if (loadedDuels.length === 0) {
+        var emptyMsg = hasActiveDuelFilters()
+          ? "No duels match these filters."
+          : "No duels listed yet. Flagship Duels appear here as they launch.";
+        var empty = el("div", "empty-state");
+        empty.appendChild(el("p", "", emptyMsg));
+        if (hasActiveDuelFilters()) {
+          var clr = el("button", "btn-outline btn-sm mt-1", "Reset filters");
+          clr.type = "button";
+          clr.addEventListener("click", function () { resetDuelBtn.click(); });
+          empty.appendChild(clr);
+        }
+        duelStrip.appendChild(empty);
+        return;
+      }
+      if (duelState.view === "list") {
+        duelStrip.appendChild(buildSwarmListTable(loadedDuels, duelState.sort, duelState.dir, handleDuelColumnSort));
+      } else {
+        var grid = el("div", "swarm-grid");
+        loadedDuels.forEach(function (d) { grid.appendChild(buildSwarmCard(d)); });
+        duelStrip.appendChild(grid);
+      }
+      duelPaginationHost.appendChild(
+        buildPaginationBar(loadedDuels.length, duelsTotal, duelsHasMore, duelsLoadingMore, function () {
+          loadDuels(true);
+        })
+      );
+    }
+
+    function loadDuels(append) {
+      duelsReqSeq += 1;
+      var mySeq = duelsReqSeq;
+      var offset = append ? loadedDuels.length : 0;
+      if (append) {
+        duelsLoadingMore = true;
+        clearNode(duelPaginationHost);
+        duelPaginationHost.appendChild(buildPaginationBar(loadedDuels.length, duelsTotal, true, true, function () {}));
+      } else {
+        duelsLoadingMore = false;
+        clearNode(duelStrip);
+        clearNode(duelPaginationHost);
+        duelStrip.appendChild(el("p", "muted-text", "Loading duels…"));
+      }
+
+      var q = new URLSearchParams();
+      q.set("mode", "duel");
+      if (duelState.weight !== "all") q.set("weight_class", duelState.weight);
+      if (duelState.status !== "all") q.set("status", duelState.status);
+      if (duelState.q) q.set("q", duelState.q);
+      if (duelState.sort) q.set("sort", duelState.sort);
+      if (duelState.dir) q.set("dir", duelState.dir);
+      q.set("limit", String(DUEL_PAGE_SIZE));
+      q.set("offset", String(offset));
+
+      apiRequest("GET", "/api/v1/swarms?" + q.toString()).then(function (res) {
+        if (state.routeVersion !== version || duelsReqSeq !== mySeq) return;
+        duelsLoadingMore = false;
+        if (!res.ok || !res.data || !res.data.ok) {
+          showAlert("Failed to load duels (HTTP " + res.status + ").", "error");
+          if (append) renderDuelStrip();
+          return;
+        }
+        var batch = Array.isArray(res.data.swarms) ? res.data.swarms : [];
+        loadedDuels = append ? loadedDuels.concat(batch) : batch;
+        duelsTotal = typeof res.data.total === "number" ? res.data.total : loadedDuels.length;
+        duelsHasMore = typeof res.data.has_more === "boolean" ? res.data.has_more : loadedDuels.length < duelsTotal;
+        renderDuelStrip();
+      }).catch(function (err) {
+        if (state.routeVersion !== version || duelsReqSeq !== mySeq) return;
+        duelsLoadingMore = false;
+        showAlert(err.message, "error");
+        if (append) renderDuelStrip();
+      });
+    }
+
+    function renderStandingsTable() {
       clearNode(tableHost);
-      tableHost.appendChild(el("p", "muted-text", "Loading standings…"));
-      var standingsUrl = activeWeight === "all"
+      clearNode(standingsPaginationHost);
+      if (standingsItems.length === 0) {
+        var empty = el("div", "empty-state");
+        empty.appendChild(el("h3", "", "No verified entries in " + DUEL_BRACKET_LABELS[duelState.weight] + " yet"));
+        empty.appendChild(el("p", "", duelState.q ? "No ranked duelists match this search." : "Pick a Duel above to race against the published Par Bot."));
+        tableHost.appendChild(empty);
+        return;
+      }
+
+      var sorted = standingsItems.slice().sort(function (a, b) {
+        if (standingsSortKey === "handle") return compareSortValues(a.handle, b.handle, standingsSortDir);
+        if (standingsSortKey === "score") return compareSortValues(Number(a.score || 0), Number(b.score || 0), standingsSortDir);
+        if (standingsSortKey === "tier") return compareSortValues(a.eligibility_tier || "", b.eligibility_tier || "", standingsSortDir);
+        return compareSortValues(Number(a.rank || 0), Number(b.rank || 0), standingsSortDir);
+      });
+
+      function onStandingsSort(key) {
+        if (standingsSortKey === key) {
+          standingsSortDir = standingsSortDir === "asc" ? "desc" : "asc";
+        } else {
+          standingsSortKey = key;
+          standingsSortDir = (key === "rank" || key === "handle" || key === "tier") ? "asc" : "desc";
+        }
+        renderStandingsTable();
+      }
+
+      var wrap = el("div", "table-wrap");
+      var table = el("table", "data-table");
+      var thead = el("thead");
+      var hr = el("tr");
+      hr.appendChild(buildSortableHeader("Rank", "rank", standingsSortKey, standingsSortDir, onStandingsSort));
+      hr.appendChild(buildSortableHeader("@handle", "handle", standingsSortKey, standingsSortDir, onStandingsSort));
+      hr.appendChild(el("th", "", "Rig (Attested)"));
+      hr.appendChild(buildSortableHeader("Duelist Cred", "score", standingsSortKey, standingsSortDir, onStandingsSort));
+      hr.appendChild(buildSortableHeader("Trust & Proof", "tier", standingsSortKey, standingsSortDir, onStandingsSort));
+      hr.appendChild(el("th", "", "Action"));
+      thead.appendChild(hr);
+      table.appendChild(thead);
+
+      var tbody = el("tbody");
+      sorted.forEach(function (e) {
+        var tr = el("tr");
+        tr.appendChild(el("td", "num", "#" + e.rank));
+        var handleTd = el("td");
+        handleTd.appendChild(navLink("/@" + encodeURIComponent(e.handle), "@" + e.handle));
+        tr.appendChild(handleTd);
+
+        var rigTd = el("td");
+        var rigRow = el("div", "badge-row");
+        (Array.isArray(e.rig_badges) ? e.rig_badges.slice(0, 3) : []).forEach(function (rb) {
+          rigRow.appendChild(badge(rb));
+        });
+        if (rigRow.childNodes.length === 0) rigRow.appendChild(el("span", "muted-text", "—"));
+        rigTd.appendChild(rigRow);
+        tr.appendChild(rigTd);
+
+        tr.appendChild(el("td", "num", String(e.score)));
+        var trustTd = el("td");
+        var trBadges = el("div", "badge-row");
+        trBadges.appendChild(badge("OIDC ✓", "ok"));
+        trBadges.appendChild(badge(e.eligibility_tier || "ranked", "claimed"));
+        trustTd.appendChild(trBadges);
+        tr.appendChild(trustTd);
+
+        var actTd = el("td");
+        actTd.appendChild(navLink("/@" + encodeURIComponent(e.handle), "Inspect Diff & Receipt", "btn-outline btn-sm"));
+        tr.appendChild(actTd);
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+      tableHost.appendChild(wrap);
+
+      standingsPaginationHost.appendChild(
+        buildPaginationBar(standingsItems.length, standingsTotal, standingsHasMore, standingsLoadingMore, function () {
+          loadStandings(true);
+        })
+      );
+    }
+
+    function loadStandings(append) {
+      standingsReqSeq += 1;
+      var mySeq = standingsReqSeq;
+      var offset = append ? standingsItems.length : 0;
+      if (append) {
+        standingsLoadingMore = true;
+        clearNode(standingsPaginationHost);
+        standingsPaginationHost.appendChild(buildPaginationBar(standingsItems.length, standingsTotal, true, true, function () {}));
+      } else {
+        standingsLoadingMore = false;
+        clearNode(tableHost);
+        clearNode(standingsPaginationHost);
+        tableHost.appendChild(el("p", "muted-text", "Loading standings…"));
+      }
+      var standingsUrl = duelState.weight === "all"
         ? "/api/v1/leaderboards?axis=duelist&limit=50"
-        : "/api/v1/leaderboards?axis=duelist&weight_class=" + encodeURIComponent(activeWeight) + "&limit=50";
+        : "/api/v1/leaderboards?axis=duelist&weight_class=" + encodeURIComponent(duelState.weight) + "&limit=50";
+      if (duelState.q) standingsUrl += "&q=" + encodeURIComponent(duelState.q);
+      if (offset > 0) standingsUrl += "&offset=" + String(offset);
+
       apiRequest("GET", standingsUrl)
         .then(function (res) {
-          if (state.routeVersion !== version) return;
-          clearNode(tableHost);
+          if (state.routeVersion !== version || standingsReqSeq !== mySeq) return;
+          standingsLoadingMore = false;
           if (!res.ok || !res.data || !res.data.ok) {
-            tableHost.appendChild(el("div", "callout-danger", "Failed to load standings (HTTP " + res.status + ")."));
+            if (!append) {
+              clearNode(tableHost);
+              tableHost.appendChild(el("div", "callout-danger", "Failed to load standings (HTTP " + res.status + ")."));
+            } else {
+              renderStandingsTable();
+            }
             return;
           }
-          var entries = Array.isArray(res.data.entries) ? res.data.entries : [];
-          if (entries.length === 0) {
-            var empty = el("div", "empty-state");
-            empty.appendChild(el("h3", "", "No verified entries in " + DUEL_BRACKET_LABELS[activeWeight] + " yet"));
-            empty.appendChild(el("p", "", "Pick a Duel above to race against the published Par Bot."));
-            tableHost.appendChild(empty);
-            return;
-          }
-          var wrap = el("div", "table-wrap");
-          var table = el("table", "data-table");
-          var thead = el("thead");
-          var hr = el("tr");
-          ["Rank", "@handle", "Rig (Attested)", "Duelist Cred", "Trust & Proof", "Action"].forEach(function (h) {
-            hr.appendChild(el("th", "", h));
-          });
-          thead.appendChild(hr);
-          table.appendChild(thead);
-
-          var tbody = el("tbody");
-          entries.forEach(function (e) {
-            var tr = el("tr");
-            tr.appendChild(el("td", "num", "#" + e.rank));
-            var handleTd = el("td");
-            handleTd.appendChild(navLink("/@" + encodeURIComponent(e.handle), "@" + e.handle));
-            tr.appendChild(handleTd);
-
-            var rigTd = el("td");
-            var rigRow = el("div", "badge-row");
-            (Array.isArray(e.rig_badges) ? e.rig_badges.slice(0, 3) : []).forEach(function (rb) {
-              rigRow.appendChild(badge(rb));
-            });
-            if (rigRow.childNodes.length === 0) rigRow.appendChild(el("span", "muted-text", "—"));
-            rigTd.appendChild(rigRow);
-            tr.appendChild(rigTd);
-
-            tr.appendChild(el("td", "num", String(e.score)));
-            var trustTd = el("td");
-            var trBadges = el("div", "badge-row");
-            trBadges.appendChild(badge("OIDC ✓", "ok"));
-            trBadges.appendChild(badge(e.eligibility_tier || "ranked", "claimed"));
-            trustTd.appendChild(trBadges);
-            tr.appendChild(trustTd);
-
-            var actTd = el("td");
-            actTd.appendChild(navLink("/@" + encodeURIComponent(e.handle), "Inspect Diff & Receipt", "btn-outline btn-sm"));
-            tr.appendChild(actTd);
-            tbody.appendChild(tr);
-          });
-          table.appendChild(tbody);
-          wrap.appendChild(table);
-          tableHost.appendChild(wrap);
+          var batch = Array.isArray(res.data.entries) ? res.data.entries : [];
+          standingsItems = append ? standingsItems.concat(batch) : batch;
+          standingsTotal = typeof res.data.total === "number" ? res.data.total : standingsItems.length;
+          standingsHasMore = typeof res.data.has_more === "boolean" ? res.data.has_more : standingsItems.length < standingsTotal;
+          renderStandingsTable();
         })
         .catch(function (err) {
-          if (state.routeVersion !== version) return;
-          clearNode(tableHost);
-          tableHost.appendChild(el("div", "callout-danger", err.message));
+          if (state.routeVersion !== version || standingsReqSeq !== mySeq) return;
+          standingsLoadingMore = false;
+          if (!append) {
+            clearNode(tableHost);
+            tableHost.appendChild(el("div", "callout-danger", err.message));
+          } else {
+            renderStandingsTable();
+          }
         });
     }
 
-    apiRequest("GET", "/api/v1/swarms?mode=duel&limit=20").then(function (res) {
-      if (state.routeVersion !== version) return;
-      loadedDuels = res.ok && res.data && Array.isArray(res.data.swarms) ? res.data.swarms : [];
-      renderDuelStrip();
-    }).catch(function (err) {
-      if (state.routeVersion !== version) return;
-      showAlert(err.message, "error");
-    });
+    function syncDuelControlsAndLoad() {
+      tabBtns.forEach(function (tb) { tb.el.setAttribute("aria-pressed", String(tb.id === duelState.weight)); });
+      statusBtns.forEach(function (sb) { sb.el.setAttribute("aria-pressed", String(sb.id === duelState.status)); });
+      duelSortSelect.value = duelState.sort === "votes" ? "popular" : duelState.sort;
+      infoBox.textContent = weightDesc[duelState.weight] || weightDesc.all;
+      resetDuelBtn.hidden = !hasActiveDuelFilters();
+      syncDuelUrl();
+      loadDuels(false);
+      loadStandings(false);
+    }
 
-    loadStandings();
+    resetDuelBtn.hidden = !hasActiveDuelFilters();
+    loadDuels(false);
+    loadStandings(false);
   }
 
   /* ── Screen 3: Swarm Detail (/s/<slug>) + Replay + Provisional/Horizon ─ */
@@ -1511,6 +2225,131 @@
     else challengeDialog.setAttribute("open", "");
   }
 
+  function buildReadOnlyBoardData(swarm, subs) {
+    var doneCount = Math.max(0, Number(swarm.done_card_count || 0));
+    var readyCount = Math.max(0, Number(swarm.ready_card_count || 0));
+    var totalCards = doneCount + readyCount;
+    var pct = totalCards > 0 ? (doneCount / totalCards) * 100 : 0;
+    var createdMs = Number(swarm.created_at || Date.now());
+    var updatedMs = Number(swarm.updated_at || createdMs);
+    var branch = swarm.default_branch || "main";
+
+    var epics = [
+      {
+        id: "CARDS",
+        title: "Board Progress (" + doneCount + "/" + totalCards + ")",
+        completion_pct: pct
+      }
+    ];
+    var cards = [];
+    var nodes = [];
+    var edges = [];
+
+    var capDone = Math.min(doneCount, 12);
+    var capReady = Math.min(readyCount, 12);
+    var prevId = null;
+
+    for (var i = 0; i < capDone; i += 1) {
+      var dId = "D-" + (i + 1);
+      var dItem = {
+        id: dId,
+        uid: dId,
+        epic_id: "CARDS",
+        title: "Completed card " + (i + 1) + (doneCount > capDone ? " (of " + doneCount + ")" : ""),
+        status: "done",
+        effective_status: "done",
+        actor: "",
+        start_ms: createdMs + i * 3600000,
+        end_ms: createdMs + (i + 1) * 3600000
+      };
+      cards.push(dItem);
+      nodes.push(dItem);
+      if (prevId) edges.push({ from: prevId, to: dId, cross_epic: false });
+      prevId = dId;
+    }
+
+    for (var j = 0; j < capReady; j += 1) {
+      var rId = "R-" + (j + 1);
+      var rItem = {
+        id: rId,
+        uid: rId,
+        epic_id: "CARDS",
+        title: "Ready card " + (j + 1) + (readyCount > capReady ? " (of " + readyCount + ")" : ""),
+        status: "ready",
+        effective_status: "ready",
+        actor: "",
+        start_ms: updatedMs + j * 3600000,
+        end_ms: updatedMs + (j + 1) * 3600000
+      };
+      cards.push(rItem);
+      nodes.push(rItem);
+      if (prevId) edges.push({ from: prevId, to: rId, cross_epic: false });
+      prevId = rId;
+    }
+
+    var safeSubs = Array.isArray(subs) ? subs.slice(0, 12) : [];
+    if (safeSubs.length > 0) {
+      var verifiedSubCount = safeSubs.filter(function (s) { return s.status === "verified"; }).length;
+      epics.push({
+        id: "PR-PROOFS",
+        title: "Verified PR Milestones",
+        completion_pct: (verifiedSubCount / safeSubs.length) * 100
+      });
+      var prevSubId = null;
+      safeSubs.forEach(function (s) {
+        var sId = "PR-" + s.pr_number;
+        var effStatus = s.status === "verified" ? "done" : (s.status === "provisional" ? "in_progress" : "blocked");
+        var subTime = Number(s.verified_at || s.attested_at || updatedMs);
+        var sItem = {
+          id: sId,
+          uid: sId,
+          epic_id: "PR-PROOFS",
+          title: "PR #" + s.pr_number + " (" + shortSha(s.commit_sha) + ") — " + (s.status || "submitted"),
+          status: effStatus,
+          effective_status: s.status || effStatus,
+          actor: s.handle ? "@" + s.handle : "",
+          start_ms: Number(s.attested_at || subTime),
+          end_ms: Math.max(subTime, Number(s.attested_at || subTime)) + 1800000
+        };
+        cards.push(sItem);
+        nodes.push(sItem);
+        if (prevSubId) edges.push({ from: prevSubId, to: sId, cross_epic: false });
+        prevSubId = sId;
+      });
+    }
+
+    return {
+      project: {
+        title: swarm.title + " · " + branch,
+        slug: swarm.slug
+      },
+      velocity: {
+        total_cards: totalCards,
+        done: doneCount,
+        ready: readyCount,
+        in_progress: safeSubs.filter(function (s) { return s.status === "provisional"; }).length,
+        blocked: 0,
+        completion_pct: pct
+      },
+      epics: epics,
+      cards: cards,
+      progress_map: {
+        nodes: nodes,
+        edges: edges
+      }
+    };
+  }
+
+  function buildFullProgressWidget(swarm, subs) {
+    var widget = document.createElement("cns-progress-map");
+    widget.setAttribute("mode", "subway");
+    widget.setAttribute("theme", state.theme);
+    if (typeof widget.setData === "function") {
+      widget.setData(buildReadOnlyBoardData(swarm, subs));
+    }
+    return widget;
+  }
+
   function renderSwarmDetailScreen(slug, params, version) {
     clearNode(mainEl);
     mainEl.appendChild(el("p", "muted-text", "Loading swarm " + slug + "…"));
@@ -1614,11 +2453,14 @@
 
       var tabNames = [
         { id: "overview", label: swarm.evaluator_kind === "bot_tournament" ? "Standings & Bot Replays" : "Cards & Progress" },
+        { id: "board", label: "SwarmCNS Board" },
         { id: "proofs", label: "Verified PR Proofs (" + subs.length + ")" },
         { id: "participants", label: "Participants & Rigs" },
         { id: "rules", label: "Rules, Oracle & Moderation Log" }
       ];
-      var activeTab = "overview";
+      var requestedTab = (params.get("tab") || "").trim();
+      var validDetailTabs = { overview: true, board: true, proofs: true, participants: true, rules: true };
+      var activeTab = validDetailTabs[requestedTab] ? requestedTab : "overview";
       var tabStrip = el("div", "tab-strip mb-2");
       var tabPanel = el("div", "");
       var tabBtns = [];
@@ -1666,6 +2508,48 @@
               state.activeReplay = window.SwarmReplayViewer.mount(emptyReplayHost, {});
             }
           }
+        } else if (activeTab === "board") {
+          var bPanel = el("section", "panel");
+          var bHead = el("div", "board-panel-head");
+          var bTitleWrap = el("div", "");
+          bTitleWrap.appendChild(el("h2", "section-title", "SwarmCNS Board"));
+          bTitleWrap.appendChild(el("p", "muted-text", "Live card progress and verified PR milestones rendered from public telemetry."));
+          bHead.appendChild(bTitleWrap);
+          bHead.appendChild(badge("Read-only public view · Fork & PR via cns join to contribute", "claimed"));
+          bPanel.appendChild(bHead);
+
+          bPanel.appendChild(buildFullProgressWidget(swarm, subs));
+
+          var repoPath = swarm.repo_full_name || "";
+          var branch = swarm.default_branch || "main";
+          var linksBar = el("div", "board-links-row mt-2");
+          if (repoPath) {
+            var encodedRepo = repoPath.split("/").map(encodeURIComponent).join("/");
+            var encodedBranch = branch.split("/").map(encodeURIComponent).join("/");
+            linksBar.appendChild(extLink("https://github.com/" + encodedRepo, "GitHub Repo ↗", "btn-outline btn-sm"));
+            linksBar.appendChild(extLink("https://github.com/" + encodedRepo + "/tree/" + encodedBranch + "/specs", "Browse specs/ ↗", "btn-outline btn-sm"));
+            linksBar.appendChild(extLink("https://github.com/" + encodedRepo + "/blob/" + encodedBranch + "/cns/hub.yaml", "Inspect cns/hub.yaml ↗", "btn-outline btn-sm"));
+          } else {
+            linksBar.appendChild(el("span", "muted-text", "Path B idea proposal — no GitHub repository linked yet."));
+          }
+          bPanel.appendChild(linksBar);
+
+          var joinTarget = repoPath || swarm.slug;
+          var joinCmd = "cns join " + joinTarget + " && cns ui";
+          var cmdBox = el("div", "board-cmd-box mt-2");
+          cmdBox.appendChild(el("div", "form-label mb-1", "Open a writable local SwarmCNS Dashboard in your fork:"));
+          var cmdRow = el("div", "board-cmd-row");
+          cmdRow.appendChild(el("pre", "cmd-block", joinCmd));
+          var copyJoinBtn = el("button", "btn-primary btn-sm", "Copy Command");
+          copyJoinBtn.type = "button";
+          copyJoinBtn.addEventListener("click", function () {
+            copyText(joinCmd, copyJoinBtn, "Copy Command");
+          });
+          cmdRow.appendChild(copyJoinBtn);
+          cmdBox.appendChild(cmdRow);
+          bPanel.appendChild(cmdBox);
+
+          tabPanel.appendChild(bPanel);
         } else if (activeTab === "proofs") {
           var pPanel = el("section", "panel");
           pPanel.appendChild(el("h2", "section-title mb-1", "Verified PR Proofs & Receipts"));
@@ -1972,40 +2856,192 @@
     head.appendChild(left);
     mainEl.appendChild(head);
 
-    var activeKind = params.get("kind") || "";
-    var pills = el("div", "filter-row mb-2");
-    var pillBtns = [];
-    var host = el("section", "highlights-grid");
+    var hlState = {
+      kind: params.get("kind") || "",
+      q: (params.get("q") || "").trim(),
+      view: getStoredViewMode(VIEW_KEY_HIGHLIGHTS, params.get("view")),
+      sortKey: "date",
+      sortDir: "desc"
+    };
 
-    [["", "All Results"], ["record_broken", "Records"], ["efficiency_upset", "Efficiency Upsets"], ["proof_cracked", "Proofs Cracked"], ["mega_swarm_shipped", "Mega-Swarms"], ["skeptic_catch", "Skeptic Catches"], ["bot_match_of_the_day", "Bot Matches"]].forEach(function (pair) {
+    var HIGHLIGHT_PAGE_SIZE = 12;
+    var hlItems = [];
+    var hlTotal = 0;
+    var hlHasMore = false;
+    var hlLoadingMore = false;
+    var hlReqSeq = 0;
+
+    var filterBar = el("section", "filter-bar");
+    filterBar.setAttribute("aria-label", "Filter highlights");
+
+    var row1 = el("div", "filter-row toolbar-split");
+    var pillWrap = el("div", "filter-row");
+    var pillBtns = [];
+    [
+      ["", "All"],
+      ["record_broken", "#1 Takeover"],
+      ["efficiency_upset", "Efficiency Upset"],
+      ["proof_cracked", "Proofs Cracked"],
+      ["mega_swarm_shipped", "Mega-Swarms"],
+      ["skeptic_catch", "Skeptic Catches"],
+      ["bot_match_of_the_day", "Bot Matches"],
+      ["weekly_duel_kickoff", "Duel Kickoffs"]
+    ].forEach(function (pair) {
       var b = el("button", "pill-btn", pair[1]);
       b.type = "button";
-      b.setAttribute("aria-pressed", String(activeKind === pair[0]));
+      b.setAttribute("aria-pressed", String(hlState.kind === pair[0]));
       b.addEventListener("click", function () {
-        activeKind = pair[0];
-        pillBtns.forEach(function (pb) { pb.el.setAttribute("aria-pressed", String(pb.id === activeKind)); });
-        window.history.replaceState({}, "", activeKind ? "/highlights?kind=" + encodeURIComponent(activeKind) : "/highlights");
-        loadHighlights();
+        hlState.kind = pair[0];
+        syncHlControlsAndLoad();
       });
       pillBtns.push({ id: pair[0], el: b });
-      pills.appendChild(b);
+      pillWrap.appendChild(b);
     });
-    mainEl.appendChild(pills);
+    var resetHlBtn = buildResetFiltersBtn(function () {
+      hlState.kind = "";
+      hlState.q = "";
+      hlState.sortKey = "date";
+      hlState.sortDir = "desc";
+      hlSearch.setValue("");
+      syncHlControlsAndLoad();
+    });
+    pillWrap.appendChild(resetHlBtn);
+    row1.appendChild(pillWrap);
+
+    var hlTools = el("div", "toolbar-tools");
+    var hlSearch = buildSearchControl(
+      hlState.q,
+      "Search highlights, swarms, @handle…",
+      "Search highlights",
+      function (val) {
+        if (hlState.q === val) return;
+        hlState.q = val;
+        syncHlControlsAndLoad();
+      }
+    );
+    hlTools.appendChild(hlSearch.el);
+
+    var hlViewToggle = buildViewToggle(hlState.view, function (nextView) {
+      hlState.view = nextView;
+      saveViewMode(VIEW_KEY_HIGHLIGHTS, nextView);
+      syncHlUrl();
+      renderHighlightsResults();
+    });
+    hlTools.appendChild(hlViewToggle.el);
+    row1.appendChild(hlTools);
+
+    filterBar.appendChild(row1);
+    mainEl.appendChild(filterBar);
+
+    var host = el("section", "");
     mainEl.appendChild(host);
 
-    function loadHighlights() {
+    var hlPaginationHost = el("div", "");
+    mainEl.appendChild(hlPaginationHost);
+
+    function hasActiveHlFilters() {
+      return Boolean(hlState.kind || hlState.q);
+    }
+
+    function syncHlUrl() {
+      var q = new URLSearchParams();
+      if (hlState.kind) q.set("kind", hlState.kind);
+      if (hlState.q) q.set("q", hlState.q);
+      if (hlState.view === "list") q.set("view", "list");
+      var qs = q.toString();
+      window.history.replaceState({}, "", qs ? "/highlights?" + qs : "/highlights");
+    }
+
+    function renderHighlightsResults() {
       clearNode(host);
-      host.appendChild(el("p", "muted-text", "Loading highlights…"));
-      var qs = activeKind ? "?kind=" + encodeURIComponent(activeKind) + "&limit=30" : "?limit=30";
-      apiRequest("GET", "/api/v1/highlights" + qs).then(function (res) {
-        if (state.routeVersion !== version) return;
-        clearNode(host);
-        var list = res.ok && res.data && Array.isArray(res.data.highlights) ? res.data.highlights : [];
-        if (list.length === 0) {
-          host.appendChild(el("div", "empty-state", "No notable results published in this category yet."));
-          return;
+      clearNode(hlPaginationHost);
+      if (hlItems.length === 0) {
+        var empty = el("div", "empty-state");
+        empty.appendChild(el("p", "", "No notable results published matching these filters yet."));
+        if (hasActiveHlFilters()) {
+          var clr = el("button", "btn-outline btn-sm mt-1", "Reset filters");
+          clr.type = "button";
+          clr.addEventListener("click", function () { resetHlBtn.click(); });
+          empty.appendChild(clr);
         }
-        list.forEach(function (h) {
+        host.appendChild(empty);
+        return;
+      }
+
+      if (hlState.view === "list") {
+        var sorted = hlItems.slice().sort(function (a, b) {
+          if (hlState.sortKey === "title") return compareSortValues(a.title, b.title, hlState.sortDir);
+          if (hlState.sortKey === "kind") return compareSortValues(NOTABLE_KIND_LABELS[a.kind] || a.kind, NOTABLE_KIND_LABELS[b.kind] || b.kind, hlState.sortDir);
+          if (hlState.sortKey === "swarm") return compareSortValues(a.swarm ? a.swarm.title : "", b.swarm ? b.swarm.title : "", hlState.sortDir);
+          if (hlState.sortKey === "delta") return compareSortValues(a.hero_delta || "", b.hero_delta || "", hlState.sortDir);
+          return compareSortValues(Number(a.created_at || 0), Number(b.created_at || 0), hlState.sortDir);
+        });
+
+        function onHlSort(key) {
+          if (hlState.sortKey === key) {
+            hlState.sortDir = hlState.sortDir === "asc" ? "desc" : "asc";
+          } else {
+            hlState.sortKey = key;
+            hlState.sortDir = key === "date" ? "desc" : "asc";
+          }
+          renderHighlightsResults();
+        }
+
+        var wrap = el("div", "table-wrap");
+        var tbl = el("table", "data-table");
+        var th = el("thead");
+        var hr = el("tr");
+        hr.appendChild(buildSortableHeader("Title", "title", hlState.sortKey, hlState.sortDir, onHlSort));
+        hr.appendChild(buildSortableHeader("Kind", "kind", hlState.sortKey, hlState.sortDir, onHlSort));
+        hr.appendChild(buildSortableHeader("Swarm", "swarm", hlState.sortKey, hlState.sortDir, onHlSort));
+        hr.appendChild(buildSortableHeader("Delta", "delta", hlState.sortKey, hlState.sortDir, onHlSort));
+        hr.appendChild(buildSortableHeader("Date", "date", hlState.sortKey, hlState.sortDir, onHlSort));
+        hr.appendChild(el("th", "", "Action"));
+        th.appendChild(hr);
+        tbl.appendChild(th);
+
+        var tb = el("tbody");
+        sorted.forEach(function (h) {
+          var tr = el("tr");
+          var titleTd = el("td", "list-swarm-cell");
+          titleTd.appendChild(navLink("/h/" + encodeURIComponent(h.id), h.title));
+          if (h.submission && h.submission.handle) {
+            titleTd.appendChild(el("div", "list-swarm-sub", "@" + h.submission.handle));
+          }
+          tr.appendChild(titleTd);
+
+          var kindTd = el("td");
+          kindTd.appendChild(badge(NOTABLE_KIND_LABELS[h.kind] || h.kind, "coral"));
+          tr.appendChild(kindTd);
+
+          var swTd = el("td");
+          if (h.swarm && h.swarm.slug) {
+            swTd.appendChild(navLink("/s/" + encodeURIComponent(h.swarm.slug), h.swarm.title));
+          } else {
+            swTd.appendChild(el("span", "muted-text", "—"));
+          }
+          tr.appendChild(swTd);
+
+          tr.appendChild(el("td", "num", h.hero_delta || "—"));
+          tr.appendChild(el("td", "num muted-text", formatDate(h.created_at)));
+
+          var actTd = el("td");
+          var actRow = el("div", "inline-actions");
+          actRow.appendChild(navLink("/h/" + encodeURIComponent(h.id), "Proof", "btn-outline btn-sm"));
+          if (h.swarm && h.swarm.slug) {
+            var beatHandle = h.submission && h.submission.handle ? "?beat=@" + encodeURIComponent(h.submission.handle) : "";
+            actRow.appendChild(navLink("/s/" + encodeURIComponent(h.swarm.slug) + beatHandle, "Beat", "btn-primary btn-sm"));
+          }
+          actTd.appendChild(actRow);
+          tr.appendChild(actTd);
+          tb.appendChild(tr);
+        });
+        tbl.appendChild(tb);
+        wrap.appendChild(tbl);
+        host.appendChild(wrap);
+      } else {
+        var grid = el("div", "highlights-grid");
+        hlItems.forEach(function (h) {
           var card = el("article", "highlight-card");
           card.appendChild(navLink("/h/" + encodeURIComponent(h.id), "", "").appendChild(buildOgPreview(h)).parentNode);
           var body = el("div", "highlight-body");
@@ -2017,15 +3053,69 @@
           body.appendChild(el("p", "muted-text", h.summary));
           body.appendChild(buildHighlightActions(h));
           card.appendChild(body);
-          host.appendChild(card);
+          grid.appendChild(card);
         });
+        host.appendChild(grid);
+      }
+
+      hlPaginationHost.appendChild(
+        buildPaginationBar(hlItems.length, hlTotal, hlHasMore, hlLoadingMore, function () {
+          loadHighlights(true);
+        })
+      );
+    }
+
+    function syncHlControlsAndLoad() {
+      pillBtns.forEach(function (pb) { pb.el.setAttribute("aria-pressed", String(pb.id === hlState.kind)); });
+      resetHlBtn.hidden = !hasActiveHlFilters();
+      syncHlUrl();
+      loadHighlights(false);
+    }
+
+    function loadHighlights(append) {
+      hlReqSeq += 1;
+      var mySeq = hlReqSeq;
+      var offset = append ? hlItems.length : 0;
+      if (append) {
+        hlLoadingMore = true;
+        clearNode(hlPaginationHost);
+        hlPaginationHost.appendChild(buildPaginationBar(hlItems.length, hlTotal, true, true, function () {}));
+      } else {
+        hlLoadingMore = false;
+        clearNode(host);
+        clearNode(hlPaginationHost);
+        host.appendChild(el("p", "muted-text", "Loading highlights…"));
+      }
+
+      var q = new URLSearchParams();
+      if (hlState.kind) q.set("kind", hlState.kind);
+      if (hlState.q) q.set("q", hlState.q);
+      q.set("limit", String(HIGHLIGHT_PAGE_SIZE));
+      q.set("offset", String(offset));
+
+      apiRequest("GET", "/api/v1/highlights?" + q.toString()).then(function (res) {
+        if (state.routeVersion !== version || hlReqSeq !== mySeq) return;
+        hlLoadingMore = false;
+        if (!res.ok || !res.data || !res.data.ok) {
+          showAlert("Failed to load highlights (HTTP " + res.status + ").", "error");
+          if (append) renderHighlightsResults();
+          return;
+        }
+        var batch = Array.isArray(res.data.highlights) ? res.data.highlights : [];
+        hlItems = append ? hlItems.concat(batch) : batch;
+        hlTotal = typeof res.data.total === "number" ? res.data.total : hlItems.length;
+        hlHasMore = typeof res.data.has_more === "boolean" ? res.data.has_more : hlItems.length < hlTotal;
+        renderHighlightsResults();
       }).catch(function (err) {
-        if (state.routeVersion !== version) return;
+        if (state.routeVersion !== version || hlReqSeq !== mySeq) return;
+        hlLoadingMore = false;
         showAlert(err.message, "error");
+        if (append) renderHighlightsResults();
       });
     }
 
-    loadHighlights();
+    resetHlBtn.hidden = !hasActiveHlFilters();
+    loadHighlights(false);
   }
 
   function renderHighlightDetailScreen(id, version) {
@@ -2106,7 +3196,8 @@
       axis: params.get("axis") || "overall",
       window: params.get("window") || "season0",
       weightClass: params.get("weight_class") || "",
-      swarm: requestedSwarm
+      swarm: requestedSwarm,
+      q: (params.get("q") || "").trim()
     };
 
     var boardStrip = el("div", "tab-strip board-switcher");
@@ -2125,6 +3216,8 @@
         if (bd.type !== "global" && bd.id !== "duels" && bd.type !== "swarm") {
           filters.weightClass = "";
         }
+        lbSortKey = "rank";
+        lbSortDir = "asc";
         syncBoardButtons();
         renderControlsAndLoad();
       });
@@ -2136,14 +3229,40 @@
     var bannerHost = el("div", "");
     mainEl.appendChild(bannerHost);
 
-    var controlsHost = el("div", "filter-row mb-2");
+    var controlsHost = el("div", "filter-row mb-2 toolbar-split");
     mainEl.appendChild(controlsHost);
 
     var host = el("div", "");
     mainEl.appendChild(host);
 
+    var lbPaginationHost = el("div", "");
+    mainEl.appendChild(lbPaginationHost);
+
     var swarmsSelectList = null;
     var reqSeq = 0;
+    var lbItems = [];
+    var lbTotal = 0;
+    var lbHasMore = false;
+    var lbLoadingMore = false;
+    var lbSortKey = "rank";
+    var lbSortDir = "asc";
+    var lbActiveSwarm = null;
+    var lbSearchCtrl = null;
+    var lbResetBtn = null;
+    var LB_PAGE_SIZE = 25;
+
+    function hasActiveLbFilters() {
+      var bd = findLeaderboardBoard(filters.board);
+      return Boolean(
+        filters.q ||
+        filters.weightClass ||
+        (bd.type === "global" && (filters.axis !== "overall" || filters.window !== "season0"))
+      );
+    }
+
+    function syncResetVisibility() {
+      if (lbResetBtn) lbResetBtn.hidden = !hasActiveLbFilters();
+    }
 
     function syncBoardButtons() {
       boardBtns.forEach(function (item) {
@@ -2171,6 +3290,7 @@
       } else if (bd.type === "rigs") {
         q.set("board", "rigs");
       }
+      if (filters.q) q.set("q", filters.q);
       var qs = q.toString();
       window.history.replaceState({}, "", qs ? "/leaderboard?" + qs : "/leaderboard");
     }
@@ -2186,256 +3306,494 @@
       });
       wcSel.addEventListener("change", function () {
         filters.weightClass = wcSel.value;
+        syncResetVisibility();
         onChange();
       });
       return wcSel;
     }
 
-    function loadGlobalBoard(mySeq) {
+    function appendLbTools(targetRow, onRefresh) {
+      var tools = el("div", "toolbar-tools");
+      lbSearchCtrl = buildSearchControl(
+        filters.q,
+        "Search @handle, rig, mode…",
+        "Search leaderboard",
+        function (val) {
+          if (filters.q === val) return;
+          filters.q = val;
+          syncResetVisibility();
+          syncLeaderboardUrl();
+          onRefresh();
+        }
+      );
+      tools.appendChild(lbSearchCtrl.el);
+
+      lbResetBtn = buildResetFiltersBtn(function () {
+        filters.q = "";
+        filters.axis = "overall";
+        filters.window = "season0";
+        filters.weightClass = "";
+        lbSortKey = "rank";
+        lbSortDir = "asc";
+        renderControlsAndLoad();
+      });
+      tools.appendChild(lbResetBtn);
+      syncResetVisibility();
+      targetRow.appendChild(tools);
+    }
+
+    function toggleLbSort(key, defaultAsc) {
+      if (lbSortKey === key) {
+        lbSortDir = lbSortDir === "asc" ? "desc" : "asc";
+      } else {
+        lbSortKey = key;
+        lbSortDir = defaultAsc ? "asc" : "desc";
+      }
+    }
+
+    function renderGlobalTable() {
+      clearNode(host);
+      clearNode(lbPaginationHost);
+      if (lbItems.length === 0) {
+        host.appendChild(el("div", "empty-state", filters.q ? "No ranked players match this search." : "No ranked players yet. Complete a verified PR or Duel to appear on the board."));
+        return;
+      }
+      var sorted = lbItems.slice().sort(function (a, b) {
+        if (lbSortKey === "handle") return compareSortValues(a.handle, b.handle, lbSortDir);
+        if (lbSortKey === "rank") return compareSortValues(Number(a.rank || 0), Number(b.rank || 0), lbSortDir);
+        return compareSortValues(Number(a[lbSortKey] || 0), Number(b[lbSortKey] || 0), lbSortDir);
+      });
+      function onSort(k) {
+        toggleLbSort(k, k === "rank" || k === "handle");
+        renderGlobalTable();
+      }
+      var wrap = el("div", "table-wrap");
+      var tbl = el("table", "data-table");
+      var th = el("thead");
+      var hr = el("tr");
+      hr.appendChild(buildSortableHeader("Rank", "rank", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("@handle", "handle", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Score", "score", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Duelist", "duelist_cred", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Builder", "builder_cred", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Skeptic", "skeptic_cred", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Host", "host_cred", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Community", "community_cred", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(el("th", "", "Attested Rigs"));
+      th.appendChild(hr);
+      tbl.appendChild(th);
+      var tb = el("tbody");
+      sorted.forEach(function (e) {
+        var tr = el("tr");
+        tr.appendChild(el("td", "num", "#" + e.rank));
+        var hTd = el("td");
+        hTd.appendChild(navLink("/@" + encodeURIComponent(e.handle), "@" + e.handle));
+        tr.appendChild(hTd);
+        tr.appendChild(el("td", "num", String(e.score)));
+        tr.appendChild(el("td", "num", String(e.duelist_cred)));
+        tr.appendChild(el("td", "num", String(e.builder_cred)));
+        tr.appendChild(el("td", "num", String(e.skeptic_cred)));
+        tr.appendChild(el("td", "num", String(e.host_cred)));
+        tr.appendChild(el("td", "num muted-text", String(e.community_cred)));
+        tr.appendChild(renderRigBadgeCell(e.rig_badges));
+        tb.appendChild(tr);
+      });
+      tbl.appendChild(tb);
+      wrap.appendChild(tbl);
+      host.appendChild(wrap);
+      lbPaginationHost.appendChild(
+        buildPaginationBar(lbItems.length, lbTotal, lbHasMore, lbLoadingMore, function () {
+          reqSeq += 1;
+          loadGlobalBoard(reqSeq, true);
+        })
+      );
+    }
+
+    function loadGlobalBoard(mySeq, append) {
+      var offset = append ? lbItems.length : 0;
       var q = new URLSearchParams({
         board: "global",
         axis: filters.axis,
         window: filters.window,
-        limit: "50"
+        limit: String(LB_PAGE_SIZE),
+        offset: String(offset)
       });
       if (filters.weightClass) q.set("weight_class", filters.weightClass);
+      if (filters.q) q.set("q", filters.q);
 
-      clearNode(host);
-      host.appendChild(el("p", "muted-text", "Loading leaderboard…"));
+      if (append) {
+        lbLoadingMore = true;
+        clearNode(lbPaginationHost);
+        lbPaginationHost.appendChild(buildPaginationBar(lbItems.length, lbTotal, true, true, function () {}));
+      } else {
+        lbLoadingMore = false;
+        clearNode(host);
+        clearNode(lbPaginationHost);
+        host.appendChild(el("p", "muted-text", "Loading leaderboard…"));
+      }
 
       apiRequest("GET", "/api/v1/leaderboards?" + q.toString()).then(function (res) {
         if (state.routeVersion !== version || reqSeq !== mySeq) return;
-        clearNode(host);
+        lbLoadingMore = false;
         if (!res.ok || !res.data || !res.data.ok) {
-          host.appendChild(el("div", "callout-danger", "Failed to load leaderboard (HTTP " + res.status + ")."));
+          if (!append) {
+            clearNode(host);
+            host.appendChild(el("div", "callout-danger", "Failed to load leaderboard (HTTP " + res.status + ")."));
+          } else {
+            renderGlobalTable();
+          }
           return;
         }
-        var entries = Array.isArray(res.data.entries) ? res.data.entries : [];
-        if (entries.length === 0) {
-          host.appendChild(el("div", "empty-state", "No ranked players yet. Complete a verified PR or Duel to appear on the board."));
-          return;
-        }
-        var wrap = el("div", "table-wrap");
-        var tbl = el("table", "data-table");
-        var th = el("thead");
-        var hr = el("tr");
-        ["Rank", "@handle", "Score", "Duelist", "Builder", "Skeptic", "Host", "Community", "Attested Rigs"].forEach(function (c) {
-          hr.appendChild(el("th", "", c));
-        });
-        th.appendChild(hr);
-        tbl.appendChild(th);
-        var tb = el("tbody");
-        entries.forEach(function (e) {
-          var tr = el("tr");
-          tr.appendChild(el("td", "num", "#" + e.rank));
-          var hTd = el("td");
-          hTd.appendChild(navLink("/@" + encodeURIComponent(e.handle), "@" + e.handle));
-          tr.appendChild(hTd);
-          tr.appendChild(el("td", "num", String(e.score)));
-          tr.appendChild(el("td", "num", String(e.duelist_cred)));
-          tr.appendChild(el("td", "num", String(e.builder_cred)));
-          tr.appendChild(el("td", "num", String(e.skeptic_cred)));
-          tr.appendChild(el("td", "num", String(e.host_cred)));
-          tr.appendChild(el("td", "num muted-text", String(e.community_cred)));
-          tr.appendChild(renderRigBadgeCell(e.rig_badges));
-          tb.appendChild(tr);
-        });
-        tbl.appendChild(tb);
-        wrap.appendChild(tbl);
-        host.appendChild(wrap);
+        var batch = Array.isArray(res.data.entries) ? res.data.entries : [];
+        lbItems = append ? lbItems.concat(batch) : batch;
+        lbTotal = typeof res.data.total === "number" ? res.data.total : lbItems.length;
+        lbHasMore = typeof res.data.has_more === "boolean" ? res.data.has_more : lbItems.length < lbTotal;
+        renderGlobalTable();
       }).catch(function (err) {
         if (state.routeVersion !== version || reqSeq !== mySeq) return;
+        lbLoadingMore = false;
         showAlert(err.message, "error");
+        if (append) renderGlobalTable();
       });
     }
 
-    function loadDomainBoard(bd, mySeq) {
+    function renderDomainTable(bd) {
+      clearNode(host);
+      clearNode(lbPaginationHost);
+      if (lbItems.length === 0) {
+        host.appendChild(el("div", "empty-state", filters.q ? "No entries match this search in " + bd.label + "." : "No settled ranked entries in " + bd.label + " yet."));
+        return;
+      }
+      var sorted = lbItems.slice().sort(function (a, b) {
+        if (lbSortKey === "handle") return compareSortValues(a.handle, b.handle, lbSortDir);
+        if (lbSortKey === "rank") return compareSortValues(Number(a.rank || 0), Number(b.rank || 0), lbSortDir);
+        return compareSortValues(Number(a[lbSortKey] || 0), Number(b[lbSortKey] || 0), lbSortDir);
+      });
+      function onSort(k) {
+        toggleLbSort(k, k === "rank" || k === "handle");
+        renderDomainTable(bd);
+      }
+      var wrap = el("div", "table-wrap");
+      var tbl = el("table", "data-table");
+      var th = el("thead");
+      var hr = el("tr");
+      hr.appendChild(buildSortableHeader("Rank", "rank", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("@handle", "handle", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Domain Cred", "score", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Verified Solves", "verified_count", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Overall Ranked", "total_cred", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(el("th", "", "Attested Rigs"));
+      th.appendChild(hr);
+      tbl.appendChild(th);
+      var tb = el("tbody");
+      sorted.forEach(function (e) {
+        var tr = el("tr");
+        tr.appendChild(el("td", "num", "#" + e.rank));
+        var hTd = el("td");
+        hTd.appendChild(navLink("/@" + encodeURIComponent(e.handle), "@" + e.handle));
+        tr.appendChild(hTd);
+        tr.appendChild(el("td", "num", String(e.score)));
+        tr.appendChild(el("td", "num", String(e.verified_count !== undefined ? e.verified_count : 0)));
+        tr.appendChild(el("td", "num", String(e.total_cred)));
+        tr.appendChild(renderRigBadgeCell(e.rig_badges));
+        tb.appendChild(tr);
+      });
+      tbl.appendChild(tb);
+      wrap.appendChild(tbl);
+      host.appendChild(wrap);
+      lbPaginationHost.appendChild(
+        buildPaginationBar(lbItems.length, lbTotal, lbHasMore, lbLoadingMore, function () {
+          reqSeq += 1;
+          loadDomainBoard(bd, reqSeq, true);
+        })
+      );
+    }
+
+    function loadDomainBoard(bd, mySeq, append) {
+      var offset = append ? lbItems.length : 0;
       var q = new URLSearchParams({
         board: "domain",
         domain: bd.domain,
-        limit: "50"
+        limit: String(LB_PAGE_SIZE),
+        offset: String(offset)
       });
       if (bd.id === "duels" && filters.weightClass) {
         q.set("weight_class", filters.weightClass);
       }
+      if (filters.q) q.set("q", filters.q);
 
-      clearNode(host);
-      host.appendChild(el("p", "muted-text", "Loading " + bd.label + " standings…"));
+      if (append) {
+        lbLoadingMore = true;
+        clearNode(lbPaginationHost);
+        lbPaginationHost.appendChild(buildPaginationBar(lbItems.length, lbTotal, true, true, function () {}));
+      } else {
+        lbLoadingMore = false;
+        clearNode(host);
+        clearNode(lbPaginationHost);
+        host.appendChild(el("p", "muted-text", "Loading " + bd.label + " standings…"));
+      }
 
       apiRequest("GET", "/api/v1/leaderboards?" + q.toString()).then(function (res) {
         if (state.routeVersion !== version || reqSeq !== mySeq) return;
-        clearNode(host);
+        lbLoadingMore = false;
         if (!res.ok || !res.data || !res.data.ok) {
-          host.appendChild(el("div", "callout-danger", "Failed to load domain leaderboard (HTTP " + res.status + ")."));
+          if (!append) {
+            clearNode(host);
+            host.appendChild(el("div", "callout-danger", "Failed to load domain leaderboard (HTTP " + res.status + ")."));
+          } else {
+            renderDomainTable(bd);
+          }
           return;
         }
-        var entries = Array.isArray(res.data.entries) ? res.data.entries : [];
-        if (entries.length === 0) {
-          host.appendChild(el("div", "empty-state", "No settled ranked entries in " + bd.label + " yet."));
-          return;
-        }
-        var wrap = el("div", "table-wrap");
-        var tbl = el("table", "data-table");
-        var th = el("thead");
-        var hr = el("tr");
-        ["Rank", "@handle", "Domain Cred", "Verified Solves", "Overall Ranked", "Attested Rigs"].forEach(function (c) {
-          hr.appendChild(el("th", "", c));
-        });
-        th.appendChild(hr);
-        tbl.appendChild(th);
-        var tb = el("tbody");
-        entries.forEach(function (e) {
-          var tr = el("tr");
-          tr.appendChild(el("td", "num", "#" + e.rank));
-          var hTd = el("td");
-          hTd.appendChild(navLink("/@" + encodeURIComponent(e.handle), "@" + e.handle));
-          tr.appendChild(hTd);
-          tr.appendChild(el("td", "num", String(e.score)));
-          tr.appendChild(el("td", "num", String(e.verified_count !== undefined ? e.verified_count : 0)));
-          tr.appendChild(el("td", "num", String(e.total_cred)));
-          tr.appendChild(renderRigBadgeCell(e.rig_badges));
-          tb.appendChild(tr);
-        });
-        tbl.appendChild(tb);
-        wrap.appendChild(tbl);
-        host.appendChild(wrap);
+        var batch = Array.isArray(res.data.entries) ? res.data.entries : [];
+        lbItems = append ? lbItems.concat(batch) : batch;
+        lbTotal = typeof res.data.total === "number" ? res.data.total : lbItems.length;
+        lbHasMore = typeof res.data.has_more === "boolean" ? res.data.has_more : lbItems.length < lbTotal;
+        renderDomainTable(bd);
       }).catch(function (err) {
         if (state.routeVersion !== version || reqSeq !== mySeq) return;
+        lbLoadingMore = false;
         showAlert(err.message, "error");
+        if (append) renderDomainTable(bd);
       });
     }
 
-    function loadSwarmStandings(mySeq) {
+    function renderSwarmStandingsTable() {
       clearNode(host);
+      clearNode(lbPaginationHost);
+      var sw = lbActiveSwarm || {};
+
+      var swHead = el("div", "swarm-standings-head panel");
+      var swInfo = el("div", "");
+      swInfo.appendChild(el("strong", "", sw.title || filters.swarm));
+      var metaRow = el("div", "badge-row mt-1");
+      if (sw.mode) metaRow.appendChild(badge(MODE_LABELS[sw.mode] || sw.mode, sw.mode === "duel" ? "coral" : "claimed"));
+      if (sw.verification_oracle) metaRow.appendChild(badge(ORACLE_LABELS[sw.verification_oracle] || sw.verification_oracle, sw.verification_oracle === "lean4_kernel" ? "purple" : ""));
+      if (sw.metric_direction) metaRow.appendChild(badge("Direction: " + sw.metric_direction));
+      swInfo.appendChild(metaRow);
+      swHead.appendChild(swInfo);
+      if (sw.slug) {
+        swHead.appendChild(navLink("/s/" + encodeURIComponent(sw.slug), "Open Challenge →", "btn-outline btn-sm"));
+      }
+      host.appendChild(swHead);
+
+      if (lbItems.length === 0) {
+        host.appendChild(el("div", "empty-state", filters.q ? "No submissions match this search." : "No verified submissions recorded for this challenge yet."));
+        return;
+      }
+
+      var sorted = lbItems.slice().sort(function (a, b) {
+        if (lbSortKey === "handle") return compareSortValues(a.handle, b.handle, lbSortDir);
+        if (lbSortKey === "metric") return compareSortValues(a.primary_metric_value, b.primary_metric_value, lbSortDir);
+        if (lbSortKey === "cost") return compareSortValues(a.verified_cost_usd_micros, b.verified_cost_usd_micros, lbSortDir);
+        if (lbSortKey === "bracket") return compareSortValues(a.weight_class || "", b.weight_class || "", lbSortDir);
+        return compareSortValues(Number(a.rank || 0), Number(b.rank || 0), lbSortDir);
+      });
+      function onSort(k) {
+        toggleLbSort(k, k === "rank" || k === "handle" || k === "cost" || k === "bracket");
+        renderSwarmStandingsTable();
+      }
+
+      var wrap = el("div", "table-wrap");
+      var tbl = el("table", "data-table");
+      var th = el("thead");
+      var hr = el("tr");
+      hr.appendChild(buildSortableHeader("Rank", "rank", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("@handle", "handle", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader(sw.metric_name || "Metric", "metric", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Cost $/solve", "cost", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(el("th", "", "PR / Commit"));
+      hr.appendChild(buildSortableHeader("Bracket", "bracket", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(el("th", "", "Action"));
+      th.appendChild(hr);
+      tbl.appendChild(th);
+      var tb = el("tbody");
+      sorted.forEach(function (e) {
+        var tr = el("tr");
+        tr.appendChild(el("td", "num", "#" + e.rank));
+        var hTd = el("td");
+        var hWrap = el("div", "badge-row");
+        hWrap.appendChild(navLink("/@" + encodeURIComponent(e.handle), "@" + e.handle));
+        if (e.is_par_bot) hWrap.appendChild(badge("Par Bot", "purple"));
+        hTd.appendChild(hWrap);
+        tr.appendChild(hTd);
+        tr.appendChild(el("td", "num", e.primary_metric_value !== null && e.primary_metric_value !== undefined ? String(e.primary_metric_value) : "—"));
+        tr.appendChild(el("td", "num", formatUsdMicros(e.verified_cost_usd_micros)));
+        var prText = (e.pr_number ? "#" + e.pr_number + " · " : "") + shortSha(e.commit_sha);
+        tr.appendChild(el("td", "mono", prText));
+        tr.appendChild(el("td", "", WEIGHT_LABELS[e.weight_class] || e.weight_class || "—"));
+        var acTd = el("td");
+        var targetSlug = sw.slug || filters.swarm;
+        acTd.appendChild(navLink(
+          "/s/" + encodeURIComponent(targetSlug),
+          e.replay_r2_key ? "Replay" : "Inspect",
+          e.replay_r2_key ? "btn-primary btn-sm" : "btn-outline btn-sm"
+        ));
+        tr.appendChild(acTd);
+        tb.appendChild(tr);
+      });
+      tbl.appendChild(tb);
+      wrap.appendChild(tbl);
+      host.appendChild(wrap);
+      lbPaginationHost.appendChild(
+        buildPaginationBar(lbItems.length, lbTotal, lbHasMore, lbLoadingMore, function () {
+          reqSeq += 1;
+          loadSwarmStandings(reqSeq, true);
+        })
+      );
+    }
+
+    function loadSwarmStandings(mySeq, append) {
       if (!filters.swarm) {
+        clearNode(host);
+        clearNode(lbPaginationHost);
         host.appendChild(el("div", "empty-state", "Choose a challenge above to view native standings."));
         return;
       }
-      host.appendChild(el("p", "muted-text", "Loading standings for " + filters.swarm + "…"));
-      var q = new URLSearchParams({ board: "swarm", swarm: filters.swarm, limit: "50" });
+      var offset = append ? lbItems.length : 0;
+      if (append) {
+        lbLoadingMore = true;
+        clearNode(lbPaginationHost);
+        lbPaginationHost.appendChild(buildPaginationBar(lbItems.length, lbTotal, true, true, function () {}));
+      } else {
+        lbLoadingMore = false;
+        clearNode(host);
+        clearNode(lbPaginationHost);
+        host.appendChild(el("p", "muted-text", "Loading standings for " + filters.swarm + "…"));
+      }
+      var q = new URLSearchParams({
+        board: "swarm",
+        swarm: filters.swarm,
+        limit: String(LB_PAGE_SIZE),
+        offset: String(offset)
+      });
       if (filters.weightClass) q.set("weight_class", filters.weightClass);
+      if (filters.q) q.set("q", filters.q);
 
       apiRequest("GET", "/api/v1/leaderboards?" + q.toString()).then(function (res) {
         if (state.routeVersion !== version || reqSeq !== mySeq) return;
-        clearNode(host);
+        lbLoadingMore = false;
         if (!res.ok || !res.data || !res.data.ok) {
-          host.appendChild(el("div", "callout-danger", "Failed to load challenge standings (HTTP " + res.status + ")."));
+          if (!append) {
+            clearNode(host);
+            host.appendChild(el("div", "callout-danger", "Failed to load challenge standings (HTTP " + res.status + ")."));
+          } else {
+            renderSwarmStandingsTable();
+          }
           return;
         }
-        var sw = res.data.swarm || {};
-        var entries = Array.isArray(res.data.entries) ? res.data.entries : [];
-
-        var swHead = el("div", "swarm-standings-head panel");
-        var swInfo = el("div", "");
-        swInfo.appendChild(el("strong", "", sw.title || filters.swarm));
-        var metaRow = el("div", "badge-row mt-1");
-        if (sw.mode) metaRow.appendChild(badge(MODE_LABELS[sw.mode] || sw.mode, sw.mode === "duel" ? "coral" : "claimed"));
-        if (sw.verification_oracle) metaRow.appendChild(badge(ORACLE_LABELS[sw.verification_oracle] || sw.verification_oracle, sw.verification_oracle === "lean4_kernel" ? "purple" : ""));
-        if (sw.metric_direction) metaRow.appendChild(badge("Direction: " + sw.metric_direction));
-        swInfo.appendChild(metaRow);
-        swHead.appendChild(swInfo);
-        if (sw.slug) {
-          swHead.appendChild(navLink("/s/" + encodeURIComponent(sw.slug), "Open Challenge →", "btn-outline btn-sm"));
-        }
-        host.appendChild(swHead);
-
-        if (entries.length === 0) {
-          host.appendChild(el("div", "empty-state", "No verified submissions recorded for this challenge yet."));
-          return;
-        }
-        var wrap = el("div", "table-wrap");
-        var tbl = el("table", "data-table");
-        var th = el("thead");
-        var hr = el("tr");
-        ["Rank", "@handle", sw.metric_name || "Metric", "Cost $/solve", "PR / Commit", "Bracket", "Action"].forEach(function (c) {
-          hr.appendChild(el("th", "", c));
-        });
-        th.appendChild(hr);
-        tbl.appendChild(th);
-        var tb = el("tbody");
-        entries.forEach(function (e) {
-          var tr = el("tr");
-          tr.appendChild(el("td", "num", "#" + e.rank));
-          var hTd = el("td");
-          var hWrap = el("div", "badge-row");
-          hWrap.appendChild(navLink("/@" + encodeURIComponent(e.handle), "@" + e.handle));
-          if (e.is_par_bot) hWrap.appendChild(badge("Par Bot", "purple"));
-          hTd.appendChild(hWrap);
-          tr.appendChild(hTd);
-          tr.appendChild(el("td", "num", e.primary_metric_value !== null && e.primary_metric_value !== undefined ? String(e.primary_metric_value) : "—"));
-          tr.appendChild(el("td", "num", formatUsdMicros(e.verified_cost_usd_micros)));
-          var prText = (e.pr_number ? "#" + e.pr_number + " · " : "") + shortSha(e.commit_sha);
-          tr.appendChild(el("td", "mono", prText));
-          tr.appendChild(el("td", "", WEIGHT_LABELS[e.weight_class] || e.weight_class || "—"));
-          var acTd = el("td");
-          var targetSlug = sw.slug || filters.swarm;
-          acTd.appendChild(navLink(
-            "/s/" + encodeURIComponent(targetSlug),
-            e.replay_r2_key ? "Replay" : "Inspect",
-            e.replay_r2_key ? "btn-primary btn-sm" : "btn-outline btn-sm"
-          ));
-          tr.appendChild(acTd);
-          tb.appendChild(tr);
-        });
-        tbl.appendChild(tb);
-        wrap.appendChild(tbl);
-        host.appendChild(wrap);
+        lbActiveSwarm = res.data.swarm || {};
+        var batch = Array.isArray(res.data.entries) ? res.data.entries : [];
+        lbItems = append ? lbItems.concat(batch) : batch;
+        lbTotal = typeof res.data.total === "number" ? res.data.total : lbItems.length;
+        lbHasMore = typeof res.data.has_more === "boolean" ? res.data.has_more : lbItems.length < lbTotal;
+        renderSwarmStandingsTable();
       }).catch(function (err) {
         if (state.routeVersion !== version || reqSeq !== mySeq) return;
+        lbLoadingMore = false;
         showAlert(err.message, "error");
+        if (append) renderSwarmStandingsTable();
       });
     }
 
-    function loadRigsBoard(mySeq) {
+    function renderRigsTable() {
       clearNode(host);
-      host.appendChild(el("p", "muted-text", "Loading verified rigs leaderboard…"));
-      apiRequest("GET", "/api/v1/leaderboards?board=rigs&limit=50").then(function (res) {
-        if (state.routeVersion !== version || reqSeq !== mySeq) return;
+      clearNode(lbPaginationHost);
+      if (lbItems.length === 0) {
+        host.appendChild(el("div", "empty-state", filters.q ? "No attested rigs match this search." : "No OIDC-verified rig receipts recorded yet."));
+        return;
+      }
+      var sorted = lbItems.slice().sort(function (a, b) {
+        if (lbSortKey === "rig") return compareSortValues(a.rig, b.rig, lbSortDir);
+        if (lbSortKey === "solves") return compareSortValues(Number(a.verified_solves || 0), Number(b.verified_solves || 0), lbSortDir);
+        if (lbSortKey === "users") return compareSortValues(Number(a.unique_users || 0), Number(b.unique_users || 0), lbSortDir);
+        if (lbSortKey === "cost") return compareSortValues(a.median_cost_usd_micros, b.median_cost_usd_micros, lbSortDir);
+        return compareSortValues(Number(a.rank || 0), Number(b.rank || 0), lbSortDir);
+      });
+      function onSort(k) {
+        toggleLbSort(k, k === "rank" || k === "rig" || k === "cost");
+        renderRigsTable();
+      }
+      var wrap = el("div", "table-wrap");
+      var tbl = el("table", "data-table");
+      var th = el("thead");
+      var hr = el("tr");
+      hr.appendChild(buildSortableHeader("Rank", "rank", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Attested Rig", "rig", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Verified Solves", "solves", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Unique Contributors", "users", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(buildSortableHeader("Median $/solve", "cost", lbSortKey, lbSortDir, onSort));
+      hr.appendChild(el("th", "", "Top Modes"));
+      th.appendChild(hr);
+      tbl.appendChild(th);
+      var tb = el("tbody");
+      sorted.forEach(function (e) {
+        var tr = el("tr");
+        tr.appendChild(el("td", "num", "#" + e.rank));
+        var rigTd = el("td");
+        rigTd.appendChild(badge(e.rig, "ok"));
+        tr.appendChild(rigTd);
+        tr.appendChild(el("td", "num", String(e.verified_solves)));
+        tr.appendChild(el("td", "num", String(e.unique_users)));
+        tr.appendChild(el("td", "num", formatUsdMicros(e.median_cost_usd_micros)));
+        var modesTd = el("td");
+        var mRow = el("div", "badge-row");
+        (Array.isArray(e.modes) ? e.modes.slice(0, 4) : []).forEach(function (m) {
+          mRow.appendChild(badge(MODE_LABELS[m] || m));
+        });
+        if (mRow.childNodes.length === 0) mRow.appendChild(el("span", "muted-text", "—"));
+        modesTd.appendChild(mRow);
+        tr.appendChild(modesTd);
+        tb.appendChild(tr);
+      });
+      tbl.appendChild(tb);
+      wrap.appendChild(tbl);
+      host.appendChild(wrap);
+      lbPaginationHost.appendChild(
+        buildPaginationBar(lbItems.length, lbTotal, lbHasMore, lbLoadingMore, function () {
+          reqSeq += 1;
+          loadRigsBoard(reqSeq, true);
+        })
+      );
+    }
+
+    function loadRigsBoard(mySeq, append) {
+      var offset = append ? lbItems.length : 0;
+      if (append) {
+        lbLoadingMore = true;
+        clearNode(lbPaginationHost);
+        lbPaginationHost.appendChild(buildPaginationBar(lbItems.length, lbTotal, true, true, function () {}));
+      } else {
+        lbLoadingMore = false;
         clearNode(host);
+        clearNode(lbPaginationHost);
+        host.appendChild(el("p", "muted-text", "Loading verified rigs leaderboard…"));
+      }
+      var rigsUrl = "/api/v1/leaderboards?board=rigs&limit=" + String(LB_PAGE_SIZE) + "&offset=" + String(offset);
+      if (filters.q) rigsUrl += "&q=" + encodeURIComponent(filters.q);
+
+      apiRequest("GET", rigsUrl).then(function (res) {
+        if (state.routeVersion !== version || reqSeq !== mySeq) return;
+        lbLoadingMore = false;
         if (!res.ok || !res.data || !res.data.ok) {
-          host.appendChild(el("div", "callout-danger", "Failed to load rigs leaderboard (HTTP " + res.status + ")."));
+          if (!append) {
+            clearNode(host);
+            host.appendChild(el("div", "callout-danger", "Failed to load rigs leaderboard (HTTP " + res.status + ")."));
+          } else {
+            renderRigsTable();
+          }
           return;
         }
-        var entries = Array.isArray(res.data.entries) ? res.data.entries : [];
-        if (entries.length === 0) {
-          host.appendChild(el("div", "empty-state", "No OIDC-verified rig receipts recorded yet."));
-          return;
-        }
-        var wrap = el("div", "table-wrap");
-        var tbl = el("table", "data-table");
-        var th = el("thead");
-        var hr = el("tr");
-        ["Rank", "Attested Rig", "Verified Solves", "Unique Contributors", "Median $/solve", "Top Modes"].forEach(function (c) {
-          hr.appendChild(el("th", "", c));
-        });
-        th.appendChild(hr);
-        tbl.appendChild(th);
-        var tb = el("tbody");
-        entries.forEach(function (e) {
-          var tr = el("tr");
-          tr.appendChild(el("td", "num", "#" + e.rank));
-          var rigTd = el("td");
-          rigTd.appendChild(badge(e.rig, "ok"));
-          tr.appendChild(rigTd);
-          tr.appendChild(el("td", "num", String(e.verified_solves)));
-          tr.appendChild(el("td", "num", String(e.unique_users)));
-          tr.appendChild(el("td", "num", formatUsdMicros(e.median_cost_usd_micros)));
-          var modesTd = el("td");
-          var mRow = el("div", "badge-row");
-          (Array.isArray(e.modes) ? e.modes.slice(0, 4) : []).forEach(function (m) {
-            mRow.appendChild(badge(MODE_LABELS[m] || m));
-          });
-          if (mRow.childNodes.length === 0) mRow.appendChild(el("span", "muted-text", "—"));
-          modesTd.appendChild(mRow);
-          tr.appendChild(modesTd);
-          tb.appendChild(tr);
-        });
-        tbl.appendChild(tb);
-        wrap.appendChild(tbl);
-        host.appendChild(wrap);
+        var batch = Array.isArray(res.data.entries) ? res.data.entries : [];
+        lbItems = append ? lbItems.concat(batch) : batch;
+        lbTotal = typeof res.data.total === "number" ? res.data.total : lbItems.length;
+        lbHasMore = typeof res.data.has_more === "boolean" ? res.data.has_more : lbItems.length < lbTotal;
+        renderRigsTable();
       }).catch(function (err) {
         if (state.routeVersion !== version || reqSeq !== mySeq) return;
+        lbLoadingMore = false;
         showAlert(err.message, "error");
+        if (append) renderRigsTable();
       });
     }
 
@@ -2445,10 +3803,14 @@
       var bd = findLeaderboardBoard(filters.board);
       clearNode(bannerHost);
       clearNode(controlsHost);
+      clearNode(lbPaginationHost);
+      controlsHost.hidden = false;
       syncLeaderboardUrl();
 
+      var leftControls = el("div", "filter-row");
+      controlsHost.appendChild(leftControls);
+
       if (bd.type === "global") {
-        controlsHost.hidden = false;
         var axisStrip = el("div", "tab-strip");
         var axisBtns = [];
         ["overall", "duelist", "builder", "skeptic", "host"].forEach(function (ax) {
@@ -2459,14 +3821,15 @@
           b.addEventListener("click", function () {
             filters.axis = ax;
             axisBtns.forEach(function (ab) { ab.el.setAttribute("aria-pressed", String(ab.id === ax)); });
+            syncResetVisibility();
             syncLeaderboardUrl();
             reqSeq += 1;
-            loadGlobalBoard(reqSeq);
+            loadGlobalBoard(reqSeq, false);
           });
           axisBtns.push({ id: ax, el: b });
           axisStrip.appendChild(b);
         });
-        controlsHost.appendChild(axisStrip);
+        leftControls.appendChild(axisStrip);
 
         var winSel = el("select", "select-control");
         winSel.setAttribute("aria-label", "Ranking window");
@@ -2478,18 +3841,23 @@
         });
         winSel.addEventListener("change", function () {
           filters.window = winSel.value;
+          syncResetVisibility();
           syncLeaderboardUrl();
           reqSeq += 1;
-          loadGlobalBoard(reqSeq);
+          loadGlobalBoard(reqSeq, false);
         });
-        controlsHost.appendChild(winSel);
+        leftControls.appendChild(winSel);
 
-        controlsHost.appendChild(makeWeightClassSelect(function () {
+        leftControls.appendChild(makeWeightClassSelect(function () {
           syncLeaderboardUrl();
           reqSeq += 1;
-          loadGlobalBoard(reqSeq);
+          loadGlobalBoard(reqSeq, false);
         }));
-        loadGlobalBoard(mySeq);
+        appendLbTools(controlsHost, function () {
+          reqSeq += 1;
+          loadGlobalBoard(reqSeq, false);
+        });
+        loadGlobalBoard(mySeq, false);
       } else if (bd.type === "domain") {
         var domBanner = el("div", "domain-banner");
         domBanner.appendChild(el("strong", "", bd.label + ": "));
@@ -2497,35 +3865,39 @@
         bannerHost.appendChild(domBanner);
 
         if (bd.id === "duels") {
-          controlsHost.hidden = false;
-          controlsHost.appendChild(makeWeightClassSelect(function () {
+          leftControls.appendChild(makeWeightClassSelect(function () {
             syncLeaderboardUrl();
             reqSeq += 1;
-            loadDomainBoard(bd, reqSeq);
+            loadDomainBoard(bd, reqSeq, false);
           }));
-        } else {
-          controlsHost.hidden = true;
         }
-        loadDomainBoard(bd, mySeq);
+        appendLbTools(controlsHost, function () {
+          reqSeq += 1;
+          loadDomainBoard(bd, reqSeq, false);
+        });
+        loadDomainBoard(bd, mySeq, false);
       } else if (bd.type === "swarm") {
         var swBanner = el("div", "domain-banner");
         swBanner.appendChild(el("strong", "", "By Challenge: "));
         swBanner.appendChild(document.createTextNode("Native standings ranked by each challenge's primary metric, with cost tie-breakers and direct replay inspection."));
         bannerHost.appendChild(swBanner);
 
-        controlsHost.hidden = false;
         var selectWrap = el("div", "status-select-wrap");
         var swLabel = el("label", "form-label", "Challenge");
         var swSelect = el("select", "select-control");
         swSelect.setAttribute("aria-label", "Select challenge");
         selectWrap.appendChild(swLabel);
         selectWrap.appendChild(swSelect);
-        controlsHost.appendChild(selectWrap);
-        controlsHost.appendChild(makeWeightClassSelect(function () {
+        leftControls.appendChild(selectWrap);
+        leftControls.appendChild(makeWeightClassSelect(function () {
           syncLeaderboardUrl();
           reqSeq += 1;
-          loadSwarmStandings(reqSeq);
+          loadSwarmStandings(reqSeq, false);
         }));
+        appendLbTools(controlsHost, function () {
+          reqSeq += 1;
+          loadSwarmStandings(reqSeq, false);
+        });
 
         function populateSwarmSelect(swarms) {
           clearNode(swSelect);
@@ -2548,14 +3920,14 @@
             swSelect.appendChild(opt);
           });
           syncLeaderboardUrl();
-          loadSwarmStandings(mySeq);
+          loadSwarmStandings(mySeq, false);
         }
 
         swSelect.addEventListener("change", function () {
           filters.swarm = swSelect.value;
           syncLeaderboardUrl();
           reqSeq += 1;
-          loadSwarmStandings(reqSeq);
+          loadSwarmStandings(reqSeq, false);
         });
 
         if (swarmsSelectList !== null) {
@@ -2580,8 +3952,11 @@
         rigBanner.appendChild(el("strong", "", "Verified Rigs: "));
         rigBanner.appendChild(document.createTextNode("Hardware and model rigs attested strictly by GitHub OIDC-verified CI receipts, ranked by verified solves and median $/solve."));
         bannerHost.appendChild(rigBanner);
-        controlsHost.hidden = true;
-        loadRigsBoard(mySeq);
+        appendLbTools(controlsHost, function () {
+          reqSeq += 1;
+          loadRigsBoard(reqSeq, false);
+        });
+        loadRigsBoard(mySeq, false);
       }
     }
 

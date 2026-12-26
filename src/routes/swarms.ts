@@ -274,6 +274,23 @@ async function findSwarmByIdOrKey(
     .first<SwarmPublicRow>();
 }
 
+const VALID_SWARM_SORTS = new Set([
+  "popular",
+  "votes",
+  "bounty",
+  "newest",
+  "updated",
+  "title",
+  "mode",
+  "oracle",
+  "progress",
+  "submissions",
+  "stars",
+]);
+
+const SWARM_ASC_DEFAULT_SORTS = new Set(["title", "mode", "oracle"]);
+const MAX_SEARCH_QUERY_LEN = 100;
+
 async function handleListSwarms(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const statusParam = url.searchParams.get("status")?.trim() ?? "";
@@ -282,7 +299,17 @@ async function handleListSwarms(request: Request, env: Env): Promise<Response> {
   const laneParam = url.searchParams.get("lane")?.trim() ?? "";
   const hasBountyParam = url.searchParams.get("has_bounty")?.trim().toLowerCase() ?? "";
   const weightClassParam = url.searchParams.get("weight_class")?.trim() ?? "";
-  const sortParam = url.searchParams.get("sort")?.trim().toLowerCase() ?? "popular";
+  const rawQuery = (url.searchParams.get("q") ?? "").trim().slice(0, MAX_SEARCH_QUERY_LEN);
+  const rawSort = url.searchParams.get("sort")?.trim().toLowerCase() ?? "popular";
+  const sortKey = VALID_SWARM_SORTS.has(rawSort) ? rawSort : "popular";
+  const rawDir = url.searchParams.get("dir")?.trim().toLowerCase() ?? "";
+  const sortDir: "asc" | "desc" =
+    rawDir === "asc" || rawDir === "desc"
+      ? rawDir
+      : SWARM_ASC_DEFAULT_SORTS.has(sortKey)
+        ? "asc"
+        : "desc";
+  const sortSpec = `${sortKey === "votes" ? "popular" : sortKey}:${sortDir}`;
 
   const limitRaw = url.searchParams.get("limit") ?? "20";
   const offsetRaw = url.searchParams.get("offset") ?? "0";
@@ -317,108 +344,110 @@ async function handleListSwarms(request: Request, env: Env): Promise<Response> {
         ? 0
         : null;
   const weightClassFilter: string | null = weightClassParam.length > 0 ? weightClassParam : null;
+  const qLower: string | null = rawQuery.length > 0 ? rawQuery.toLowerCase() : null;
 
-  let queryRes: D1Result<SwarmPublicRow>;
+  const filterBindings = [
+    statusFilter, statusFilter,
+    modeFilter, modeFilter,
+    oracleFilter, oracleFilter,
+    laneFilter, laneFilter,
+    hasBountyFilter, hasBountyFilter,
+    weightClassFilter, weightClassFilter,
+    qLower, qLower, qLower, qLower, qLower, qLower,
+  ];
 
-  if (sortParam === "bounty") {
-    queryRes = await env.DB.prepare(
-      `SELECT id, slug, repo_full_name, github_repo_id, default_branch, title, summary,
-              mode, status, editorial_lane, verification_oracle, evaluator_kind,
-              metric_name, metric_direction, auto_merge_mode, trust_tier,
-              weight_classes_json, cns_min_version, verified_scan_sha, has_bounty,
-              bounty_usd_cents, vote_count, ready_card_count, done_card_count,
-              submission_count, verified_submission_count, github_stars, tags_json,
-              duel_closes_at, creator_user_id, created_at, updated_at, synced_at
-       FROM swarms
-       WHERE status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
-         AND (? IS NULL OR status = ?)
-         AND (? IS NULL OR mode = ?)
-         AND (? IS NULL OR verification_oracle = ?)
-         AND (? IS NULL OR editorial_lane = ?)
-         AND (? IS NULL OR has_bounty = ?)
-         AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(swarms.weight_classes_json) WHERE value = ?))
-       ORDER BY has_bounty DESC, bounty_usd_cents DESC, vote_count DESC
-       LIMIT ? OFFSET ?`,
-    )
-      .bind(
-        statusFilter, statusFilter,
-        modeFilter, modeFilter,
-        oracleFilter, oracleFilter,
-        laneFilter, laneFilter,
-        hasBountyFilter, hasBountyFilter,
-        weightClassFilter, weightClassFilter,
-        limit, offset,
-      )
-      .all<SwarmPublicRow>();
-  } else if (sortParam === "newest") {
-    queryRes = await env.DB.prepare(
-      `SELECT id, slug, repo_full_name, github_repo_id, default_branch, title, summary,
-              mode, status, editorial_lane, verification_oracle, evaluator_kind,
-              metric_name, metric_direction, auto_merge_mode, trust_tier,
-              weight_classes_json, cns_min_version, verified_scan_sha, has_bounty,
-              bounty_usd_cents, vote_count, ready_card_count, done_card_count,
-              submission_count, verified_submission_count, github_stars, tags_json,
-              duel_closes_at, creator_user_id, created_at, updated_at, synced_at
-       FROM swarms
-       WHERE status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
-         AND (? IS NULL OR status = ?)
-         AND (? IS NULL OR mode = ?)
-         AND (? IS NULL OR verification_oracle = ?)
-         AND (? IS NULL OR editorial_lane = ?)
-         AND (? IS NULL OR has_bounty = ?)
-         AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(swarms.weight_classes_json) WHERE value = ?))
-       ORDER BY created_at DESC
-       LIMIT ? OFFSET ?`,
-    )
-      .bind(
-        statusFilter, statusFilter,
-        modeFilter, modeFilter,
-        oracleFilter, oracleFilter,
-        laneFilter, laneFilter,
-        hasBountyFilter, hasBountyFilter,
-        weightClassFilter, weightClassFilter,
-        limit, offset,
-      )
-      .all<SwarmPublicRow>();
-  } else {
-    queryRes = await env.DB.prepare(
-      `SELECT id, slug, repo_full_name, github_repo_id, default_branch, title, summary,
-              mode, status, editorial_lane, verification_oracle, evaluator_kind,
-              metric_name, metric_direction, auto_merge_mode, trust_tier,
-              weight_classes_json, cns_min_version, verified_scan_sha, has_bounty,
-              bounty_usd_cents, vote_count, ready_card_count, done_card_count,
-              submission_count, verified_submission_count, github_stars, tags_json,
-              duel_closes_at, creator_user_id, created_at, updated_at, synced_at
-       FROM swarms
-       WHERE status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
-         AND (? IS NULL OR status = ?)
-         AND (? IS NULL OR mode = ?)
-         AND (? IS NULL OR verification_oracle = ?)
-         AND (? IS NULL OR editorial_lane = ?)
-         AND (? IS NULL OR has_bounty = ?)
-         AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(swarms.weight_classes_json) WHERE value = ?))
-       ORDER BY vote_count DESC, created_at DESC
-       LIMIT ? OFFSET ?`,
-    )
-      .bind(
-        statusFilter, statusFilter,
-        modeFilter, modeFilter,
-        oracleFilter, oracleFilter,
-        laneFilter, laneFilter,
-        hasBountyFilter, hasBountyFilter,
-        weightClassFilter, weightClassFilter,
-        limit, offset,
-      )
-      .all<SwarmPublicRow>();
-  }
+  const countRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS cnt
+     FROM swarms
+     WHERE status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
+       AND (? IS NULL OR status = ?)
+       AND (? IS NULL OR mode = ?)
+       AND (? IS NULL OR verification_oracle = ?)
+       AND (? IS NULL OR editorial_lane = ?)
+       AND (? IS NULL OR has_bounty = ?)
+       AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(swarms.weight_classes_json) WHERE value = ?))
+       AND (
+         ? IS NULL
+         OR instr(lower(title), ?) > 0
+         OR instr(lower(summary), ?) > 0
+         OR instr(lower(slug), ?) > 0
+         OR instr(lower(COALESCE(repo_full_name, '')), ?) > 0
+         OR instr(lower(COALESCE(tags_json, '')), ?) > 0
+       )`,
+  )
+    .bind(...filterBindings)
+    .first<{ cnt: number }>();
 
+  const total = Number(countRow?.cnt) || 0;
+
+  const sortBindings = Array.from({ length: 23 }, () => sortSpec);
+  const queryRes = await env.DB.prepare(
+    `SELECT id, slug, repo_full_name, github_repo_id, default_branch, title, summary,
+            mode, status, editorial_lane, verification_oracle, evaluator_kind,
+            metric_name, metric_direction, auto_merge_mode, trust_tier,
+            weight_classes_json, cns_min_version, verified_scan_sha, has_bounty,
+            bounty_usd_cents, vote_count, ready_card_count, done_card_count,
+            submission_count, verified_submission_count, github_stars, tags_json,
+            duel_closes_at, creator_user_id, created_at, updated_at, synced_at
+     FROM swarms
+     WHERE status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
+       AND (? IS NULL OR status = ?)
+       AND (? IS NULL OR mode = ?)
+       AND (? IS NULL OR verification_oracle = ?)
+       AND (? IS NULL OR editorial_lane = ?)
+       AND (? IS NULL OR has_bounty = ?)
+       AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(swarms.weight_classes_json) WHERE value = ?))
+       AND (
+         ? IS NULL
+         OR instr(lower(title), ?) > 0
+         OR instr(lower(summary), ?) > 0
+         OR instr(lower(slug), ?) > 0
+         OR instr(lower(COALESCE(repo_full_name, '')), ?) > 0
+         OR instr(lower(COALESCE(tags_json, '')), ?) > 0
+       )
+     ORDER BY
+       CASE WHEN ? IN ('bounty:asc', 'bounty:desc') THEN has_bounty END DESC,
+       CASE WHEN ? = 'bounty:desc' THEN bounty_usd_cents END DESC,
+       CASE WHEN ? = 'bounty:asc' THEN bounty_usd_cents END ASC,
+       CASE WHEN ? = 'title:asc' THEN lower(title) END ASC,
+       CASE WHEN ? = 'title:desc' THEN lower(title) END DESC,
+       CASE WHEN ? = 'mode:asc' THEN mode END ASC,
+       CASE WHEN ? = 'mode:desc' THEN mode END DESC,
+       CASE WHEN ? = 'oracle:asc' THEN verification_oracle END ASC,
+       CASE WHEN ? = 'oracle:desc' THEN verification_oracle END DESC,
+       CASE WHEN ? IN ('progress:asc', 'progress:desc') THEN (CASE WHEN (done_card_count + ready_card_count) > 0 THEN 0 ELSE 1 END) END ASC,
+       CASE WHEN ? = 'progress:asc' THEN (CASE WHEN (done_card_count + ready_card_count) > 0 THEN CAST(done_card_count AS REAL) / (done_card_count + ready_card_count) ELSE 0.0 END) END ASC,
+       CASE WHEN ? = 'progress:desc' THEN (CASE WHEN (done_card_count + ready_card_count) > 0 THEN CAST(done_card_count AS REAL) / (done_card_count + ready_card_count) ELSE 0.0 END) END DESC,
+       CASE WHEN ? IN ('progress:asc', 'progress:desc') THEN ready_card_count END DESC,
+       CASE WHEN ? = 'submissions:asc' THEN submission_count END ASC,
+       CASE WHEN ? = 'submissions:desc' THEN submission_count END DESC,
+       CASE WHEN ? = 'stars:asc' THEN github_stars END ASC,
+       CASE WHEN ? = 'stars:desc' THEN github_stars END DESC,
+       CASE WHEN ? = 'popular:asc' THEN vote_count END ASC,
+       CASE WHEN ? = 'popular:desc' THEN vote_count END DESC,
+       CASE WHEN ? = 'newest:asc' THEN created_at END ASC,
+       CASE WHEN ? = 'newest:desc' THEN created_at END DESC,
+       CASE WHEN ? = 'updated:asc' THEN updated_at END ASC,
+       CASE WHEN ? = 'updated:desc' THEN updated_at END DESC,
+       vote_count DESC,
+       created_at DESC,
+       id ASC
+     LIMIT ? OFFSET ?`,
+  )
+    .bind(...filterBindings, ...sortBindings, limit, offset)
+    .all<SwarmPublicRow>();
+
+  const swarms = queryRes.results.map(toPublicSwarm);
   return jsonWithHeaders(
     {
       ok: true,
-      swarms: queryRes.results.map(toPublicSwarm),
+      swarms,
+      total,
+      has_more: offset + swarms.length < total,
       limit,
       offset,
-      sort: sortParam === "bounty" || sortParam === "newest" ? sortParam : "popular",
+      sort: sortKey,
+      dir: sortDir,
     },
     200,
     "public, max-age=30, stale-while-revalidate=60",

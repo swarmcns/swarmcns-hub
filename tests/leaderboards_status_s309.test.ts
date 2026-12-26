@@ -10,6 +10,7 @@ import { SESSION_COOKIE_NAME, createSession } from "../src/lib/auth";
 import { handleAdminRoute } from "../src/routes/admin";
 import { handleLeaderboardRoute } from "../src/routes/leaderboards";
 import { handleGetStatus } from "../src/routes/status";
+import { handleSwarmsRoute } from "../src/routes/swarms";
 import type { Env, HubQueueMessage } from "../src/types";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1022,5 +1023,163 @@ describe("S3-09 Multi-Leaderboards, Public Status API & Owner Browser Auth", () 
       "/api/v1/admin/pulse",
     );
     expect(spoofRes.status).toBe(403);
+  });
+
+  it("supports ?q= search, allowlisted ?sort=/?dir=, total, and has_more pagination on swarms, highlights, and leaderboards", async () => {
+    await seedUser({ id: "u-p1", githubId: 701, handle: "alpha-solver", totalCred: 300, duelistCred: 200, rigBadges: ["model:alpha-rig"] });
+    await seedUser({ id: "u-p2", githubId: 702, handle: "beta-builder", totalCred: 200, duelistCred: 100, rigBadges: ["model:beta-rig"] });
+    await seedUser({ id: "u-p3", githubId: 703, handle: "gamma-hunter", totalCred: 100, duelistCred: 50, rigBadges: ["model:gamma-rig"] });
+
+    await seedSwarm({ id: "sp-1", slug: "zeta-duel", mode: "duel", status: "active", oracle: "deterministic_sandbox" });
+    await seedSwarm({ id: "sp-2", slug: "alpha-proof", mode: "research", status: "active", oracle: "lean4_kernel" });
+    await seedSwarm({ id: "sp-3", slug: "middle-build", mode: "open_build", status: "completed", oracle: "oss_catalyst" });
+    await seedSwarm({ id: "sp-q", slug: "hidden-quar", mode: "duel", status: "quarantined", oracle: "deterministic_sandbox" });
+
+    // Page 1 + page 2 pagination + total + has_more on /api/v1/swarms
+    const swPage1Res = await handleSwarmsRoute(
+      new Request(`${HUB_ORIGIN}/api/v1/swarms?limit=2&offset=0&sort=title&dir=asc`),
+      env,
+      "/api/v1/swarms",
+    );
+    expect(swPage1Res.status).toBe(200);
+    const swPage1 = (await swPage1Res.json()) as {
+      ok: boolean;
+      swarms: Array<{ slug: string }>;
+      total: number;
+      has_more: boolean;
+      sort: string;
+      dir: string;
+    };
+    expect(swPage1.ok).toBe(true);
+    expect(swPage1.total).toBe(3);
+    expect(swPage1.has_more).toBe(true);
+    expect(swPage1.sort).toBe("title");
+    expect(swPage1.dir).toBe("asc");
+    expect(swPage1.swarms.map((s) => s.slug)).toEqual(["alpha-proof", "middle-build"]);
+
+    // Search + SQL-wildcard literal immunity on /api/v1/swarms
+    const swSearchRes = await handleSwarmsRoute(
+      new Request(`${HUB_ORIGIN}/api/v1/swarms?q=alpha`),
+      env,
+      "/api/v1/swarms",
+    );
+    const swSearch = (await swSearchRes.json()) as { swarms: Array<{ slug: string }>; total: number; has_more: boolean };
+    expect(swSearch.total).toBe(1);
+    expect(swSearch.has_more).toBe(false);
+    expect(swSearch.swarms.map((s) => s.slug)).toEqual(["alpha-proof"]);
+
+    const swWildcardRes = await handleSwarmsRoute(
+      new Request(`${HUB_ORIGIN}/api/v1/swarms?q=%25`),
+      env,
+      "/api/v1/swarms",
+    );
+    const swWildcard = (await swWildcardRes.json()) as { total: number };
+    expect(swWildcard.total).toBe(0);
+
+    // Invalid sort safely falls back to popular
+    const swBadSortRes = await handleSwarmsRoute(
+      new Request(`${HUB_ORIGIN}/api/v1/swarms?sort=DROP%20TABLE%20swarms&dir=invalid`),
+      env,
+      "/api/v1/swarms",
+    );
+    expect(swBadSortRes.status).toBe(200);
+    const swBadSort = (await swBadSortRes.json()) as { sort: string; dir: string; total: number };
+    expect(swBadSort.sort).toBe("popular");
+    expect(swBadSort.dir).toBe("desc");
+    expect(swBadSort.total).toBe(3);
+
+    // Highlights ?q= + total + has_more
+    await db
+      .prepare(
+        `INSERT INTO notable_results (id, swarm_id, submission_id, kind, title, summary, hero_delta, is_featured, created_at)
+         VALUES ('hl-p1', 'sp-1', NULL, 'record_broken', 'Record Alpha Run', 'Fastest duel score', '+42 pts', 1, ?),
+                ('hl-p2', 'sp-2', NULL, 'proof_cracked', 'Lean Lemma Solved', 'Zero sorry theorem', '100% verified', 0, ?)`,
+      )
+      .bind(baseTs + 100, baseTs)
+      .run();
+
+    const hlPageRes = await handleLeaderboardRoute(
+      new Request(`${HUB_ORIGIN}/api/v1/highlights?limit=1&offset=0`),
+      env,
+      "/api/v1/highlights",
+    );
+    const hlPage = (await hlPageRes.json()) as {
+      highlights: Array<{ id: string }>;
+      total: number;
+      has_more: boolean;
+      pagination: { total: number; has_more: boolean };
+    };
+    expect(hlPage.total).toBe(2);
+    expect(hlPage.has_more).toBe(true);
+    expect(hlPage.pagination.total).toBe(2);
+    expect(hlPage.pagination.has_more).toBe(true);
+    expect(hlPage.highlights).toHaveLength(1);
+
+    const hlSearchRes = await handleLeaderboardRoute(
+      new Request(`${HUB_ORIGIN}/api/v1/highlights?q=lemma`),
+      env,
+      "/api/v1/highlights",
+    );
+    const hlSearch = (await hlSearchRes.json()) as { highlights: Array<{ id: string }>; total: number; has_more: boolean };
+    expect(hlSearch.total).toBe(1);
+    expect(hlSearch.has_more).toBe(false);
+    expect(hlSearch.highlights.map((h) => h.id)).toEqual(["hl-p2"]);
+
+    // Global leaderboard ?q= + total + has_more
+    const lbPageRes = await handleLeaderboardRoute(
+      new Request(`${HUB_ORIGIN}/api/v1/leaderboards?board=global&limit=2&offset=0`),
+      env,
+      "/api/v1/leaderboards",
+    );
+    const lbPage = (await lbPageRes.json()) as { entries: Array<{ handle: string }>; total: number; has_more: boolean };
+    expect(lbPage.total).toBe(3);
+    expect(lbPage.has_more).toBe(true);
+    expect(lbPage.entries.map((e) => e.handle)).toEqual(["alpha-solver", "beta-builder"]);
+
+    const lbSearchRes = await handleLeaderboardRoute(
+      new Request(`${HUB_ORIGIN}/api/v1/leaderboards?board=global&q=gamma-rig`),
+      env,
+      "/api/v1/leaderboards",
+    );
+    const lbSearch = (await lbSearchRes.json()) as { entries: Array<{ handle: string }>; total: number; has_more: boolean };
+    expect(lbSearch.total).toBe(1);
+    expect(lbSearch.has_more).toBe(false);
+    expect(lbSearch.entries.map((e) => e.handle)).toEqual(["gamma-hunter"]);
+
+    // Domain, swarm, and rigs boards ?q= + total + has_more
+    await seedSubmission({ id: "sub-p1", swarmId: "sp-1", userId: "u-p1", rig: { model: "alpha-rig" }, runId: 901 });
+    await seedSubmission({ id: "sub-p2", swarmId: "sp-1", userId: "u-p2", rig: { model: "beta-rig" }, runId: 902 });
+    await seedLedger({ id: "led-p1", userId: "u-p1", swarmId: "sp-1", submissionId: "sub-p1", axis: "duelist", delta: 80 });
+    await seedLedger({ id: "led-p2", userId: "u-p2", swarmId: "sp-1", submissionId: "sub-p2", axis: "duelist", delta: 40 });
+
+    const domRes = await handleLeaderboardRoute(
+      new Request(`${HUB_ORIGIN}/api/v1/leaderboards?board=domain&domain=duels&limit=1&offset=0`),
+      env,
+      "/api/v1/leaderboards",
+    );
+    const domData = (await domRes.json()) as { total: number; has_more: boolean; entries: Array<{ handle: string }> };
+    expect(domData.total).toBe(2);
+    expect(domData.has_more).toBe(true);
+    expect(domData.entries.map((e) => e.handle)).toEqual(["alpha-solver"]);
+
+    const swBoardRes = await handleLeaderboardRoute(
+      new Request(`${HUB_ORIGIN}/api/v1/leaderboards?board=swarm&swarm=zeta-duel&q=beta`),
+      env,
+      "/api/v1/leaderboards",
+    );
+    const swBoardData = (await swBoardRes.json()) as { total: number; has_more: boolean; entries: Array<{ handle: string }> };
+    expect(swBoardData.total).toBe(1);
+    expect(swBoardData.has_more).toBe(false);
+    expect(swBoardData.entries.map((e) => e.handle)).toEqual(["beta-builder"]);
+
+    const rigsRes = await handleLeaderboardRoute(
+      new Request(`${HUB_ORIGIN}/api/v1/leaderboards?board=rigs&q=beta-rig`),
+      env,
+      "/api/v1/leaderboards",
+    );
+    const rigsData = (await rigsRes.json()) as { total: number; has_more: boolean; entries: Array<{ rig: string }> };
+    expect(rigsData.total).toBe(1);
+    expect(rigsData.has_more).toBe(false);
+    expect(rigsData.entries.map((e) => e.rig)).toEqual(["model:beta-rig"]);
   });
 });

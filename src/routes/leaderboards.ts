@@ -38,6 +38,7 @@ const VALID_WEIGHT_CLASSES = new Set([
   "bot_bracket",
 ]);
 const MAX_RIG_SCAN_ROWS = 2000;
+const MAX_SEARCH_QUERY_LEN = 100;
 const VALID_NOTABLE_KINDS = new Set([
   "record_broken",
   "efficiency_upset",
@@ -154,11 +155,54 @@ async function handleDomainLeaderboard(
     axis: string;
     windowParam: string;
     weightClass: string | null;
+    qLower: string | null;
     limit: number;
     offset: number;
   },
 ): Promise<Response> {
-  const { domain, mode, oracle, axis, windowParam, weightClass, limit, offset } = params;
+  const { domain, mode, oracle, axis, windowParam, weightClass, qLower, limit, offset } = params;
+  const whereBindings = [
+    domain, domain, domain, domain, domain, domain,
+    mode, mode,
+    oracle, oracle,
+    weightClass, weightClass,
+    axis, axis,
+    qLower, qLower, qLower, qLower,
+  ];
+  const countRow = await env.DB.prepare(
+    `SELECT COUNT(DISTINCT u.id) AS cnt
+     FROM cred_ledger c
+     INNER JOIN users u ON u.id = c.user_id
+     INNER JOIN swarms w ON w.id = c.swarm_id
+     LEFT JOIN submissions s ON s.id = c.submission_id
+     WHERE c.bucket = 'ranked'
+       AND c.settlement_state = 'settled'
+       AND u.is_par_bot = 0
+       AND u.account_state != 'suspended'
+       AND w.status NOT IN ('quarantined', 'removed')
+       AND (
+         ? IS NULL
+         OR (? = 'duels' AND w.mode = 'duel')
+         OR (? = 'lean4' AND w.verification_oracle = 'lean4_kernel')
+         OR (? = 'oss_catalyst' AND w.mode IN ('open_build', 'catalyst'))
+         OR (? = 'bug_hunts' AND (c.axis = 'skeptic' OR w.mode = 'bug_hunt'))
+         OR (? = 'empirical' AND w.verification_oracle = 'empirical_repro')
+       )
+       AND (? IS NULL OR w.mode = ?)
+       AND (? IS NULL OR w.verification_oracle = ?)
+       AND (? IS NULL OR s.weight_class = ?)
+       AND (? = 'overall' OR c.axis = ?)
+       AND (
+         ? IS NULL
+         OR instr(lower(u.handle), ?) > 0
+         OR instr(lower(COALESCE(u.display_name, '')), ?) > 0
+         OR instr(lower(COALESCE(u.rig_badges_json, '')), ?) > 0
+       )`,
+  )
+    .bind(...whereBindings)
+    .first<{ cnt: number }>();
+  const total = Number(countRow?.cnt) || 0;
+
   const result = await env.DB.prepare(
     `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
             u.eligibility_tier,
@@ -187,28 +231,17 @@ async function handleDomainLeaderboard(
        AND (? IS NULL OR w.verification_oracle = ?)
        AND (? IS NULL OR s.weight_class = ?)
        AND (? = 'overall' OR c.axis = ?)
+       AND (
+         ? IS NULL
+         OR instr(lower(u.handle), ?) > 0
+         OR instr(lower(COALESCE(u.display_name, '')), ?) > 0
+         OR instr(lower(COALESCE(u.rig_badges_json, '')), ?) > 0
+       )
      GROUP BY u.id
      ORDER BY score DESC, verified_count DESC, u.id ASC
      LIMIT ? OFFSET ?`,
   )
-    .bind(
-      domain,
-      domain,
-      domain,
-      domain,
-      domain,
-      domain,
-      mode,
-      mode,
-      oracle,
-      oracle,
-      weightClass,
-      weightClass,
-      axis,
-      axis,
-      limit,
-      offset,
-    )
+    .bind(...whereBindings, limit, offset)
     .all<LeaderboardRow>();
 
   const entries = result.results.map((row, idx) => ({
@@ -230,6 +263,7 @@ async function handleDomainLeaderboard(
     rig_badges: parseUserRigBadges(row.rig_badges_json),
   }));
 
+  const hasMore = offset + entries.length < total;
   return jsonWithHeaders(
     {
       ok: true,
@@ -241,7 +275,9 @@ async function handleDomainLeaderboard(
       window: windowParam,
       weight_class: weightClass,
       entries,
-      pagination: { limit, offset, count: entries.length },
+      total,
+      has_more: hasMore,
+      pagination: { limit, offset, count: entries.length, total, has_more: hasMore },
     },
     200,
     "public, max-age=30, stale-while-revalidate=60",
@@ -253,11 +289,12 @@ async function handleSwarmStandings(
   params: {
     swarmRef: string;
     weightClass: string | null;
+    qLower: string | null;
     limit: number;
     offset: number;
   },
 ): Promise<Response> {
-  const { swarmRef, weightClass, limit, offset } = params;
+  const { swarmRef, weightClass, qLower, limit, offset } = params;
   const swarm = await env.DB.prepare(
     `SELECT id, slug, title, status, mode, verification_oracle, metric_name, metric_direction
      FROM swarms
@@ -270,6 +307,32 @@ async function handleSwarmStandings(
   if (!swarm || HIDDEN_SWARM_STATUSES.has(swarm.status)) {
     return jsonWithHeaders({ ok: false, error: "swarm_not_found" }, 404);
   }
+
+  const whereBindings = [
+    swarm.id,
+    weightClass, weightClass,
+    qLower, qLower, qLower, qLower, qLower, qLower,
+  ];
+  const countRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS cnt
+     FROM submissions s
+     INNER JOIN users u ON u.id = s.user_id
+     WHERE s.swarm_id = ?
+       AND s.status = 'verified'
+       AND u.account_state != 'suspended'
+       AND (? IS NULL OR s.weight_class = ?)
+       AND (
+         ? IS NULL
+         OR instr(lower(u.handle), ?) > 0
+         OR instr(lower(COALESCE(s.rig_json, '')), ?) > 0
+         OR instr(lower(s.weight_class), ?) > 0
+         OR instr(lower(s.commit_sha), ?) > 0
+         OR instr(CAST(s.pr_number AS TEXT), ?) > 0
+       )`,
+  )
+    .bind(...whereBindings)
+    .first<{ cnt: number }>();
+  const total = Number(countRow?.cnt) || 0;
 
   const result =
     swarm.metric_direction === "minimize"
@@ -285,6 +348,14 @@ async function handleSwarmStandings(
              AND s.status = 'verified'
              AND u.account_state != 'suspended'
              AND (? IS NULL OR s.weight_class = ?)
+             AND (
+               ? IS NULL
+               OR instr(lower(u.handle), ?) > 0
+               OR instr(lower(COALESCE(s.rig_json, '')), ?) > 0
+               OR instr(lower(s.weight_class), ?) > 0
+               OR instr(lower(s.commit_sha), ?) > 0
+               OR instr(CAST(s.pr_number AS TEXT), ?) > 0
+             )
            ORDER BY (s.primary_metric_value IS NULL) ASC,
                     s.primary_metric_value ASC,
                     (s.verified_cost_usd_micros IS NULL) ASC,
@@ -293,7 +364,7 @@ async function handleSwarmStandings(
                     s.id ASC
            LIMIT ? OFFSET ?`,
         )
-          .bind(swarm.id, weightClass, weightClass, limit, offset)
+          .bind(...whereBindings, limit, offset)
           .all<SwarmStandingRow>()
       : await env.DB.prepare(
           `SELECT s.id AS submission_id, s.user_id, u.handle, u.is_par_bot,
@@ -307,6 +378,14 @@ async function handleSwarmStandings(
              AND s.status = 'verified'
              AND u.account_state != 'suspended'
              AND (? IS NULL OR s.weight_class = ?)
+             AND (
+               ? IS NULL
+               OR instr(lower(u.handle), ?) > 0
+               OR instr(lower(COALESCE(s.rig_json, '')), ?) > 0
+               OR instr(lower(s.weight_class), ?) > 0
+               OR instr(lower(s.commit_sha), ?) > 0
+               OR instr(CAST(s.pr_number AS TEXT), ?) > 0
+             )
            ORDER BY (s.primary_metric_value IS NULL) ASC,
                     s.primary_metric_value DESC,
                     (s.verified_cost_usd_micros IS NULL) ASC,
@@ -315,7 +394,7 @@ async function handleSwarmStandings(
                     s.id ASC
            LIMIT ? OFFSET ?`,
         )
-          .bind(swarm.id, weightClass, weightClass, limit, offset)
+          .bind(...whereBindings, limit, offset)
           .all<SwarmStandingRow>();
 
   const entries = result.results.map((row, idx) => ({
@@ -337,6 +416,7 @@ async function handleSwarmStandings(
     verified_at: row.verified_at ?? row.attested_at,
   }));
 
+  const hasMore = offset + entries.length < total;
   return jsonWithHeaders(
     {
       ok: true,
@@ -352,7 +432,9 @@ async function handleSwarmStandings(
         metric_direction: swarm.metric_direction,
       },
       entries,
-      pagination: { limit, offset, count: entries.length },
+      total,
+      has_more: hasMore,
+      pagination: { limit, offset, count: entries.length, total, has_more: hasMore },
     },
     200,
     "public, max-age=30, stale-while-revalidate=60",
@@ -365,11 +447,12 @@ async function handleRigsLeaderboard(
     mode: string | null;
     oracle: string | null;
     weightClass: string | null;
+    qLower: string | null;
     limit: number;
     offset: number;
   },
 ): Promise<Response> {
-  const { mode, oracle, weightClass, limit, offset } = params;
+  const { mode, oracle, weightClass, qLower, limit, offset } = params;
   const result = await env.DB.prepare(
     `SELECT s.user_id, s.rig_json, s.verified_cost_usd_micros, w.mode AS swarm_mode
      FROM submissions s
@@ -424,18 +507,24 @@ async function handleRigsLeaderboard(
     }
   }
 
-  const aggregated = [...byRig.entries()].map(([rig, agg]) => {
-    const modes = [...agg.modeCounts.entries()]
-      .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-      .map(([m]) => m);
-    return {
-      rig,
-      verified_solves: agg.verifiedSolves,
-      unique_users: agg.users.size,
-      median_cost_usd_micros: computeMedian(agg.costs),
-      modes,
-    };
-  });
+  const aggregated = [...byRig.entries()]
+    .map(([rig, agg]) => {
+      const modes = [...agg.modeCounts.entries()]
+        .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+        .map(([m]) => m);
+      return {
+        rig,
+        verified_solves: agg.verifiedSolves,
+        unique_users: agg.users.size,
+        median_cost_usd_micros: computeMedian(agg.costs),
+        modes,
+      };
+    })
+    .filter((item) => {
+      if (qLower === null) return true;
+      if (item.rig.toLowerCase().includes(qLower)) return true;
+      return item.modes.some((m) => m.toLowerCase().includes(qLower));
+    });
 
   aggregated.sort((a, b) => {
     if (b.verified_solves !== a.verified_solves) {
@@ -449,6 +538,7 @@ async function handleRigsLeaderboard(
     return a.rig < b.rig ? -1 : a.rig > b.rig ? 1 : 0;
   });
 
+  const total = aggregated.length;
   const entries = aggregated.slice(offset, offset + limit).map((item, idx) => ({
     rank: offset + idx + 1,
     rig: item.rig,
@@ -457,13 +547,16 @@ async function handleRigsLeaderboard(
     median_cost_usd_micros: item.median_cost_usd_micros,
     modes: item.modes,
   }));
+  const hasMore = offset + entries.length < total;
 
   return jsonWithHeaders(
     {
       ok: true,
       board: "rigs",
       entries,
-      pagination: { limit, offset, count: entries.length },
+      total,
+      has_more: hasMore,
+      pagination: { limit, offset, count: entries.length, total, has_more: hasMore },
     },
     200,
     "public, max-age=30, stale-while-revalidate=60",
@@ -480,6 +573,8 @@ async function handleGetLeaderboards(request: Request, env: Env): Promise<Respon
   const rawMode = url.searchParams.get("mode")?.trim().toLowerCase() ?? "";
   const rawOracle = url.searchParams.get("oracle")?.trim().toLowerCase() ?? "";
   const rawSwarm = url.searchParams.get("swarm")?.trim() ?? "";
+  const rawQuery = (url.searchParams.get("q") ?? "").trim().slice(0, MAX_SEARCH_QUERY_LEN);
+  const qLower: string | null = rawQuery.length > 0 ? rawQuery.toLowerCase() : null;
 
   const board = rawBoard.length > 0 ? rawBoard : "global";
   const domain = rawDomain.length > 0 ? rawDomain : null;
@@ -524,11 +619,11 @@ async function handleGetLeaderboards(request: Request, env: Env): Promise<Respon
     if (swarmRef === null) {
       return jsonWithHeaders({ ok: false, error: "missing_swarm" }, 400);
     }
-    return handleSwarmStandings(env, { swarmRef, weightClass, limit, offset });
+    return handleSwarmStandings(env, { swarmRef, weightClass, qLower, limit, offset });
   }
 
   if (board === "rigs") {
-    return handleRigsLeaderboard(env, { mode, oracle, weightClass, limit, offset });
+    return handleRigsLeaderboard(env, { mode, oracle, weightClass, qLower, limit, offset });
   }
 
   if (board === "domain" || domain !== null || mode !== null || oracle !== null) {
@@ -539,13 +634,37 @@ async function handleGetLeaderboards(request: Request, env: Env): Promise<Respon
       axis,
       windowParam,
       weightClass,
+      qLower,
       limit,
       offset,
     });
   }
 
   let rows: LeaderboardRow[];
+  let total = 0;
   if (weightClass !== null) {
+    const countRow = await env.DB.prepare(
+      `SELECT COUNT(DISTINCT u.id) AS cnt
+       FROM cred_ledger c
+       INNER JOIN users u ON u.id = c.user_id
+       INNER JOIN submissions s ON s.id = c.submission_id
+       WHERE c.bucket = 'ranked'
+         AND c.settlement_state = 'settled'
+         AND (? = 'overall' OR c.axis = ?)
+         AND s.weight_class = ?
+         AND u.is_par_bot = 0
+         AND u.account_state != 'suspended'
+         AND (
+           ? IS NULL
+           OR instr(lower(u.handle), ?) > 0
+           OR instr(lower(COALESCE(u.display_name, '')), ?) > 0
+           OR instr(lower(COALESCE(u.rig_badges_json, '')), ?) > 0
+         )`,
+    )
+      .bind(axis, axis, weightClass, qLower, qLower, qLower, qLower)
+      .first<{ cnt: number }>();
+    total = Number(countRow?.cnt) || 0;
+
     const result = await env.DB.prepare(
       `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
               u.eligibility_tier,
@@ -561,83 +680,142 @@ async function handleGetLeaderboards(request: Request, env: Env): Promise<Respon
          AND s.weight_class = ?
          AND u.is_par_bot = 0
          AND u.account_state != 'suspended'
+         AND (
+           ? IS NULL
+           OR instr(lower(u.handle), ?) > 0
+           OR instr(lower(COALESCE(u.display_name, '')), ?) > 0
+           OR instr(lower(COALESCE(u.rig_badges_json, '')), ?) > 0
+         )
        GROUP BY u.id
        ORDER BY score DESC, u.id ASC
        LIMIT ? OFFSET ?`,
     )
-      .bind(axis, axis, weightClass, limit, offset)
-      .all<LeaderboardRow>();
-    rows = result.results;
-  } else if (axis === "duelist") {
-    const result = await env.DB.prepare(
-      `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
-              eligibility_tier, duelist_cred AS score,
-              duelist_cred, builder_cred, skeptic_cred, host_cred,
-              total_cred, community_cred, rig_badges_json
-       FROM users
-       WHERE is_par_bot = 0 AND account_state != 'suspended'
-       ORDER BY duelist_cred DESC, id ASC
-       LIMIT ? OFFSET ?`,
-    )
-      .bind(limit, offset)
-      .all<LeaderboardRow>();
-    rows = result.results;
-  } else if (axis === "builder") {
-    const result = await env.DB.prepare(
-      `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
-              eligibility_tier, builder_cred AS score,
-              duelist_cred, builder_cred, skeptic_cred, host_cred,
-              total_cred, community_cred, rig_badges_json
-       FROM users
-       WHERE is_par_bot = 0 AND account_state != 'suspended'
-       ORDER BY builder_cred DESC, id ASC
-       LIMIT ? OFFSET ?`,
-    )
-      .bind(limit, offset)
-      .all<LeaderboardRow>();
-    rows = result.results;
-  } else if (axis === "skeptic") {
-    const result = await env.DB.prepare(
-      `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
-              eligibility_tier, skeptic_cred AS score,
-              duelist_cred, builder_cred, skeptic_cred, host_cred,
-              total_cred, community_cred, rig_badges_json
-       FROM users
-       WHERE is_par_bot = 0 AND account_state != 'suspended'
-       ORDER BY skeptic_cred DESC, id ASC
-       LIMIT ? OFFSET ?`,
-    )
-      .bind(limit, offset)
-      .all<LeaderboardRow>();
-    rows = result.results;
-  } else if (axis === "host") {
-    const result = await env.DB.prepare(
-      `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
-              eligibility_tier, host_cred AS score,
-              duelist_cred, builder_cred, skeptic_cred, host_cred,
-              total_cred, community_cred, rig_badges_json
-       FROM users
-       WHERE is_par_bot = 0 AND account_state != 'suspended'
-       ORDER BY host_cred DESC, id ASC
-       LIMIT ? OFFSET ?`,
-    )
-      .bind(limit, offset)
+      .bind(axis, axis, weightClass, qLower, qLower, qLower, qLower, limit, offset)
       .all<LeaderboardRow>();
     rows = result.results;
   } else {
-    const result = await env.DB.prepare(
-      `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
-              eligibility_tier, total_cred AS score,
-              duelist_cred, builder_cred, skeptic_cred, host_cred,
-              total_cred, community_cred, rig_badges_json
+    const countRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt
        FROM users
-       WHERE is_par_bot = 0 AND account_state != 'suspended'
-       ORDER BY total_cred DESC, id ASC
-       LIMIT ? OFFSET ?`,
+       WHERE is_par_bot = 0
+         AND account_state != 'suspended'
+         AND (
+           ? IS NULL
+           OR instr(lower(handle), ?) > 0
+           OR instr(lower(COALESCE(display_name, '')), ?) > 0
+           OR instr(lower(COALESCE(rig_badges_json, '')), ?) > 0
+         )`,
     )
-      .bind(limit, offset)
-      .all<LeaderboardRow>();
-    rows = result.results;
+      .bind(qLower, qLower, qLower, qLower)
+      .first<{ cnt: number }>();
+    total = Number(countRow?.cnt) || 0;
+
+    if (axis === "duelist") {
+      const result = await env.DB.prepare(
+        `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                eligibility_tier, duelist_cred AS score,
+                duelist_cred, builder_cred, skeptic_cred, host_cred,
+                total_cred, community_cred, rig_badges_json
+         FROM users
+         WHERE is_par_bot = 0
+           AND account_state != 'suspended'
+           AND (
+             ? IS NULL
+             OR instr(lower(handle), ?) > 0
+             OR instr(lower(COALESCE(display_name, '')), ?) > 0
+             OR instr(lower(COALESCE(rig_badges_json, '')), ?) > 0
+           )
+         ORDER BY duelist_cred DESC, id ASC
+         LIMIT ? OFFSET ?`,
+      )
+        .bind(qLower, qLower, qLower, qLower, limit, offset)
+        .all<LeaderboardRow>();
+      rows = result.results;
+    } else if (axis === "builder") {
+      const result = await env.DB.prepare(
+        `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                eligibility_tier, builder_cred AS score,
+                duelist_cred, builder_cred, skeptic_cred, host_cred,
+                total_cred, community_cred, rig_badges_json
+         FROM users
+         WHERE is_par_bot = 0
+           AND account_state != 'suspended'
+           AND (
+             ? IS NULL
+             OR instr(lower(handle), ?) > 0
+             OR instr(lower(COALESCE(display_name, '')), ?) > 0
+             OR instr(lower(COALESCE(rig_badges_json, '')), ?) > 0
+           )
+         ORDER BY builder_cred DESC, id ASC
+         LIMIT ? OFFSET ?`,
+      )
+        .bind(qLower, qLower, qLower, qLower, limit, offset)
+        .all<LeaderboardRow>();
+      rows = result.results;
+    } else if (axis === "skeptic") {
+      const result = await env.DB.prepare(
+        `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                eligibility_tier, skeptic_cred AS score,
+                duelist_cred, builder_cred, skeptic_cred, host_cred,
+                total_cred, community_cred, rig_badges_json
+         FROM users
+         WHERE is_par_bot = 0
+           AND account_state != 'suspended'
+           AND (
+             ? IS NULL
+             OR instr(lower(handle), ?) > 0
+             OR instr(lower(COALESCE(display_name, '')), ?) > 0
+             OR instr(lower(COALESCE(rig_badges_json, '')), ?) > 0
+           )
+         ORDER BY skeptic_cred DESC, id ASC
+         LIMIT ? OFFSET ?`,
+      )
+        .bind(qLower, qLower, qLower, qLower, limit, offset)
+        .all<LeaderboardRow>();
+      rows = result.results;
+    } else if (axis === "host") {
+      const result = await env.DB.prepare(
+        `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                eligibility_tier, host_cred AS score,
+                duelist_cred, builder_cred, skeptic_cred, host_cred,
+                total_cred, community_cred, rig_badges_json
+         FROM users
+         WHERE is_par_bot = 0
+           AND account_state != 'suspended'
+           AND (
+             ? IS NULL
+             OR instr(lower(handle), ?) > 0
+             OR instr(lower(COALESCE(display_name, '')), ?) > 0
+             OR instr(lower(COALESCE(rig_badges_json, '')), ?) > 0
+           )
+         ORDER BY host_cred DESC, id ASC
+         LIMIT ? OFFSET ?`,
+      )
+        .bind(qLower, qLower, qLower, qLower, limit, offset)
+        .all<LeaderboardRow>();
+      rows = result.results;
+    } else {
+      const result = await env.DB.prepare(
+        `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                eligibility_tier, total_cred AS score,
+                duelist_cred, builder_cred, skeptic_cred, host_cred,
+                total_cred, community_cred, rig_badges_json
+         FROM users
+         WHERE is_par_bot = 0
+           AND account_state != 'suspended'
+           AND (
+             ? IS NULL
+             OR instr(lower(handle), ?) > 0
+             OR instr(lower(COALESCE(display_name, '')), ?) > 0
+             OR instr(lower(COALESCE(rig_badges_json, '')), ?) > 0
+           )
+         ORDER BY total_cred DESC, id ASC
+         LIMIT ? OFFSET ?`,
+      )
+        .bind(qLower, qLower, qLower, qLower, limit, offset)
+        .all<LeaderboardRow>();
+      rows = result.results;
+    }
   }
 
   const entries = rows.map((row, idx) => ({
@@ -658,6 +836,7 @@ async function handleGetLeaderboards(request: Request, env: Env): Promise<Respon
     rig_badges: parseUserRigBadges(row.rig_badges_json),
   }));
 
+  const hasMore = offset + entries.length < total;
   return jsonWithHeaders(
     {
       ok: true,
@@ -666,7 +845,9 @@ async function handleGetLeaderboards(request: Request, env: Env): Promise<Respon
       window: windowParam,
       weight_class: weightClass,
       entries,
-      pagination: { limit, offset, count: entries.length },
+      total,
+      has_more: hasMore,
+      pagination: { limit, offset, count: entries.length, total, has_more: hasMore },
     },
     200,
     "public, max-age=30, stale-while-revalidate=60",
@@ -748,12 +929,45 @@ async function handleGetHighlights(request: Request, env: Env): Promise<Response
   const swarmId = rawSwarmId.length > 0 ? rawSwarmId : null;
   const featuredParam = url.searchParams.get("featured")?.trim().toLowerCase() ?? "";
   const featuredOnly = featuredParam === "true" || featuredParam === "1" ? 1 : 0;
+  const rawQuery = (url.searchParams.get("q") ?? "").trim().slice(0, MAX_SEARCH_QUERY_LEN);
+  const qLower: string | null = rawQuery.length > 0 ? rawQuery.toLowerCase() : null;
 
   const limit = parseBoundedInt(url.searchParams.get("limit"), 20, 1, 50);
   const offset = parseBoundedInt(url.searchParams.get("offset"), 0, 0, 10_000);
   if (limit === null || offset === null) {
     return jsonWithHeaders({ ok: false, error: "invalid_pagination" }, 400);
   }
+
+  const whereBindings = [
+    kind, kind,
+    swarmId, swarmId,
+    featuredOnly,
+    qLower, qLower, qLower, qLower, qLower, qLower, qLower, qLower,
+  ];
+  const countRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS cnt
+     FROM notable_results n
+     INNER JOIN swarms w ON w.id = n.swarm_id
+     LEFT JOIN submissions s ON s.id = n.submission_id
+     LEFT JOIN users u ON u.id = s.user_id
+     WHERE w.status NOT IN ('quarantined', 'removed')
+       AND (? IS NULL OR n.kind = ?)
+       AND (? IS NULL OR n.swarm_id = ?)
+       AND (? = 0 OR n.is_featured = 1)
+       AND (
+         ? IS NULL
+         OR instr(lower(n.title), ?) > 0
+         OR instr(lower(n.summary), ?) > 0
+         OR instr(lower(n.kind), ?) > 0
+         OR instr(lower(COALESCE(n.hero_delta, '')), ?) > 0
+         OR instr(lower(w.title), ?) > 0
+         OR instr(lower(w.slug), ?) > 0
+         OR instr(lower(COALESCE(u.handle, '')), ?) > 0
+       )`,
+  )
+    .bind(...whereBindings)
+    .first<{ cnt: number }>();
+  const total = Number(countRow?.cnt) || 0;
 
   const result = await env.DB.prepare(
     `SELECT n.id, n.swarm_id, n.submission_id, n.kind, n.title, n.summary,
@@ -771,18 +985,31 @@ async function handleGetHighlights(request: Request, env: Env): Promise<Response
        AND (? IS NULL OR n.kind = ?)
        AND (? IS NULL OR n.swarm_id = ?)
        AND (? = 0 OR n.is_featured = 1)
+       AND (
+         ? IS NULL
+         OR instr(lower(n.title), ?) > 0
+         OR instr(lower(n.summary), ?) > 0
+         OR instr(lower(n.kind), ?) > 0
+         OR instr(lower(COALESCE(n.hero_delta, '')), ?) > 0
+         OR instr(lower(w.title), ?) > 0
+         OR instr(lower(w.slug), ?) > 0
+         OR instr(lower(COALESCE(u.handle, '')), ?) > 0
+       )
      ORDER BY n.is_featured DESC, n.created_at DESC
      LIMIT ? OFFSET ?`,
   )
-    .bind(kind, kind, swarmId, swarmId, featuredOnly, limit, offset)
+    .bind(...whereBindings, limit, offset)
     .all<HighlightRow>();
 
   const highlights = result.results.map(formatHighlight);
+  const hasMore = offset + highlights.length < total;
   return jsonWithHeaders(
     {
       ok: true,
       highlights,
-      pagination: { limit, offset, count: highlights.length },
+      total,
+      has_more: hasMore,
+      pagination: { limit, offset, count: highlights.length, total, has_more: hasMore },
     },
     200,
     "public, max-age=30, stale-while-revalidate=60",
