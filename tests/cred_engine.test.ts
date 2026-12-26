@@ -758,7 +758,7 @@ describe("S2-04 4-Axis Cred Ledger, Anti-Cheat, Pairwise Elo & Notable Results (
     await seedUser(db, { id: "entrant-a", githubId: 9101, handle: "entrantA" });
     await seedUser(db, { id: "entrant-b", githubId: 9102, handle: "entrantB" });
     await seedUser(db, { id: "entrant-c", githubId: 9103, handle: "entrantC" });
-    await seedSwarm(db, { id: "sw-bc-auto", mode: "duel", trustTier: "official", direction: "maximize" });
+    await seedSwarm(db, { id: "sw-bc-auto", slug: "bc-auto", mode: "duel", trustTier: "official", metricDirection: "maximize" });
     await seedSubmission(db, { id: "sub-bc-1", swarmId: "sw-bc-auto", userId: "entrant-a", runId: 901, status: "verified", metric: 10 });
     await seedSubmission(db, { id: "sub-bc-2", swarmId: "sw-bc-auto", userId: "entrant-b", runId: 902, status: "verified", metric: 20 });
     await seedSubmission(db, { id: "sub-bc-3", swarmId: "sw-bc-auto", userId: "entrant-c", runId: 903, status: "verified", metric: 30 });

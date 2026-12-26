@@ -199,6 +199,7 @@ describe("S2-06 Admin & Steward Control Plane", () => {
     swarmId: string;
     userId: string;
     status?: string;
+    runId?: number;
   }): Promise<void> {
     const now = Date.now();
     await db
@@ -208,9 +209,9 @@ describe("S2-06 Admin & Steward Control Plane", () => {
            commit_sha, runner_environment, run_id, run_attempt, eval_trust,
            verdict, passed, status, attested_at
          ) VALUES (?, ?, ?, 'owner/repo', 42, 7, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-                   'github-hosted', 100, 1, 'ci_oidc_verified', 'pass', 1, ?, ?)`,
+                   'github-hosted', ?, 1, 'ci_oidc_verified', 'pass', 1, ?, ?)`,
       )
-      .bind(params.id, params.swarmId, params.userId, params.status ?? "provisional", now)
+      .bind(params.id, params.swarmId, params.userId, params.runId ?? 100, params.status ?? "provisional", now)
       .run();
   }
 
@@ -722,9 +723,9 @@ describe("S2-06 Admin & Steward Control Plane", () => {
     await seedUser({ id: "u-iso-chal", githubId: 4011, handle: "isochal", totalCred: 0 });
     await seedSwarm({ id: "sw-comm", slug: "comm-iso", status: "active", trustTier: "community" });
     await seedSwarm({ id: "sw-unr", slug: "unr-iso", status: "active", trustTier: "unranked" });
-    await seedSubmission({ id: "sub-comm", swarmId: "sw-comm", userId: "u-iso-author" });
-    await seedSubmission({ id: "sub-unr", swarmId: "sw-unr", userId: "u-iso-author" });
-    await seedSubmission({ id: "sub-self", swarmId: "sw-a", userId: "u-iso-chal" });
+    await seedSubmission({ id: "sub-comm", swarmId: "sw-comm", userId: "u-iso-author", runId: 101 });
+    await seedSubmission({ id: "sub-unr", swarmId: "sw-unr", userId: "u-iso-author", runId: 102 });
+    await seedSubmission({ id: "sub-self", swarmId: "sw-a", userId: "u-iso-chal", runId: 103 });
 
     await db
       .prepare(
@@ -799,7 +800,7 @@ describe("S2-06 Admin & Steward Control Plane", () => {
     const auditCount = await db
       .prepare("SELECT COUNT(*) AS cnt FROM admin_audit_log")
       .first<{ cnt: number }>();
-    expect(auditCount?.cnt).toBe(7);
+    expect(auditCount?.cnt).toBe(12);
   });
 
   it("enforces PRIV-06 moderation_log split on public /api/v1/swarms/:slug (zero actor_user_id or evidence_r2_key leaks)", async () => {
