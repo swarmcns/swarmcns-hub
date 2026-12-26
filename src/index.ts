@@ -24,6 +24,7 @@ import { handleLeaderboardRoute } from "./routes/leaderboards";
 import { handleSwarmsRoute } from "./routes/swarms";
 import { handleUsersRoute } from "./routes/users";
 import { handleSyncQueueMessage, runScheduledRepoSync } from "./lib/sync";
+import { handleOgRewriteRequest, isOgRewritePath } from "./lib/ogRewriter";
 import type { Env, HealthResponse, HubQueueMessage } from "./types";
 
 function logEvent(level: "info" | "error", event: string, detail: Record<string, unknown>): void {
@@ -169,6 +170,10 @@ export default {
     }
     if (url.pathname.startsWith("/api/")) {
       return handleApiRequest(request, env, url.pathname);
+    }
+
+    if (isOgRewritePath(url.pathname) && (request.method === "GET" || request.method === "HEAD")) {
+      return handleOgRewriteRequest(request, env, url);
     }
 
     const assetRes = await env.ASSETS.fetch(request);

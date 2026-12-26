@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { Miniflare } from "miniflare";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { scanRepository } from "../scripts/lint-invariants.mjs";
+import {
+  escapeHtmlAttr,
+  isOgRewritePath,
+  OG_CACHE_CONTROL,
+  sanitizeMetaText,
+} from "../src/lib/ogRewriter";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+const MIGRATION_PATH = path.join(REPO_ROOT, "migrations", "0001_init.sql");
+const PUBLIC_DIR = path.join(REPO_ROOT, "public");
+
+function splitSqlStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let current = "";
+  let inTriggerBody = false;
+
+  for (const rawLine of sql.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("--") || trimmed.length === 0) {
+      continue;
+    }
+    current += rawLine + "\n";
+
+    if (/^BEGIN\b/i.test(trimmed)) {
+      inTriggerBody = true;
+      continue;
+    }
+    if (inTriggerBody) {
+      if (/^END\s*;/i.test(trimmed)) {
+        inTriggerBody = false;
+        statements.push(current.trim());
+        current = "";
+      }
+      continue;
+    }
+    if (trimmed.endsWith(";")) {
+      statements.push(current.trim());
+      current = "";
+    }
+  }
+  if (current.trim().length > 0) {
+    statements.push(current.trim());
+  }
+  return statements;
+}
+
+describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
+  let mf: Miniflare;
+  let db: D1Database;
+
+  beforeAll(async () => {
+    const bundled = await build({
+      entryPoints: [path.join(REPO_ROOT, "src", "index.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "browser",
+      target: "es2022",
+      write: false,
+    });
+    const script = bundled.outputFiles[0]?.text;
+    if (!script) {
+      throw new Error("esbuild produced empty Worker bundle");
+    }
+
+    mf = new Miniflare({
+      modules: true,
+      script,
+      compatibilityDate: "2026-07-08",
+      bindings: {
+        HUB_ENV: "test",
+        HUB_ORIGIN: "https://hub.swarmcns.ai",
+        HUB_ALLOW_PRIVATE_REPOS: "false",
+        HUB_TURNSTILE_TEST_MODE: "true",
+        HUB_STAGING_GATE_REQUIRED: "false",
+      },
+      d1Databases: {
+        DB: "swarmcns-hub-ui-test-db",
+      },
+      r2Buckets: {
+        ARTIFACTS: "swarmcns-hub-ui-test-artifacts",
+      },
+      queueProducers: {
+        HUB_SYNC_QUEUE: "swarmcns-hub-ui-sync-test",
+      },
+      assets: {
+        directory: PUBLIC_DIR,
+        binding: "ASSETS",
+        routerConfig: {
+          has_user_worker: true,
+          invoke_user_worker_ahead_of_assets: false,
+          static_routing: {
+            user_worker: [
+              "/api/*",
+              "/auth/*",
+              "/og/*",
+              "/u/*/badge.svg",
+              "/feed.atom",
+              "/h/*",
+              "/s/*",
+              "/@*",
+            ],
+          },
+        },
+        assetConfig: {
+          not_found_handling: "single-page-application",
+        },
+      },
+    });
+
+    db = await mf.getD1Database("DB");
+    const migrationSql = fs.readFileSync(MIGRATION_PATH, "utf8");
+    for (const stmt of splitSqlStatements(migrationSql)) {
+      await db.prepare(stmt).run();
+    }
+    await db.prepare("PRAGMA foreign_keys = ON").run();
+
+    // Seed clean user, suspended user, clean swarm, hostile XSS swarm, quarantined swarm, and highlight.
+    const now = 1_760_000_000_000;
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO users (id, github_id, handle, display_name, account_state, eligibility_tier,
+                              duelist_cred, builder_cred, skeptic_cred, host_cred, total_cred,
+                              community_cred, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'active', 'ranked_eligible', 120, 45, 75, 20, 260, 15, ?, ?)`,
+        )
+        .bind("u-alice", 2001, "alice", 'Alice <script>"Builder"</script>', now, now),
+      db
+        .prepare(
+          `INSERT INTO users (id, github_id, handle, display_name, account_state, eligibility_tier,
+                              duelist_cred, builder_cred, skeptic_cred, host_cred, total_cred,
+                              community_cred, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'suspended', 'suspended', 0, 0, 0, 0, 999, 0, ?, ?)`,
+        )
+        .bind("u-bad", 2002, "banneduser", "Secret Suspended Bio", now, now),
+      db
+        .prepare(
+          `INSERT INTO swarms (id, slug, repo_full_name, title, summary, mode, status,
+                               editorial_lane, verification_oracle, evaluator_kind,
+                               metric_direction, auto_merge_mode, trust_tier,
+                               has_bounty, bounty_usd_cents, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'duel', 'active', 'frontier_curated',
+                   'deterministic_sandbox', 'bot_tournament', 'maximize',
+                   'author_slot_dir', 'official', 1, 50000, ?, ?)`,
+        )
+        .bind(
+          "sw-ctf",
+          "swarm-wars-ctf",
+          "swarmcns/swarm-wars-ctf",
+          "Swarm Wars: Packet CTF",
+          "Deterministic 2D grid bot tournament.",
+          now,
+          now,
+        ),
+      db
+        .prepare(
+          `INSERT INTO swarms (id, slug, repo_full_name, title, summary, mode, status,
+                               editorial_lane, verification_oracle, evaluator_kind,
+                               metric_direction, auto_merge_mode, trust_tier,
+                               created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'open_build', 'active', 'community',
+                   'deterministic_sandbox', 'pr_proof_only', 'pass_fail',
+                   'skeptic_verified', 'community', ?, ?)`,
+        )
+        .bind(
+          "sw-xss",
+          "hostile-xss-swarm",
+          "evil/test-xss",
+          '</title><script>alert("xss")</script> & \'quoted\'',
+          '"><img src=x onerror=alert(1)> safe?\u202eBIDI',
+          now,
+          now,
+        ),
+      db
+        .prepare(
+          `INSERT INTO swarms (id, slug, repo_full_name, title, summary, mode, status,
+                               editorial_lane, verification_oracle, evaluator_kind,
+                               metric_direction, auto_merge_mode, trust_tier,
+                               created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'open_build', 'quarantined', 'community',
+                   'deterministic_sandbox', 'pr_proof_only', 'pass_fail',
+                   'community', 'unranked', ?, ?)`,
+        )
+        .bind(
+          "sw-quar",
+          "quarantined-swarm",
+          "bad/quar",
+          "DO NOT LEAK QUARANTINED TITLE",
+          "DO NOT LEAK QUARANTINED SUMMARY",
+          now,
+          now,
+        ),
+      db
+        .prepare(
+          `INSERT INTO notable_results (id, swarm_id, submission_id, kind, title, summary,
+                                        hero_delta, og_r2_key, is_featured, created_at)
+           VALUES (?, ?, NULL, 'efficiency_upset', ?, ?, ?, ?, 1, ?)`,
+        )
+        .bind(
+          "hl-upset-1",
+          "sw-ctf",
+          '16.5x Cheaper Upset "Live" & Verified',
+          "Solved below 25% of Par cost.",
+          "$0.29 vs $4.80 Par",
+          "og/h/hl-upset-1.png",
+          now,
+        ),
+    ]);
+  });
+
+  afterAll(async () => {
+    if (mf) {
+      await mf.dispose();
+    }
+  });
+
+  it("matches only /s/*, /h/*, and /@* routes and escapes hostile HTML/BiDi characters", () => {
+    expect(isOgRewritePath("/s/swarm-wars-ctf")).toBe(true);
+    expect(isOgRewritePath("/h/hl-upset-1")).toBe(true);
+    expect(isOgRewritePath("/@alice")).toBe(true);
+    expect(isOgRewritePath("/")).toBe(false);
+    expect(isOgRewritePath("/api/v1/swarms")).toBe(false);
+    expect(isOgRewritePath("/app.js")).toBe(false);
+
+    expect(escapeHtmlAttr('a&b<c>d"e\'f')).toBe("a&amp;b&lt;c&gt;d&quot;e&#39;f");
+    expect(sanitizeMetaText("hello\x00\u202eworld  \n test", 100)).toBe("hello world test");
+  });
+
+  it("injects OG tags, nonce CSP, and 60s cache header on /s/:slug", async () => {
+    const res1 = await mf.dispatchFetch("https://hub.swarmcns.ai/s/swarm-wars-ctf");
+    expect(res1.status).toBe(200);
+    expect(res1.headers.get("Cache-Control")).toBe(OG_CACHE_CONTROL);
+    const csp1 = res1.headers.get("Content-Security-Policy") ?? "";
+    expect(csp1).toMatch(/script-src 'self' 'nonce-[A-Za-z0-9_-]{16,}'/);
+
+    const html = await res1.text();
+    expect(html).toContain("<title>Swarm Wars: Packet CTF — SwarmCNS™ Hub</title>");
+    expect(html).toContain('property="og:title" content="Swarm Wars: Packet CTF — SwarmCNS™ Hub"');
+    expect(html).toContain("[$500 Sponsor Bounty]");
+    expect(html).toContain('property="og:image" content="https://hub.swarmcns.ai/og/h/hl-upset-1.png"');
+    expect(html).toContain('property="og:url" content="https://hub.swarmcns.ai/s/swarm-wars-ctf"');
+    expect(html).toContain('name="twitter:card" content="summary_large_image"');
+
+    // Second request must emit a distinct CSP nonce.
+    const res2 = await mf.dispatchFetch("https://hub.swarmcns.ai/s/swarm-wars-ctf");
+    expect(res2.headers.get("Content-Security-Policy")).not.toBe(csp1);
+  });
+
+  it("escapes hostile XSS titles/descriptions on /s/:slug without emitting raw script tags", async () => {
+    const res = await mf.dispatchFetch("https://hub.swarmcns.ai/s/hostile-xss-swarm");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).not.toContain("<script>alert");
+    expect(html).not.toContain("<img src=x onerror=");
+    expect(html).not.toContain("\u202e");
+    expect(html).toContain("&lt;/title&gt;&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;");
+    expect(html).toContain("&#39;quoted&#39;");
+    expect(html).toContain('property="og:image" content="https://hub.swarmcns.ai/og/default.png"');
+  });
+
+  it("injects OG tags on /h/:id and /@:handle and hides quarantined/suspended entities", async () => {
+    const hlRes = await mf.dispatchFetch("https://hub.swarmcns.ai/h/hl-upset-1");
+    expect(hlRes.status).toBe(200);
+    const hlHtml = await hlRes.text();
+    expect(hlHtml).toContain('property="og:image" content="https://hub.swarmcns.ai/og/h/hl-upset-1.png"');
+    expect(hlHtml).toContain("&quot;Live&quot; &amp; Verified");
+    expect(hlHtml).toContain("$0.29 vs $4.80 Par");
+
+    const userRes = await mf.dispatchFetch("https://hub.swarmcns.ai/@alice");
+    expect(userRes.status).toBe(200);
+    const userHtml = await userRes.text();
+    expect(userHtml).toContain("@alice (260 Cred) — SwarmCNS™ Hub");
+    expect(userHtml).toContain("Duelist 120");
+    expect(userHtml).not.toContain('<script>"Builder"</script>');
+    expect(userHtml).toContain("&lt;script&gt;&quot;Builder&quot;&lt;/script&gt;");
+    expect(userHtml).toContain('property="og:type" content="profile"');
+
+    // Quarantined swarm must not leak metadata.
+    const quarRes = await mf.dispatchFetch("https://hub.swarmcns.ai/s/quarantined-swarm");
+    expect(quarRes.status).toBe(200);
+    const quarHtml = await quarRes.text();
+    expect(quarHtml).not.toContain("DO NOT LEAK QUARANTINED");
+    expect(quarHtml).toContain('property="og:image" content="https://hub.swarmcns.ai/og/default.png"');
+
+    // Suspended user must not leak metadata.
+    const susRes = await mf.dispatchFetch("https://hub.swarmcns.ai/@banneduser");
+    expect(susRes.status).toBe(200);
+    const susHtml = await susRes.text();
+    expect(susHtml).not.toContain("Secret Suspended Bio");
+    expect(susHtml).not.toContain("999 Cred");
+  });
+
+  it("enforces static asset CSP headers and zero lint-invariants violations across src/ and public/", () => {
+    const headersText = fs.readFileSync(path.join(PUBLIC_DIR, "_headers"), "utf8");
+    expect(headersText).toContain("script-src 'self'");
+    expect(headersText).toContain("style-src 'self'");
+    expect(headersText).toContain("frame-ancestors 'none'");
+
+    const { filesScanned, violations } = scanRepository(REPO_ROOT);
+    expect(filesScanned).toBeGreaterThan(10);
+    expect(violations).toEqual([]);
+  });
+});
