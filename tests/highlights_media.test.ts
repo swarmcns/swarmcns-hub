@@ -429,6 +429,15 @@ describe("S3-02 Highlights OG PNG renderer, README SVG badges & Atom feeds", () 
       width: OG_WIDTH,
       height: OG_HEIGHT,
     });
+    // Regression guard: embedded Apache-2.0 fonts must actually render glyphs
+    // (a textless card without loaded fonts compresses to ~14 KB; with rendered
+    // typography, both DEFAULT_OG_PNG_BYTES and rendered PNG exceed 25 KB and
+    // strictly differ from a text-stripped SVG).
+    expect(DEFAULT_OG_PNG_BYTES.byteLength).toBeGreaterThan(25_000);
+    expect(rendered.byteLength).toBeGreaterThan(25_000);
+    const textlessSvg = buildDefaultOgSvg().replace(/<text[\s\S]*?<\/text>/g, "");
+    const textlessPng = await renderSvgToPng(textlessSvg);
+    expect(rendered.byteLength).toBeGreaterThan(textlessPng.byteLength + 10_000);
   });
 
   it("processRenderOgQueueJob writes immutable 1200x630 PNG to R2, updates og_r2_key, and skips unverified/quarantined rows", async () => {

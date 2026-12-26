@@ -354,5 +354,32 @@ export async function handleAdminRoute(
     return jsonWithHeaders(res, 200, "no-store");
   }
 
+  // 11. POST /api/v1/admin/og/rerender — re-enqueue verified notable_results for OG PNG rendering
+  if (segments.length === 2 && segments[0] === "og" && segments[1] === "rerender") {
+    if (request.method !== "POST") {
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+    }
+    const auth = await authenticateAdminRequest(request, env, rawBody, {
+      requiredScope: "admin:full",
+      nowMs,
+    });
+    if (!auth.ok) return auth.response;
+
+    const rows = await env.DB.prepare(
+      `SELECT id FROM notable_results ORDER BY created_at DESC LIMIT 200`,
+    ).all<{ id: string }>();
+    const ids = (rows.results ?? []).map((r) => r.id);
+    if (env.HUB_SYNC_QUEUE) {
+      for (const id of ids) {
+        await env.HUB_SYNC_QUEUE.send({
+          kind: "render_og_png",
+          notable_result_id: id,
+          enqueued_at: nowMs,
+        });
+      }
+    }
+    return jsonWithHeaders({ ok: true, enqueued: ids.length, ids }, 200, "no-store");
+  }
+
   return jsonWithHeaders({ ok: false, error: "not_found", path: pathname }, 404);
 }

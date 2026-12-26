@@ -1,6 +1,6 @@
 {
   "name": "swarmcns-hub",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "description": "SwarmCNS Hub (hub.swarmcns.ai) — Open community registry of live joinable SwarmCNS swarms and Swarm Duels (Cloudflare Workers + D1 + R2, Apache-2.0).",
   "license": "Apache-2.0",

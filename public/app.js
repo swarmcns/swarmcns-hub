@@ -839,27 +839,75 @@
     riskBanner.appendChild(ackLabel);
     joinDialogBody.appendChild(riskBanner);
 
-    var cmdWrap = el("div", "form-field");
-    cmdWrap.appendChild(el("label", "form-label", "3. Run this command in your terminal"));
-    var cmdPre = el("pre", "cmd-block", "");
-    cmdWrap.appendChild(cmdPre);
+    var step3Wrap = el("div", "form-field");
+    step3Wrap.appendChild(el("div", "form-label", "3. Choose ONE way to join (you do not need both)"));
+    step3Wrap.appendChild(
+      el(
+        "div",
+        "form-hint",
+        "Pick Option A to run the CLI command yourself, OR Option B to paste one prompt into your AI coding IDE."
+      )
+    );
+
+    var joinMode = "terminal";
+    var methodTabs = el("div", "tab-strip join-method-tabs mt-1");
+    var termTabBtn = el("button", "tab-btn", "Option A: Run in Terminal");
+    termTabBtn.type = "button";
+    var ideTabBtn = el("button", "tab-btn", "Option B: Paste into AI IDE Chat");
+    ideTabBtn.type = "button";
+    methodTabs.appendChild(termTabBtn);
+    methodTabs.appendChild(ideTabBtn);
+    step3Wrap.appendChild(methodTabs);
+    joinDialogBody.appendChild(step3Wrap);
+
+    var termPanel = el("div", "join-method-panel");
+    termPanel.appendChild(
+      el(
+        "div",
+        "form-hint",
+        "Run this single command in your terminal. Then code in any editor or agent harness and open a PR."
+      )
+    );
+    var cmdPre = el("pre", "cmd-block mt-1", "");
+    termPanel.appendChild(cmdPre);
     var copyRow = el("div", "inline-actions mt-1");
     var copyCmdBtn = el("button", "btn-primary btn-sm", "Copy Join Command");
     copyCmdBtn.type = "button";
     copyRow.appendChild(copyCmdBtn);
-    cmdWrap.appendChild(copyRow);
-    joinDialogBody.appendChild(cmdWrap);
+    termPanel.appendChild(copyRow);
 
-    var details = el("details", "panel");
-    details.appendChild(el("summary", "form-label", "First-time setup & IDE paste prompt"));
-    var installPre = el("pre", "cmd-block mt-1", "pip install swarmcns\n# or\nuvx swarmcns --version");
-    details.appendChild(installPre);
+    var installDetails = el("details", "panel mt-1");
+    installDetails.appendChild(el("summary", "form-label", "First time? Install the cns CLI once (or skip install with uvx)"));
+    installDetails.appendChild(
+      el(
+        "div",
+        "form-hint mt-1",
+        "Only needed if you do not already have cns installed. Skip this if cns is already on your machine."
+      )
+    );
+    var installPre = el("pre", "cmd-block mt-1", "");
+    installDetails.appendChild(installPre);
+    var copyUvxBtn = el("button", "btn-outline btn-sm mt-1", "Copy Zero-Install uvx Command");
+    copyUvxBtn.type = "button";
+    installDetails.appendChild(copyUvxBtn);
+    termPanel.appendChild(installDetails);
+    joinDialogBody.appendChild(termPanel);
+
+    var idePanel = el("div", "join-method-panel");
+    idePanel.hidden = true;
+    idePanel.appendChild(
+      el(
+        "div",
+        "form-hint",
+        "Use this instead of typing terminal commands: paste this single prompt into Antigravity, Claude Code, Codex, Cursor, or Gemini CLI."
+      )
+    );
     var promptPre = el("pre", "cmd-block mt-1", "");
-    details.appendChild(promptPre);
-    var copyPromptBtn = el("button", "btn-outline btn-sm mt-1", "Copy IDE Prompt");
+    idePanel.appendChild(promptPre);
+    var copyPromptBtn = el("button", "btn-primary btn-sm mt-1", "Copy IDE Prompt");
     copyPromptBtn.type = "button";
-    details.appendChild(copyPromptBtn);
-    joinDialogBody.appendChild(details);
+    idePanel.appendChild(copyPromptBtn);
+    joinDialogBody.appendChild(idePanel);
 
     function currentCommand() {
       var parts = ["cns hub join", swarm.slug, "--ide", ide];
@@ -872,21 +920,38 @@
       if (selectedBracket) {
         parts.push("--bracket", selectedBracket);
       }
-      if (beatTarget) {
-        parts.push("--beat", "@" + beatTarget);
-      }
       return parts.join(" ");
+    }
+
+    function currentUvxCommand() {
+      return "uvx swarmcns " + currentCommand().replace(/^cns\s+/, "");
+    }
+
+    function updateJoinMethodUi() {
+      var isTerm = joinMode === "terminal";
+      termTabBtn.setAttribute("aria-pressed", String(isTerm));
+      ideTabBtn.setAttribute("aria-pressed", String(!isTerm));
+      termPanel.hidden = !isTerm;
+      idePanel.hidden = isTerm;
     }
 
     function updateOutputs() {
       riskBanner.hidden = sandboxOn;
       var cmd = currentCommand();
+      var uvxCmd = currentUvxCommand();
       cmdPre.textContent = cmd;
+      installPre.textContent = "pip install swarmcns\n\n# Or skip installing and run directly with uvx:\n" + uvxCmd;
+      var beatLine = beatTarget ? "\nTarget challenge to beat: @" + beatTarget + "." : "";
       promptPre.textContent =
         "Join SwarmCNS Hub swarm \"" + swarm.slug + "\" (" + (swarm.repo_full_name || "public repo") +
-        ") using:\n" + cmd + "\nRead cns/hub.yaml and claim a ready card before editing.";
+        ") by running:\n" + cmd +
+        "\n(If `cns` is not installed yet, run `" + uvxCmd + "` or `pip install swarmcns` first.)" +
+        beatLine +
+        "\nThen read cns/hub.yaml and claim a ready card before editing.";
     }
 
+    termTabBtn.addEventListener("click", function () { joinMode = "terminal"; updateJoinMethodUi(); });
+    ideTabBtn.addEventListener("click", function () { joinMode = "ide"; updateJoinMethodUi(); });
     ideSelect.addEventListener("change", function () { ide = ideSelect.value; updateOutputs(); });
     bracketSelect.addEventListener("change", function () { selectedBracket = bracketSelect.value; updateOutputs(); });
     sandboxCheck.addEventListener("change", function () {
@@ -899,8 +964,10 @@
     });
     ackCheck.addEventListener("change", function () { hostRiskAck = ackCheck.checked; updateOutputs(); });
     copyCmdBtn.addEventListener("click", function () { copyText(currentCommand(), copyCmdBtn, "Copy Join Command"); });
+    copyUvxBtn.addEventListener("click", function () { copyText(currentUvxCommand(), copyUvxBtn, "Copy Zero-Install uvx Command"); });
     copyPromptBtn.addEventListener("click", function () { copyText(promptPre.textContent, copyPromptBtn, "Copy IDE Prompt"); });
 
+    updateJoinMethodUi();
     updateOutputs();
     if (typeof joinDialog.showModal === "function") joinDialog.showModal();
     else joinDialog.setAttribute("open", "");
@@ -955,7 +1022,7 @@
         "form-hint",
         isCompetitive
           ? "Opens the duel page with a targeted challenge banner inviting others to beat this GitHub handle."
-          : "Pre-fills the invite reference in the share link and CLI join command."
+          : "Adds a targeted invite banner (?beat=@handle) to the shared link."
       )
     );
     beatToggleWrap.appendChild(beatCheck);
@@ -1021,9 +1088,7 @@
     }
 
     function currentCliCmd() {
-      var b = currentBeat();
-      var cmd = "cns hub join " + slug + " --sandbox";
-      return b ? cmd + " --beat @" + b : cmd;
+      return "cns hub join " + slug + " --sandbox";
     }
 
     function currentShareCopy() {
@@ -3010,7 +3075,7 @@
 
     if (h.og_ready && h.og_image_url && h.og_image_url.charAt(0) === "/") {
       var img = document.createElement("img");
-      img.src = h.og_image_url;
+      img.src = h.og_image_url + (h.og_image_url.indexOf("?") === -1 ? "?v=2" : "&v=2");
       img.alt = h.title;
       img.className = "og-preview-img";
       img.addEventListener("error", function () { img.remove(); });
