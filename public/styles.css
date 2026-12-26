@@ -2197,3 +2197,10 @@ cns-progress-map {
   background: #ffffff;
   object-fit: contain;
 }
+
+.share-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}

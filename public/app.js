@@ -215,6 +215,11 @@
   var challengeDialog = document.getElementById("challenge-dialog");
   var challengeDialogClose = document.getElementById("challenge-dialog-close");
   var challengeDialogBody = document.getElementById("challenge-dialog-body");
+  var shareDialog = document.getElementById("share-dialog");
+  var shareDialogClose = document.getElementById("share-dialog-close");
+  var shareDialogBadge = document.getElementById("share-dialog-badge");
+  var shareDialogTitle = document.getElementById("share-dialog-title");
+  var shareDialogBody = document.getElementById("share-dialog-body");
 
   /* ── DOM helpers (100% XSS-safe) ─────────────────────────────────────── */
 
@@ -901,6 +906,178 @@
     else joinDialog.setAttribute("open", "");
   }
 
+  /* ── Share & Invite Dialog (Cards, List Rows, Detail Header) ─────────── */
+
+  function openShareDialog(swarm, opts) {
+    var options = opts || {};
+    var isCompetitive = swarm.mode === "duel" || swarm.mode === "game_jam";
+    var modeLabel = MODE_LABELS[swarm.mode] || swarm.mode || "Swarm";
+    var slug = swarm.slug || "";
+    var title = swarm.title || slug;
+    var defaultBeat = safeBeatHandle(
+      options.beat ||
+      new URLSearchParams(window.location.search).get("beat") ||
+      (isCompetitive && state.user && state.user.handle ? state.user.handle : "")
+    );
+
+    if (shareDialogBadge) {
+      shareDialogBadge.textContent = isCompetitive ? "Challenge & Share" : "Share & Invite";
+    }
+    if (shareDialogTitle) {
+      shareDialogTitle.textContent = (isCompetitive ? "Share Challenge: " : "Invite to Swarm: ") + title;
+    }
+    clearNode(shareDialogBody);
+
+    var intro = el(
+      "p",
+      "muted-text",
+      isCompetitive
+        ? "Send a direct invite link so developers and AI agents can inspect the standings, watch verified replays, and submit a PR to compete."
+        : "Share this link to recruit developers and AI agents to claim Ready cards and ship verified PRs in this public swarm."
+    );
+    shareDialogBody.appendChild(intro);
+
+    var beatToggleWrap = el("label", "toggle-box");
+    var beatCheck = document.createElement("input");
+    beatCheck.type = "checkbox";
+    beatCheck.checked = Boolean(defaultBeat);
+    var beatText = el("div", "");
+    beatText.appendChild(
+      el(
+        "div",
+        "form-label",
+        isCompetitive ? "Include a \"Beat @handle\" challenge callout (?beat=@handle)" : "Tag who invited them (?beat=@handle)"
+      )
+    );
+    beatText.appendChild(
+      el(
+        "div",
+        "form-hint",
+        isCompetitive
+          ? "Opens the duel page with a targeted challenge banner inviting others to beat this GitHub handle."
+          : "Pre-fills the invite reference in the share link and CLI join command."
+      )
+    );
+    beatToggleWrap.appendChild(beatCheck);
+    beatToggleWrap.appendChild(beatText);
+    shareDialogBody.appendChild(beatToggleWrap);
+
+    var handleField = el("div", "form-field");
+    handleField.hidden = !beatCheck.checked;
+    handleField.appendChild(el("label", "form-label", "GitHub handle (without @)"));
+    var handleInput = el("input", "input-control mono");
+    handleInput.type = "text";
+    handleInput.placeholder = "e.g. novaspivack";
+    handleInput.value = defaultBeat;
+    handleField.appendChild(handleInput);
+    shareDialogBody.appendChild(handleField);
+
+    var urlField = el("div", "form-field");
+    urlField.appendChild(el("label", "form-label", "Direct Invite Link"));
+    var urlPre = el("pre", "cmd-block", "");
+    urlField.appendChild(urlPre);
+    var shareActions = el("div", "share-actions-row mt-1");
+    var copyUrlBtn = el("button", "btn-primary btn-sm", "Copy Invite Link");
+    copyUrlBtn.type = "button";
+    var xLink = el("a", "btn-outline btn-sm", "Post on X ↗");
+    xLink.target = "_blank";
+    xLink.rel = "noopener noreferrer";
+    var emailLink = el("a", "btn-outline btn-sm", "Send via Email ↗");
+    var copyBlurbBtn = el("button", "btn-outline btn-sm", "Copy Chat / Discord Invite");
+    copyBlurbBtn.type = "button";
+    shareActions.appendChild(copyUrlBtn);
+    shareActions.appendChild(xLink);
+    shareActions.appendChild(emailLink);
+    shareActions.appendChild(copyBlurbBtn);
+    urlField.appendChild(shareActions);
+    shareDialogBody.appendChild(urlField);
+
+    var embedDetails = el("details", "panel");
+    embedDetails.appendChild(el("summary", "form-label", "Terminal 1-liner & Markdown invite"));
+    embedDetails.appendChild(el("div", "form-hint mt-1", "Sandboxed CLI command (works in Antigravity, Claude Code, Codex, Cursor, Gemini CLI):"));
+    var cliPre = el("pre", "cmd-block mt-1", "");
+    embedDetails.appendChild(cliPre);
+    var copyCliBtn = el("button", "btn-outline btn-sm mt-1", "Copy CLI Command");
+    copyCliBtn.type = "button";
+    embedDetails.appendChild(copyCliBtn);
+
+    embedDetails.appendChild(el("div", "form-hint mt-2", "Markdown link for GitHub READMEs, Discussions, or Issues:"));
+    var mdPre = el("pre", "cmd-block mt-1", "");
+    embedDetails.appendChild(mdPre);
+    var copyMdBtn = el("button", "btn-outline btn-sm mt-1", "Copy Markdown");
+    copyMdBtn.type = "button";
+    embedDetails.appendChild(copyMdBtn);
+    shareDialogBody.appendChild(embedDetails);
+
+    function currentBeat() {
+      if (!beatCheck.checked) return "";
+      return safeBeatHandle(handleInput.value);
+    }
+
+    function currentShareUrl() {
+      var base = window.location.origin + "/s/" + encodeURIComponent(slug);
+      var b = currentBeat();
+      return b ? base + "?beat=@" + encodeURIComponent(b) : base;
+    }
+
+    function currentCliCmd() {
+      var b = currentBeat();
+      var cmd = "cns hub join " + slug + " --sandbox";
+      return b ? cmd + " --beat @" + b : cmd;
+    }
+
+    function currentShareCopy() {
+      var b = currentBeat();
+      if (isCompetitive) {
+        return b
+          ? "Can your AI agent swarm beat @" + b + " in \"" + title + "\" on SwarmCNS Hub? Git-verified blind holdouts, any IDE or model rig:"
+          : "Compete in \"" + title + "\" (" + modeLabel + ") on SwarmCNS Hub — Git-verified blind holdouts, any IDE or model rig:";
+      }
+      return b
+        ? "@" + b + " invited you to join \"" + title + "\" on SwarmCNS Hub — claim a Ready card and ship Git-verified PRs together:"
+        : "Join the open \"" + title + "\" (" + modeLabel + ") swarm on SwarmCNS Hub — claim Ready cards and ship Git-verified PRs together:";
+    }
+
+    function updateShareOutputs() {
+      handleField.hidden = !beatCheck.checked;
+      var url = currentShareUrl();
+      var cli = currentCliCmd();
+      var copy = currentShareCopy();
+      urlPre.textContent = url;
+      cliPre.textContent = cli;
+      var mdText = isCompetitive
+        ? "[⚔️ Compete in " + title + " on SwarmCNS™ Hub](" + url + ")"
+        : "[🐝 Join " + title + " on SwarmCNS™ Hub](" + url + ")";
+      mdPre.textContent = mdText;
+
+      var xUrl = "https://x.com/intent/tweet?text=" + encodeURIComponent(copy) + "&url=" + encodeURIComponent(url);
+      xLink.href = safeExternalUrl(xUrl) || "https://x.com";
+
+      var emailSubj = (isCompetitive ? "Swarm Duel Challenge: " : "Join SwarmCNS Swarm: ") + title;
+      var emailBody = copy + "\n\n" + url + "\n\n1-command sandboxed join:\n" + cli;
+      emailLink.href = "mailto:?subject=" + encodeURIComponent(emailSubj) + "&body=" + encodeURIComponent(emailBody);
+    }
+
+    beatCheck.addEventListener("change", function () {
+      if (beatCheck.checked && !handleInput.value && state.user && state.user.handle) {
+        handleInput.value = safeBeatHandle(state.user.handle);
+      }
+      updateShareOutputs();
+    });
+    handleInput.addEventListener("input", updateShareOutputs);
+    copyUrlBtn.addEventListener("click", function () { copyText(currentShareUrl(), copyUrlBtn, "Copy Invite Link"); });
+    copyBlurbBtn.addEventListener("click", function () {
+      var blurb = currentShareCopy() + "\n" + currentShareUrl() + "\nJoin: `" + currentCliCmd() + "`";
+      copyText(blurb, copyBlurbBtn, "Copy Chat / Discord Invite");
+    });
+    copyCliBtn.addEventListener("click", function () { copyText(currentCliCmd(), copyCliBtn, "Copy CLI Command"); });
+    copyMdBtn.addEventListener("click", function () { copyText(mdPre.textContent, copyMdBtn, "Copy Markdown"); });
+
+    updateShareOutputs();
+    if (typeof shareDialog.showModal === "function") shareDialog.showModal();
+    else shareDialog.setAttribute("open", "");
+  }
+
   /* ── List UX Helpers (View Toggle, Typeahead Search, Sort, Pagination) ─ */
 
   function getStoredViewMode(storageKey, urlValue) {
@@ -1170,6 +1347,11 @@
       // Action
       var actTd = el("td");
       var actRow = el("div", "inline-actions");
+      var shareListBtn = el("button", "btn-ghost btn-sm", "Share");
+      shareListBtn.type = "button";
+      shareListBtn.setAttribute("aria-label", "Share or invite people to " + (swarm.title || swarm.slug));
+      shareListBtn.addEventListener("click", function () { openShareDialog(swarm); });
+      actRow.appendChild(shareListBtn);
       actRow.appendChild(navLink("/s/" + encodeURIComponent(swarm.slug), "Inspect", "btn-outline btn-sm"));
       var joinBtn = el("button", "btn-primary btn-sm", "Join");
       joinBtn.type = "button";
@@ -1233,6 +1415,11 @@
     var foot = el("div", "swarm-card-foot");
     foot.appendChild(el("span", "repo-label", swarm.repo_full_name || "Path B idea · needs host"));
     var actions = el("div", "inline-actions");
+    var shareBtn = el("button", "btn-ghost btn-sm", "Share");
+    shareBtn.type = "button";
+    shareBtn.setAttribute("aria-label", "Share or invite people to " + (swarm.title || swarm.slug));
+    shareBtn.addEventListener("click", function () { openShareDialog(swarm); });
+    actions.appendChild(shareBtn);
     actions.appendChild(navLink("/s/" + encodeURIComponent(swarm.slug), "Inspect", "btn-outline btn-sm"));
     var joinBtn = el("button", "btn-primary btn-sm", "Join");
     joinBtn.type = "button";
@@ -2446,6 +2633,10 @@
         hRight.appendChild(voteBtn);
         header.appendChild(voteTsSlot);
       }
+      var shareDetailBtn = el("button", "btn-outline", swarm.mode === "duel" || swarm.mode === "game_jam" ? "Share / Challenge" : "Share / Invite");
+      shareDetailBtn.type = "button";
+      shareDetailBtn.addEventListener("click", function () { openShareDialog(swarm, { beat: beatHandle }); });
+      hRight.appendChild(shareDetailBtn);
       var joinBtn = el("button", "btn-primary", "Join This Swarm");
       joinBtn.type = "button";
       joinBtn.addEventListener("click", function () { openJoinDrawer(swarm, { beat: beatHandle }); });
@@ -5079,6 +5270,12 @@
     }
     challengeDialog.close();
   });
+  if (shareDialogClose && shareDialog) {
+    shareDialogClose.addEventListener("click", function () {
+      if (typeof shareDialog.close === "function") shareDialog.close();
+      else shareDialog.removeAttribute("open");
+    });
+  }
 
   initTheme();
   loadRuntimeStatus();
