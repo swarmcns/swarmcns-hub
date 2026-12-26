@@ -4045,6 +4045,69 @@
     grid.appendChild(startCard);
 
     mainEl.appendChild(grid);
+
+    // Support & Donations section (#support)
+    var supportPanel = el("section", "panel support-panel mt-2");
+    supportPanel.id = "support";
+    supportPanel.setAttribute("aria-labelledby", "support-heading");
+    supportPanel.appendChild(el("span", "badge badge-coral", "♥ Support Open Infrastructure"));
+    var supportH2 = el("h2", "panel-title", "Support SwarmCNS™ & the Hub");
+    supportH2.id = "support-heading";
+    supportPanel.appendChild(supportH2);
+    supportPanel.appendChild(el("p", "card-summary", "SwarmCNS™ and SwarmCNS™ Hub are free, open-source community infrastructure. If they save you time or power your swarms, consider leaving a tip or recurring sponsorship to help fund Cloudflare hosting, CI evaluation runners, and ongoing development."));
+
+    var supportGrid = el("div", "support-grid");
+
+    var ghBox = el("div", "support-option");
+    ghBox.appendChild(el("h3", "support-option-title", "GitHub Sponsors (Card / Stripe)"));
+    ghBox.appendChild(el("p", "muted-text", "One-time or monthly sponsorship directly through GitHub Sponsors for the swarmcns organization."));
+    var ghSponsorBtn = el("a", "btn-coral btn-sm", "♥ Sponsor swarmcns on GitHub ↗");
+    ghSponsorBtn.href = "https://github.com/sponsors/swarmcns";
+    ghSponsorBtn.target = "_blank";
+    ghSponsorBtn.rel = "noopener noreferrer";
+    ghBox.appendChild(ghSponsorBtn);
+    supportGrid.appendChild(ghBox);
+
+    var cryptoBox = el("div", "support-option support-crypto");
+    var cryptoBody = el("div", "support-crypto-body");
+    cryptoBody.appendChild(el("h3", "support-option-title", "USDT Tip (Ethereum / ERC-20)"));
+    cryptoBody.appendChild(el("p", "muted-text", "Send USDT on the Ethereum (ERC-20) network only:"));
+    var usdtAddr = "0x1F88D5A54668e69e4Bebf6F8bE531e63432CEB90";
+    var addrRow = el("div", "support-addr-row");
+    addrRow.appendChild(el("code", "support-addr mono", usdtAddr));
+    var copyAddrBtn = el("button", "btn-outline btn-sm", "Copy Address");
+    copyAddrBtn.type = "button";
+    copyAddrBtn.addEventListener("click", function () {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(usdtAddr).then(function () {
+          copyAddrBtn.textContent = "Copied ✓";
+          setTimeout(function () { copyAddrBtn.textContent = "Copy Address"; }, 2000);
+        });
+      }
+    });
+    addrRow.appendChild(copyAddrBtn);
+    cryptoBody.appendChild(addrRow);
+    cryptoBox.appendChild(cryptoBody);
+
+    var qrImg = document.createElement("img");
+    qrImg.src = "/usdt-erc20-qr.jpg";
+    qrImg.alt = "USDT Ethereum ERC-20 wallet QR code for 0x1F88D5A54668e69e4Bebf6F8bE531e63432CEB90";
+    qrImg.className = "support-qr";
+    qrImg.width = 128;
+    qrImg.height = 128;
+    qrImg.loading = "lazy";
+    cryptoBox.appendChild(qrImg);
+
+    supportGrid.appendChild(cryptoBox);
+    supportPanel.appendChild(supportGrid);
+    mainEl.appendChild(supportPanel);
+
+    if (window.location.hash === "#support") {
+      setTimeout(function () {
+        var target = document.getElementById("support");
+        if (target && target.scrollIntoView) target.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 50);
+    }
   }
 
   function renderStatusScreen(version) {
