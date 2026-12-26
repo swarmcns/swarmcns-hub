@@ -113,6 +113,10 @@ function resolveTransport(env?: Pick<Env, "HUB_ENV">): TestHubFetchFn {
 }
 
 function assertNotRedirect(response: Response): void {
+  // HTTP 304 Not Modified is conditional cache validation (If-None-Match), not a redirect.
+  if (response.status === 304 && !response.redirected && !response.headers.has("Location")) {
+    return;
+  }
   if (
     (response.type as string) === "opaqueredirect" ||
     (response.status >= 300 && response.status < 400) ||

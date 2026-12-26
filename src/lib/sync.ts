@@ -1,0 +1,569 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * Rate-limit-safe Cron & Queue repository synchronization.
+ *
+ * Strategy:
+ *   - Batches up to 50 public repositories per GitHub GraphQL request (~1 point / 50 repos).
+ *   - Supports REST conditional `If-None-Match` (`304 Not Modified` = 0 quota).
+ *   - Checks `X-RateLimit-Remaining` / `X-RateLimit-Limit` (<10% triggers backoff).
+ *   - Enforces instant `hub_opt_in: false` kill-switch and `verified_scan_sha` drift re-scans.
+ */
+
+import type { Env, HubQueueMessage } from "../types";
+import { hubFetch, readResponseJsonBounded } from "./hubFetch";
+import {
+  applyKillSwitch,
+  parseHubYaml,
+  persistModerationVerdict,
+  runLayerBClassifier,
+  scanRepositoryLayerA,
+  verifyRepoManifest,
+} from "./moderation";
+
+export const GRAPHQL_BATCH_SIZE = 50;
+export const QUOTA_BACKOFF_THRESHOLD = 0.1;
+export const DEFAULT_BACKOFF_SECONDS = 300;
+export const MIN_BACKOFF_SECONDS = 60;
+export const MAX_BACKOFF_SECONDS = 3_600;
+
+const GITHUB_GRAPHQL_URL = "https://api.github.com/graphql";
+const GITHUB_API_BASE = "https://api.github.com";
+const OWNER_REPO_SEG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+export interface SyncSwarmRow {
+  id: string;
+  slug: string;
+  repo_full_name: string;
+  default_branch: string;
+  status: string;
+  github_etag: string | null;
+  verified_scan_sha: string | null;
+  github_stars: number;
+  synced_at: number | null;
+}
+
+export interface ScheduledSyncResult {
+  synced: number;
+  notModified: number;
+  killSwitched: number;
+  reScanEnqueued: number;
+  backoffSeconds: number | null;
+  skippedReason?: string;
+}
+
+export interface QueueSyncOptions {
+  githubToken?: string;
+  nowMs?: number;
+}
+
+function splitOwnerRepo(repoFullName: string): { owner: string; repo: string } | null {
+  const parts = repoFullName.trim().split("/");
+  if (parts.length !== 2) return null;
+  const owner = parts[0] ?? "";
+  const repo = parts[1] ?? "";
+  if (!OWNER_REPO_SEG_RE.test(owner) || !OWNER_REPO_SEG_RE.test(repo)) {
+    return null;
+  }
+  return { owner, repo };
+}
+
+/**
+ * Compute backoff delay in seconds if GitHub rate-limit remaining drops below 10%
+ * (or HTTP 429 / 403 exhausted). Returns `null` when quota is healthy.
+ */
+export function computeQuotaBackoffSeconds(
+  headers: Headers,
+  status: number = 200,
+  nowMs: number = Date.now(),
+): number | null {
+  const remainingRaw = headers.get("X-RateLimit-Remaining");
+  const limitRaw = headers.get("X-RateLimit-Limit");
+  const resetRaw = headers.get("X-RateLimit-Reset");
+  const retryAfterRaw = headers.get("Retry-After");
+
+  const computeFromReset = (): number => {
+    if (retryAfterRaw !== null && /^\d+$/.test(retryAfterRaw.trim())) {
+      const retrySec = Number.parseInt(retryAfterRaw.trim(), 10);
+      return Math.min(MAX_BACKOFF_SECONDS, Math.max(MIN_BACKOFF_SECONDS, retrySec));
+    }
+    if (resetRaw !== null && /^\d+$/.test(resetRaw.trim())) {
+      const resetSec = Number.parseInt(resetRaw.trim(), 10);
+      const deltaSec = Math.ceil(resetSec - nowMs / 1000);
+      if (deltaSec > 0) {
+        return Math.min(MAX_BACKOFF_SECONDS, Math.max(MIN_BACKOFF_SECONDS, deltaSec));
+      }
+    }
+    return DEFAULT_BACKOFF_SECONDS;
+  };
+
+  if (status === 429) {
+    return computeFromReset();
+  }
+
+  if (remainingRaw !== null && /^\d+$/.test(remainingRaw.trim())) {
+    const remaining = Number.parseInt(remainingRaw.trim(), 10);
+    if (status === 403 && remaining === 0) {
+      return computeFromReset();
+    }
+    if (limitRaw !== null && /^\d+$/.test(limitRaw.trim())) {
+      const limit = Number.parseInt(limitRaw.trim(), 10);
+      if (limit > 0 && remaining / limit < QUOTA_BACKOFF_THRESHOLD) {
+        return computeFromReset();
+      }
+    }
+  }
+
+  return null;
+}
+
+function sanitizeBranchForGraphqlExpression(branch: string): string {
+  // GraphQL object expression uses a variable, so just trim leading/trailing whitespace.
+  return branch.trim().length > 0 ? branch.trim() : "main";
+}
+
+interface GraphqlRepoNode {
+  stargazerCount?: number;
+  isArchived?: boolean;
+  isFork?: boolean;
+  defaultBranchRef?: {
+    name?: string;
+    target?: { oid?: string };
+  } | null;
+  hubYaml?: {
+    oid?: string;
+    text?: string;
+  } | null;
+}
+
+interface GraphqlBatchResponse {
+  data?: Record<string, GraphqlRepoNode | null>;
+  errors?: Array<{ message?: string }>;
+}
+
+function buildBatchGraphqlPayload(swarms: readonly SyncSwarmRow[]): {
+  query: string;
+  variables: Record<string, string>;
+  indexMap: Array<{ alias: string; swarm: SyncSwarmRow }>;
+} {
+  const varDefs: string[] = [];
+  const fields: string[] = [];
+  const variables: Record<string, string> = {};
+  const indexMap: Array<{ alias: string; swarm: SyncSwarmRow }> = [];
+
+  for (let i = 0; i < swarms.length; i += 1) {
+    const swarm = swarms[i];
+    if (!swarm) continue;
+    const parsed = splitOwnerRepo(swarm.repo_full_name);
+    if (!parsed) continue;
+    const alias = `r${i}`;
+    varDefs.push(`$owner${i}: String!`, `$name${i}: String!`, `$expr${i}: String!`);
+    variables[`owner${i}`] = parsed.owner;
+    variables[`name${i}`] = parsed.repo;
+    variables[`expr${i}`] = `${sanitizeBranchForGraphqlExpression(swarm.default_branch)}:cns/hub.yaml`;
+    fields.push(
+      `${alias}: repository(owner: $owner${i}, name: $name${i}) {`,
+      `  stargazerCount`,
+      `  isArchived`,
+      `  isFork`,
+      `  defaultBranchRef { name target { oid } }`,
+      `  hubYaml: object(expression: $expr${i}) { ... on Blob { oid text } }`,
+      `}`,
+    );
+    indexMap.push({ alias, swarm });
+  }
+
+  const query = `query HubBatchSync(${varDefs.join(", ")}) {\n${fields.join("\n")}\n}`;
+  return { query, variables, indexMap };
+}
+
+/**
+ * Cron-triggered 50-repo batched GitHub GraphQL sync.
+ * Enforces `hub_opt_in: false` kill-switch, updates star counts / `synced_at`,
+ * and enqueues Layer A/B re-scans when default-branch HEAD SHA drifts from `verified_scan_sha`.
+ */
+export async function runScheduledRepoSync(
+  env: Pick<Env, "DB" | "HUB_ENV" | "HUB_SYNC_QUEUE" | "GITHUB_APP_ID" | "GITHUB_APP_PRIVATE_KEY">,
+  options?: QueueSyncOptions,
+): Promise<ScheduledSyncResult> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const rowsRes = await env.DB.prepare(
+    `SELECT id, slug, repo_full_name, default_branch, status,
+            github_etag, verified_scan_sha, github_stars, synced_at
+     FROM swarms
+     WHERE status IN ('active', 'judging', 'provisional', 'paused', 'needs_host')
+       AND repo_full_name IS NOT NULL
+     ORDER BY COALESCE(synced_at, 0) ASC
+     LIMIT ?`,
+  )
+    .bind(GRAPHQL_BATCH_SIZE)
+    .all<SyncSwarmRow>();
+
+  const swarms = rowsRes.results;
+  if (swarms.length === 0) {
+    return { synced: 0, notModified: 0, killSwitched: 0, reScanEnqueued: 0, backoffSeconds: null };
+  }
+
+  const { query, variables, indexMap } = buildBatchGraphqlPayload(swarms);
+  if (indexMap.length === 0) {
+    return { synced: 0, notModified: 0, killSwitched: 0, reScanEnqueued: 0, backoffSeconds: null };
+  }
+
+  const token = options?.githubToken?.trim() ?? "";
+  if (token.length === 0 && env.HUB_ENV !== "test") {
+    return {
+      synced: 0,
+      notModified: 0,
+      killSwitched: 0,
+      reScanEnqueued: 0,
+      backoffSeconds: null,
+      skippedReason: "github_token_unconfigured",
+    };
+  }
+
+  const headers = new Headers({
+    "Content-Type": "application/json",
+    Accept: "application/vnd.github+json",
+  });
+  if (token.length > 0) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+
+  const res = await hubFetch(
+    GITHUB_GRAPHQL_URL,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ query, variables }),
+    },
+    env,
+    { maxBytes: 1024 * 1024 },
+  );
+
+  const immediateBackoff = computeQuotaBackoffSeconds(res.headers, res.status, nowMs);
+  if (res.status === 429 || (res.status === 403 && immediateBackoff !== null)) {
+    return {
+      synced: 0,
+      notModified: 0,
+      killSwitched: 0,
+      reScanEnqueued: 0,
+      backoffSeconds: immediateBackoff ?? DEFAULT_BACKOFF_SECONDS,
+    };
+  }
+  if (!res.ok) {
+    throw new Error(`github_graphql_http_${res.status}`);
+  }
+
+  const payload = await readResponseJsonBounded<GraphqlBatchResponse>(res, 1024 * 1024);
+  const data = payload.data ?? {};
+  const statements: D1PreparedStatement[] = [];
+  const killSwitchIds: Array<{ id: string; reason: string; summary: string }> = [];
+  const reScanIds: string[] = [];
+  let synced = 0;
+
+  for (const { alias, swarm } of indexMap) {
+    const node = data[alias];
+    if (!node) {
+      // Missing or inaccessible repository triggers kill-switch for active listings.
+      if (swarm.status !== "paused" && swarm.status !== "removed" && swarm.status !== "quarantined") {
+        killSwitchIds.push({
+          id: swarm.id,
+          reason: "repo_missing_or_inaccessible",
+          summary: "Repository is missing or inaccessible; listing paused automatically.",
+        });
+      }
+      continue;
+    }
+
+    const stars = typeof node.stargazerCount === "number" ? Math.max(0, node.stargazerCount) : swarm.github_stars;
+    const headSha = node.defaultBranchRef?.target?.oid ?? null;
+    const yamlText = node.hubYaml?.text ?? null;
+
+    if (node.isArchived === true || node.isFork === true || yamlText === null) {
+      if (swarm.status !== "paused" && swarm.status !== "removed" && swarm.status !== "quarantined") {
+        const reason =
+          node.isArchived === true
+            ? "repo_archived"
+            : node.isFork === true
+              ? "repo_became_fork"
+              : "missing_hub_yaml";
+        killSwitchIds.push({
+          id: swarm.id,
+          reason,
+          summary: `Listing paused automatically (${reason}).`,
+        });
+      }
+      statements.push(
+        env.DB.prepare("UPDATE swarms SET github_stars = ?, synced_at = ?, updated_at = ? WHERE id = ?").bind(
+          stars,
+          nowMs,
+          nowMs,
+          swarm.id,
+        ),
+      );
+      continue;
+    }
+
+    const manifest = parseHubYaml(yamlText);
+    if (!manifest.hub_opt_in) {
+      if (swarm.status !== "paused" && swarm.status !== "removed" && swarm.status !== "quarantined") {
+        killSwitchIds.push({
+          id: swarm.id,
+          reason: "hub_opt_in_false",
+          summary: "Maintainer flipped hub_opt_in: false; listing hidden immediately.",
+        });
+      }
+      statements.push(
+        env.DB.prepare("UPDATE swarms SET github_stars = ?, synced_at = ?, updated_at = ? WHERE id = ?").bind(
+          stars,
+          nowMs,
+          nowMs,
+          swarm.id,
+        ),
+      );
+      continue;
+    }
+
+    statements.push(
+      env.DB.prepare("UPDATE swarms SET github_stars = ?, synced_at = ?, updated_at = ? WHERE id = ?").bind(
+        stars,
+        nowMs,
+        nowMs,
+        swarm.id,
+      ),
+    );
+    synced += 1;
+
+    if (headSha !== null && swarm.verified_scan_sha !== null && headSha !== swarm.verified_scan_sha) {
+      reScanIds.push(swarm.id);
+    }
+  }
+
+  if (statements.length > 0) {
+    await env.DB.batch(statements);
+  }
+
+  for (const ks of killSwitchIds) {
+    await applyKillSwitch(env.DB, ks.id, {
+      actorUserId: null,
+      actorType: "system",
+      reason: ks.reason,
+      publicSummary: ks.summary,
+      nowMs,
+    });
+  }
+
+  for (const swarmId of reScanIds) {
+    await env.HUB_SYNC_QUEUE.send({
+      kind: "moderate_listing",
+      swarm_id: swarmId,
+      enqueued_at: nowMs,
+    });
+  }
+
+  return {
+    synced,
+    notModified: 0,
+    killSwitched: killSwitchIds.length,
+    reScanEnqueued: reScanIds.length,
+    backoffSeconds: immediateBackoff,
+  };
+}
+
+export interface SingleRestSyncResult {
+  action: "ack" | "retry";
+  notModified?: boolean;
+  killSwitched?: boolean;
+  reScanned?: boolean;
+  delaySeconds?: number;
+}
+
+/**
+ * Sync a single repository via conditional REST `If-None-Match` (`304 Not Modified` = 0 quota),
+ * checking quota headers (<10% backoff), `hub_opt_in: false` kill-switch, and scan drift.
+ */
+export async function syncSingleRepoRest(
+  swarmId: string,
+  env: Pick<
+    Env,
+    "DB" | "HUB_ENV" | "HUB_ALLOW_PRIVATE_REPOS" | "HUB_ALLOWED_ORGS" | "HUB_SYNC_QUEUE"
+  >,
+  options?: QueueSyncOptions,
+): Promise<SingleRestSyncResult> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const swarm = await env.DB.prepare(
+    `SELECT id, slug, repo_full_name, default_branch, status,
+            github_etag, verified_scan_sha, github_stars, synced_at
+     FROM swarms
+     WHERE id = ?`,
+  )
+    .bind(swarmId)
+    .first<SyncSwarmRow>();
+
+  if (!swarm || !swarm.repo_full_name) {
+    return { action: "ack" };
+  }
+  const parsed = splitOwnerRepo(swarm.repo_full_name);
+  if (!parsed) {
+    return { action: "ack" };
+  }
+
+  const headers = new Headers({
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+  });
+  if (options?.githubToken && options.githubToken.trim().length > 0) {
+    headers.set("Authorization", `Bearer ${options.githubToken.trim()}`);
+  }
+  if (swarm.github_etag && swarm.github_etag.trim().length > 0) {
+    headers.set("If-None-Match", swarm.github_etag.trim());
+  }
+
+  const branch = sanitizeBranchForGraphqlExpression(swarm.default_branch);
+  const contentUrl = `${GITHUB_API_BASE}/repos/${parsed.owner}/${parsed.repo}/contents/cns/hub.yaml?ref=${encodeURIComponent(branch)}`;
+  const res = await hubFetch(contentUrl, { method: "GET", headers }, env, { maxBytes: 64 * 1024 });
+
+  const backoff = computeQuotaBackoffSeconds(res.headers, res.status, nowMs);
+  if (res.status === 429 || (res.status === 403 && backoff !== null)) {
+    return { action: "retry", delaySeconds: backoff ?? DEFAULT_BACKOFF_SECONDS };
+  }
+
+  if (res.status === 304) {
+    await env.DB.prepare("UPDATE swarms SET synced_at = ? WHERE id = ?")
+      .bind(nowMs, swarm.id)
+      .run();
+    if (backoff !== null) {
+      return { action: "retry", notModified: true, delaySeconds: backoff };
+    }
+    return { action: "ack", notModified: true };
+  }
+
+  if (res.status === 404) {
+    await applyKillSwitch(env.DB, swarm.id, {
+      actorUserId: null,
+      actorType: "system",
+      reason: "missing_hub_yaml",
+      publicSummary: "cns/hub.yaml removed from default branch; listing hidden immediately.",
+      nowMs,
+    });
+    return { action: "ack", killSwitched: true };
+  }
+
+  const manifestOpts: Parameters<typeof verifyRepoManifest>[3] = {
+    expectedDefaultBranch: branch,
+  };
+  if (options?.githubToken !== undefined) manifestOpts.githubToken = options.githubToken;
+  const manifestCheck = await verifyRepoManifest(parsed.owner, parsed.repo, env, manifestOpts);
+
+  if (manifestCheck.killSwitch) {
+    await applyKillSwitch(env.DB, swarm.id, {
+      actorUserId: null,
+      actorType: "system",
+      reason: manifestCheck.reason ?? "hub_opt_in_false",
+      publicSummary: "Maintainer disabled hub_opt_in; listing hidden immediately.",
+      nowMs,
+    });
+    return { action: "ack", killSwitched: true };
+  }
+
+  if (manifestCheck.ok) {
+    const newEtag = res.headers.get("ETag") ?? manifestCheck.etag ?? swarm.github_etag;
+    const stars = manifestCheck.stars ?? swarm.github_stars;
+    await env.DB.prepare(
+      "UPDATE swarms SET github_etag = ?, github_stars = ?, synced_at = ?, updated_at = ? WHERE id = ?",
+    )
+      .bind(newEtag, stars, nowMs, nowMs, swarm.id)
+      .run();
+
+    if (backoff !== null) {
+      return { action: "retry", delaySeconds: backoff };
+    }
+  }
+
+  return { action: "ack" };
+}
+
+/**
+ * Pure queue message processor (returns ack/retry decision for easy testing).
+ */
+export async function processSyncQueueBody(
+  body: HubQueueMessage,
+  env: Env,
+  options?: QueueSyncOptions,
+): Promise<SingleRestSyncResult> {
+  const nowMs = options?.nowMs ?? Date.now();
+
+  if (body.kind === "github_sync") {
+    if (body.swarm_id) {
+      return syncSingleRepoRest(body.swarm_id, env, options);
+    }
+    const batchResult = await runScheduledRepoSync(env, options);
+    if (batchResult.backoffSeconds !== null) {
+      return { action: "retry", delaySeconds: batchResult.backoffSeconds };
+    }
+    return { action: "ack" };
+  }
+
+  if (body.kind === "moderate_listing" && body.swarm_id) {
+    const swarm = await env.DB.prepare(
+      "SELECT id, repo_full_name, default_branch, title, summary, status FROM swarms WHERE id = ?",
+    )
+      .bind(body.swarm_id)
+      .first<{
+        id: string;
+        repo_full_name: string | null;
+        default_branch: string;
+        title: string;
+        summary: string;
+        status: string;
+      }>();
+
+    if (!swarm || !swarm.repo_full_name) {
+      return { action: "ack" };
+    }
+    const parsed = splitOwnerRepo(swarm.repo_full_name);
+    if (!parsed) {
+      return { action: "ack" };
+    }
+
+    const scanOpts: Parameters<typeof scanRepositoryLayerA>[4] = {};
+    if (options?.githubToken !== undefined) scanOpts.githubToken = options.githubToken;
+    const layerA = await scanRepositoryLayerA(parsed.owner, parsed.repo, swarm.default_branch, env, scanOpts);
+    const layerB = await runLayerBClassifier(env, {
+      title: swarm.title,
+      summary: swarm.summary,
+      repoFullName: swarm.repo_full_name,
+    });
+    await persistModerationVerdict(env.DB, swarm.id, layerA, layerB, nowMs);
+
+    if (!layerA.passed) {
+      await env.DB.prepare(
+        "UPDATE swarms SET status = 'quarantined', verified_scan_sha = NULL, updated_at = ? WHERE id = ?",
+      )
+        .bind(nowMs, swarm.id)
+        .run();
+    } else {
+      await env.DB.prepare("UPDATE swarms SET verified_scan_sha = ?, updated_at = ? WHERE id = ?")
+        .bind(layerA.scannedSha, nowMs, swarm.id)
+        .run();
+    }
+    return { action: "ack", reScanned: true };
+  }
+
+  return { action: "ack" };
+}
+
+/**
+ * Queue consumer entrypoint for `github_sync` and `moderate_listing` messages.
+ */
+export async function handleSyncQueueMessage(
+  message: Message<HubQueueMessage>,
+  env: Env,
+  options?: QueueSyncOptions,
+): Promise<void> {
+  const result = await processSyncQueueBody(message.body, env, options);
+  if (result.action === "retry") {
+    message.retry({ delaySeconds: result.delaySeconds ?? DEFAULT_BACKOFF_SECONDS });
+    return;
+  }
+  message.ack();
+}
