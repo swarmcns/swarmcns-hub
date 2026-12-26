@@ -25,6 +25,7 @@ import {
   setTestHubFetch,
   validateHubFetchUrl,
 } from "../src/lib/hubFetch";
+import { resolveVerifiedWeightClass } from "../src/routes/attestations";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -1403,5 +1404,71 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
       turnstile?: { site_key: string | null; test_mode: boolean };
     };
     expect(rt.turnstile).toEqual({ site_key: null, test_mode: true });
+  });
+
+  it("downgrades spoofed efficiency, local_open_weight, and bot_bracket weight classes to open unless cryptographically backed", () => {
+    expect(
+      resolveVerifiedWeightClass({
+        requestedWeightClass: "efficiency",
+        evalWeightClass: "efficiency",
+        telemetryTrust: "self_reported_local",
+        verifiedCostMicros: 250_000,
+        swarmEvaluatorKind: "github_action",
+      }),
+    ).toBe("open");
+    expect(
+      resolveVerifiedWeightClass({
+        requestedWeightClass: "efficiency",
+        evalWeightClass: "efficiency",
+        telemetryTrust: "runner_metered",
+        verifiedCostMicros: null,
+        swarmEvaluatorKind: "github_action",
+      }),
+    ).toBe("open");
+    expect(
+      resolveVerifiedWeightClass({
+        requestedWeightClass: "efficiency",
+        evalWeightClass: "efficiency",
+        telemetryTrust: "runner_metered",
+        verifiedCostMicros: 250_000,
+        swarmEvaluatorKind: "github_action",
+      }),
+    ).toBe("efficiency");
+    expect(
+      resolveVerifiedWeightClass({
+        requestedWeightClass: "local_open_weight",
+        evalWeightClass: "local_open_weight",
+        telemetryTrust: "self_reported_local",
+        verifiedCostMicros: null,
+        swarmEvaluatorKind: "github_action",
+      }),
+    ).toBe("open");
+    expect(
+      resolveVerifiedWeightClass({
+        requestedWeightClass: "local_open_weight",
+        evalWeightClass: "local_open_weight",
+        telemetryTrust: "no_net_sandbox_attested",
+        verifiedCostMicros: null,
+        swarmEvaluatorKind: "github_action",
+      }),
+    ).toBe("local_open_weight");
+    expect(
+      resolveVerifiedWeightClass({
+        requestedWeightClass: "bot_bracket",
+        evalWeightClass: "bot_bracket",
+        telemetryTrust: "runner_metered",
+        verifiedCostMicros: 0,
+        swarmEvaluatorKind: "github_action",
+      }),
+    ).toBe("open");
+    expect(
+      resolveVerifiedWeightClass({
+        requestedWeightClass: "open",
+        evalWeightClass: "bot_bracket",
+        telemetryTrust: "no_net_sandbox_attested",
+        verifiedCostMicros: 0,
+        swarmEvaluatorKind: "bot_tournament",
+      }),
+    ).toBe("bot_bracket");
   });
 });

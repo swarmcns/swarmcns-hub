@@ -342,6 +342,7 @@ describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
   it("wires S3-09 multi-leaderboard boards, public /status page, and Owner /admin dashboard with zero placeholders", () => {
     const htmlText = fs.readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8");
     expect(htmlText).toContain('href="/status" data-nav="/status"');
+    expect(htmlText).toContain('href="/about" data-nav="/about"');
     expect(htmlText).toContain(">Status</a>");
     expect(htmlText).toContain(">Health JSON</a>");
     expect(htmlText).toContain(">Runtime JSON</a>");
@@ -371,6 +372,8 @@ describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
 
     // Public /status route, cmd-K entry, and all 8 system_flags
     expect(appJsText).toContain('pathname === "/status"');
+    expect(appJsText).toContain('pathname === "/about"');
+    expect(appJsText).toContain("https://github.com/swarmcns/swarmcns");
     expect(appJsText).toContain("renderStatusScreen");
     expect(appJsText).toContain('"/api/v1/status"');
     expect(appJsText).toContain("System Status (/status)");

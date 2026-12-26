@@ -69,6 +69,7 @@ interface SwarmLookupRow {
   default_branch: string;
   status: string;
   verification_oracle: string;
+  evaluator_kind: string;
   locked_statement_sha256: string | null;
   pinned_workflow_sha: string | null;
   provisional_window_days: number;
@@ -312,6 +313,54 @@ function validateAndSerializeReplay(rawReplay: unknown): Uint8Array {
     );
   }
   return bytes;
+}
+
+/**
+ * Enforce anti-spoofing weight-class rules (DECISION D-20261226-04):
+ * - PR author text (`requestedWeightClass`) can NEVER self-promote into
+ *   `bot_bracket`, `efficiency`, or `local_open_weight`.
+ * - `bot_bracket` requires `swarm.evaluator_kind === 'bot_tournament'` AND
+ *   CI evaluator `eval.weight_class === 'bot_bracket'`.
+ * - `efficiency` requires CI `telemetry_trust === 'runner_metered'` AND
+ *   non-null `verified_cost_usd_micros`.
+ * - `local_open_weight` requires CI `telemetry_trust === 'no_net_sandbox_attested'`.
+ * - Any unverified or spoofed claim is downgraded fail-closed to `'open'`.
+ */
+export function resolveVerifiedWeightClass(params: {
+  requestedWeightClass: string;
+  evalWeightClass: string | null;
+  telemetryTrust: string;
+  verifiedCostMicros: number | null;
+  swarmEvaluatorKind: string;
+}): string {
+  const {
+    requestedWeightClass,
+    evalWeightClass,
+    telemetryTrust,
+    verifiedCostMicros,
+    swarmEvaluatorKind,
+  } = params;
+
+  if (swarmEvaluatorKind === "bot_tournament" && evalWeightClass === "bot_bracket") {
+    return "bot_bracket";
+  }
+
+  const candidate =
+    evalWeightClass && VALID_WEIGHT_CLASSES.has(evalWeightClass)
+      ? evalWeightClass
+      : VALID_WEIGHT_CLASSES.has(requestedWeightClass)
+        ? requestedWeightClass
+        : "open";
+
+  if (candidate === "efficiency") {
+    return telemetryTrust === "runner_metered" && verifiedCostMicros !== null
+      ? "efficiency"
+      : "open";
+  }
+  if (candidate === "local_open_weight") {
+    return telemetryTrust === "no_net_sandbox_attested" ? "local_open_weight" : "open";
+  }
+  return "open";
 }
 
 function parseEnvelope(rawBytes: Uint8Array): AttestationEnvelope {
@@ -916,7 +965,7 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
     // Match slug (owner-repo or slug), repo_full_name (owner/repo), or immutable github_repo_id.
     const swarm = await env.DB.prepare(
       `SELECT id, slug, repo_full_name, github_repo_id, default_branch, status,
-              verification_oracle, locked_statement_sha256, pinned_workflow_sha,
+              verification_oracle, evaluator_kind, locked_statement_sha256, pinned_workflow_sha,
               provisional_window_days, external_refs_json
        FROM swarms
        WHERE slug = ? COLLATE NOCASE
@@ -1298,6 +1347,13 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
 
     // 11. Atomic D1 batch: webhook_deliveries FIRST (replay defense) + submission + swarm counter.
     const telemetryTrust = envelope.eval?.telemetry_trust ?? "none";
+    const effectiveWeightClass = resolveVerifiedWeightClass({
+      requestedWeightClass: envelope.weight_class,
+      evalWeightClass: envelope.eval?.weight_class ?? null,
+      telemetryTrust,
+      verifiedCostMicros: envelope.eval?.verified_cost_usd_micros ?? null,
+      swarmEvaluatorKind: swarm.evaluator_kind,
+    });
     const passedInt = envelope.proof.passed ? 1 : 0;
     const verifiedInc = submissionStatus === "verified" ? 1 : 0;
 
@@ -1358,7 +1414,7 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
           envelope.proof.writer_model_family,
           envelope.proof.auditor_model_family,
           envelope.proof.signed_commits_verified ? 1 : 0,
-          envelope.weight_class,
+          effectiveWeightClass,
           envelope.rig_json,
           envelope.eval?.lean_audit_json ?? null,
           replayR2Key,
@@ -1451,6 +1507,7 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
         ok: true,
         status: submissionStatus,
         eval_trust: evalTrust,
+        weight_class: effectiveWeightClass,
         submission_id: submissionId,
         user_id: contributor.user.id,
         user_handle: contributor.user.handle,
