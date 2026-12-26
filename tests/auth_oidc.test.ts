@@ -910,9 +910,9 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
     });
     expect(afterLogout.status).toBe(401);
 
-    // 5. Per-request nonce CSP header on HTML asset responses
-    const html1 = await mf.dispatchFetch(`${HUB_ORIGIN}/`);
-    const html2 = await mf.dispatchFetch(`${HUB_ORIGIN}/`);
+    // 5. Per-request nonce CSP header on Worker-handled HTML routes (/s/*, /h/*, /@*)
+    const html1 = await mf.dispatchFetch(`${HUB_ORIGIN}/s/acme/demo`);
+    const html2 = await mf.dispatchFetch(`${HUB_ORIGIN}/s/acme/demo`);
     const csp1 = html1.headers.get("Content-Security-Policy") ?? "";
     const csp2 = html2.headers.get("Content-Security-Policy") ?? "";
     const m1 = /'nonce-([A-Za-z0-9_-]+)'/.exec(csp1);
