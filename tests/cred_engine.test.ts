@@ -90,16 +90,16 @@ async function resetDb(db: D1Database): Promise<void> {
   for (const t of tables) {
     await db.exec(`DELETE FROM ${t};`);
   }
-  await db.exec(`CREATE TRIGGER IF NOT EXISTS trg_cred_ledger_no_delete
-BEFORE DELETE ON cred_ledger
-BEGIN
-  SELECT RAISE(ABORT, 'cred_ledger is append-only; use a revokes_entry_id compensating entry');
-END;`);
-  await db.exec(`CREATE TRIGGER IF NOT EXISTS trg_admin_audit_log_no_delete
-BEFORE DELETE ON admin_audit_log
-BEGIN
-  SELECT RAISE(ABORT, 'admin_audit_log is append-only');
-END;`);
+  await db
+    .prepare(
+      "CREATE TRIGGER IF NOT EXISTS trg_cred_ledger_no_delete BEFORE DELETE ON cred_ledger BEGIN SELECT RAISE(ABORT, 'cred_ledger is append-only; use a revokes_entry_id compensating entry'); END;",
+    )
+    .run();
+  await db
+    .prepare(
+      "CREATE TRIGGER IF NOT EXISTS trg_admin_audit_log_no_delete BEFORE DELETE ON admin_audit_log BEGIN SELECT RAISE(ABORT, 'admin_audit_log is append-only'); END;",
+    )
+    .run();
   await db.exec("PRAGMA foreign_keys = ON;");
   await db
     .prepare("UPDATE system_flags SET value_json = 'false' WHERE key IN ('voting_paused', 'read_only_mode')")

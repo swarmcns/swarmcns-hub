@@ -16,6 +16,10 @@ import {
   jsonWithHeaders,
 } from "./lib/auth";
 import { handlePostAttestation } from "./routes/attestations";
+import { handleLeaderboardRoute } from "./routes/leaderboards";
+import { handleSwarmsRoute } from "./routes/swarms";
+import { handleUsersRoute } from "./routes/users";
+import { handleSyncQueueMessage, runScheduledRepoSync } from "./lib/sync";
 import type { Env, HealthResponse, HubQueueMessage } from "./types";
 
 function logEvent(level: "info" | "error", event: string, detail: Record<string, unknown>): void {
@@ -51,6 +55,31 @@ async function handleAuthRequest(request: Request, env: Env, pathname: string): 
 async function handleApiRequest(request: Request, env: Env, pathname: string): Promise<Response> {
   if (pathname === "/api/v1/attestations") {
     return handlePostAttestation(request, env);
+  }
+
+  if (
+    pathname.startsWith("/api/v1/leaderboards") ||
+    pathname.startsWith("/api/v1/highlights") ||
+    (pathname.startsWith("/api/v1/swarms/") && pathname.endsWith("/pairwise-votes"))
+  ) {
+    const res = await handleLeaderboardRoute(request, env, pathname);
+    if (res) {
+      return res;
+    }
+  }
+
+  if (pathname === "/api/v1/swarms" || pathname.startsWith("/api/v1/swarms/")) {
+    const res = await handleSwarmsRoute(request, env, pathname);
+    if (res) {
+      return res;
+    }
+  }
+
+  if (pathname.startsWith("/api/v1/users/")) {
+    const res = await handleUsersRoute(request, env, pathname);
+    if (res) {
+      return res;
+    }
   }
 
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -147,6 +176,10 @@ export default {
         message.ack();
         continue;
       }
+      if (body.kind === "github_sync" || body.kind === "moderate_listing") {
+        await handleSyncQueueMessage(message, env);
+        continue;
+      }
       logEvent("info", "queue_message_received", {
         env: env.HUB_ENV,
         queue: batch.queue,
@@ -163,6 +196,9 @@ export default {
     const task = (async () => {
       try {
         await checkDatabaseHealth(env.DB);
+        if (controller.cron === "*/15 * * * *") {
+          await runScheduledRepoSync(env);
+        }
         await recordCronRun(env.DB, {
           jobName,
           startedAtMs,
