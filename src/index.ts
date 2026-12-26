@@ -26,6 +26,7 @@ import { handleBroadcastsRoute } from "./routes/broadcasts";
 import { handleChallengesRoute } from "./routes/challenges";
 import { handleLeaderboardRoute } from "./routes/leaderboards";
 import { handleGetReplay, handleMediaRequest, isMediaRoute } from "./routes/media";
+import { handleGetStatus } from "./routes/status";
 import { handleSwarmsRoute } from "./routes/swarms";
 import { handleUsersRoute } from "./routes/users";
 import { configureResvgWasm, processRenderOgQueueJob } from "./lib/ogRenderer";
@@ -124,6 +125,10 @@ async function handleApiRequest(request: Request, env: Env, pathname: string): P
 
   if (request.method !== "GET" && request.method !== "HEAD") {
     return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+  }
+
+  if (pathname === "/api/v1/status") {
+    return handleGetStatus(request, env);
   }
 
   if (pathname === "/api/v1/health") {
