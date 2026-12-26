@@ -16,10 +16,13 @@ import {
   jsonWithHeaders,
 } from "./lib/auth";
 import { buildPublicRuntimeStatus, checkAndTripBacklogCircuitBreaker } from "./lib/adminControl";
+import { compileWeeklyDigestBroadcast, reclaimExpiredBroadcastLeases } from "./lib/broadcasts";
 import { runHorizonWatcherCron } from "./lib/horizon";
 import { runProvisionalGraduationCron } from "./lib/provisional";
+import { runBiweeklyRotationCron, runHeroHealthGuard } from "./lib/rotation";
 import { handleAdminRoute } from "./routes/admin";
 import { handlePostAttestation } from "./routes/attestations";
+import { handleBroadcastsRoute } from "./routes/broadcasts";
 import { handleChallengesRoute } from "./routes/challenges";
 import { handleLeaderboardRoute } from "./routes/leaderboards";
 import { handleMediaRequest, isMediaRoute } from "./routes/media";
@@ -67,6 +70,13 @@ async function handleApiRequest(request: Request, env: Env, pathname: string): P
 
   if (pathname.startsWith("/api/v1/admin/")) {
     const res = await handleAdminRoute(request, env, pathname);
+    if (res) {
+      return res;
+    }
+  }
+
+  if (pathname === "/api/v1/broadcasts" || pathname.startsWith("/api/v1/broadcasts/")) {
+    const res = await handleBroadcastsRoute(request, env, pathname);
     if (res) {
       return res;
     }
@@ -270,9 +280,13 @@ export default {
         if (controller.cron === "*/15 * * * *") {
           await runScheduledRepoSync(env);
           await runProvisionalGraduationCron(env);
+          await reclaimExpiredBroadcastLeases(env);
+          await runHeroHealthGuard(env);
           await checkAndTripBacklogCircuitBreaker(env);
         } else if (controller.cron === "0 3 * * *") {
           await runHorizonWatcherCron(env);
+          await compileWeeklyDigestBroadcast(env);
+          await runBiweeklyRotationCron(env);
         }
         await recordCronRun(env.DB, {
           jobName,
