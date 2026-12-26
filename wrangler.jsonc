@@ -2,6 +2,13 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "swarmcns-hub",
   "main": "src/index.ts",
+  "workers_dev": false,
+  "routes": [
+    {
+      "pattern": "hub.swarmcns.ai",
+      "custom_domain": true
+    }
+  ],
   "compatibility_date": "2026-12-01",
   "observability": {
     "enabled": true,
@@ -31,7 +38,7 @@
     {
       "binding": "DB",
       "database_name": "swarmcns-hub-db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "8af1e64f-d19a-4b95-92e0-0f4971ef277e",
       "migrations_dir": "migrations"
     }
   ],
@@ -78,7 +85,8 @@
     "HUB_ORIGIN": "https://hub.swarmcns.ai",
     "HUB_ALLOW_PRIVATE_REPOS": "false",
     "HUB_TURNSTILE_TEST_MODE": "false",
-    "HUB_STAGING_GATE_REQUIRED": "false"
+    "HUB_STAGING_GATE_REQUIRED": "false",
+    "TURNSTILE_SITE_KEY": "0x4AAAAAAHC8m4WsZ_CQlyML"
   },
   "env": {
     // Isolated Wave 3.5 Private Sim Lab staging environment.

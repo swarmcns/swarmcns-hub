@@ -500,6 +500,7 @@ describe("S3-09 Multi-Leaderboards, Public Status API & Owner Browser Auth", () 
     await seedUser({ id: "u-a", githubId: 201, handle: "alpha" });
     await seedUser({ id: "u-b", githubId: 202, handle: "beta" });
     await seedUser({ id: "u-par", githubId: 203, handle: "par-baseline", isParBot: 1 });
+    await seedUser({ id: "u-susp", githubId: 204, handle: "suspended-user", accountState: "suspended" });
 
     await seedSwarm({
       id: "sw-max",
@@ -563,6 +564,14 @@ describe("S3-09 Multi-Leaderboards, Public Status API & Owner Browser Auth", () 
       metric: 99,
       status: "provisional",
       runId: 13,
+    });
+    await seedSubmission({
+      id: "s-max-susp",
+      swarmId: "sw-max",
+      userId: "u-susp",
+      metric: 999,
+      status: "verified",
+      runId: 14,
     });
 
     // Lookup case-insensitively by slug
@@ -642,6 +651,8 @@ describe("S3-09 Multi-Leaderboards, Public Status API & Owner Browser Auth", () 
   it("aggregates verified rigs board with median cost, unique users, modes, and excludes untrusted rows", async () => {
     await seedUser({ id: "u-1", githubId: 301, handle: "r1" });
     await seedUser({ id: "u-2", githubId: 302, handle: "r2" });
+    await seedUser({ id: "u-par-rig", githubId: 303, handle: "par-rig-bot", isParBot: 1 });
+    await seedUser({ id: "u-susp-rig", githubId: 304, handle: "susp-rig-user", accountState: "suspended" });
     await seedSwarm({ id: "sw-d", slug: "r-duel", mode: "duel", oracle: "deterministic_sandbox" });
     await seedSwarm({ id: "sw-o", slug: "r-oss", mode: "open_build", oracle: "oss_catalyst" });
     await seedSwarm({ id: "sw-q", slug: "r-quar", mode: "duel", status: "quarantined", oracle: "deterministic_sandbox" });
@@ -682,6 +693,20 @@ describe("S3-09 Multi-Leaderboards, Public Status API & Owner Browser Auth", () 
       userId: "u-1",
       rig: { model: "rig-fake" },
       runId: 40,
+    });
+    await seedSubmission({
+      id: "rs-par",
+      swarmId: "sw-d",
+      userId: "u-par-rig",
+      rig: { model: "rig-par-only" },
+      runId: 41,
+    });
+    await seedSubmission({
+      id: "rs-susp",
+      swarmId: "sw-d",
+      userId: "u-susp-rig",
+      rig: { model: "rig-susp-only" },
+      runId: 42,
     });
 
     const res = await handleLeaderboardRoute(

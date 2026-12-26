@@ -109,8 +109,8 @@
     context.closePath();
   }
 
-  function drawEmptyCanvasState() {
-    if (!ctx) return;
+  function drawEmptyCanvasState(ctx, canvas) {
+    if (!ctx || !canvas) return;
     var colBg = cssVar("--surface", "#FFFFFF");
     var colLine = cssVar("--grid-line", "#DCE4EE");
     var colMuted = cssVar("--muted", "#64748B");
@@ -353,7 +353,7 @@
     function drawArena() {
       if (!ctx) return;
       if (!replay) {
-        drawEmptyCanvasState();
+        drawEmptyCanvasState(ctx, canvas);
         return;
       }
       var cols = replay.grid[0];
@@ -603,7 +603,7 @@
         }
       );
     } else {
-      drawEmptyCanvasState();
+      drawEmptyCanvasState(ctx, canvas);
     }
 
     return {

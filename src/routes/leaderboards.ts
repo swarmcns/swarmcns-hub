@@ -283,6 +283,7 @@ async function handleSwarmStandings(
            INNER JOIN users u ON u.id = s.user_id
            WHERE s.swarm_id = ?
              AND s.status = 'verified'
+             AND u.account_state != 'suspended'
              AND (? IS NULL OR s.weight_class = ?)
            ORDER BY (s.primary_metric_value IS NULL) ASC,
                     s.primary_metric_value ASC,
@@ -304,6 +305,7 @@ async function handleSwarmStandings(
            INNER JOIN users u ON u.id = s.user_id
            WHERE s.swarm_id = ?
              AND s.status = 'verified'
+             AND u.account_state != 'suspended'
              AND (? IS NULL OR s.weight_class = ?)
            ORDER BY (s.primary_metric_value IS NULL) ASC,
                     s.primary_metric_value DESC,
@@ -372,8 +374,11 @@ async function handleRigsLeaderboard(
     `SELECT s.user_id, s.rig_json, s.verified_cost_usd_micros, w.mode AS swarm_mode
      FROM submissions s
      INNER JOIN swarms w ON w.id = s.swarm_id
+     INNER JOIN users u ON u.id = s.user_id
      WHERE s.status = 'verified'
        AND s.eval_trust = 'ci_oidc_verified'
+       AND u.account_state != 'suspended'
+       AND u.is_par_bot = 0
        AND w.status NOT IN ('quarantined', 'removed')
        AND (? IS NULL OR w.mode = ?)
        AND (? IS NULL OR w.verification_oracle = ?)

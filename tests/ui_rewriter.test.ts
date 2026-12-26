@@ -328,6 +328,8 @@ describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
     expect(replayJsText).not.toContain("buildDemoReplay");
     expect(appJsText).not.toContain("Demo Preview");
     expect(replayJsText).not.toContain("Demo Preview");
+    expect(replayJsText).toContain("function drawEmptyCanvasState(ctx, canvas)");
+    expect(replayJsText).not.toContain("drawEmptyCanvasState()");
     expect(appJsText).not.toContain("1x00000000000000000000AA");
     expect(replayJsText).not.toContain("1x00000000000000000000AA");
     expect(appJsText).not.toContain("Turnstile Token (test mode:");
