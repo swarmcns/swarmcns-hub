@@ -14,6 +14,7 @@
     "typecheck": "tsc --noEmit",
     "lint:invariants": "node scripts/lint-invariants.mjs",
     "test": "vitest run",
+    "sim-lab": "node scripts/run-wave35-sim-lab.mjs",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:staging": "wrangler d1 migrations apply DB --env staging",
     "db:migrate:preview": "wrangler d1 migrations apply DB --env preview",

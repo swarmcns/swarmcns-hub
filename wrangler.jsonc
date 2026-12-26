@@ -85,11 +85,17 @@
     "staging": {
       "name": "swarmcns-hub-staging",
       "workers_dev": false,
+      "routes": [
+        {
+          "pattern": "staging-hub.swarmcns.ai",
+          "custom_domain": true
+        }
+      ],
       "d1_databases": [
         {
           "binding": "DB",
           "database_name": "swarmcns-hub-db-staging",
-          "database_id": "00000000-0000-0000-0000-000000000001",
+          "database_id": "b64d8f68-37f3-4369-bc41-1a773bb9f91f",
           "migrations_dir": "migrations"
         }
       ],
