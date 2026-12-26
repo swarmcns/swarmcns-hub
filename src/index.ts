@@ -2,7 +2,6 @@
 
 import {
   checkDatabaseHealth,
-  getRuntimeStatus,
   recordCronRun,
 } from "./db/client";
 import {
@@ -15,7 +14,12 @@ import {
   handleGitHubOAuthStart,
   jsonWithHeaders,
 } from "./lib/auth";
+import { buildPublicRuntimeStatus, checkAndTripBacklogCircuitBreaker } from "./lib/adminControl";
+import { runHorizonWatcherCron } from "./lib/horizon";
+import { runProvisionalGraduationCron } from "./lib/provisional";
+import { handleAdminRoute } from "./routes/admin";
 import { handlePostAttestation } from "./routes/attestations";
+import { handleChallengesRoute } from "./routes/challenges";
 import { handleLeaderboardRoute } from "./routes/leaderboards";
 import { handleSwarmsRoute } from "./routes/swarms";
 import { handleUsersRoute } from "./routes/users";
@@ -55,6 +59,23 @@ async function handleAuthRequest(request: Request, env: Env, pathname: string): 
 async function handleApiRequest(request: Request, env: Env, pathname: string): Promise<Response> {
   if (pathname === "/api/v1/attestations") {
     return handlePostAttestation(request, env);
+  }
+
+  if (pathname.startsWith("/api/v1/admin/")) {
+    const res = await handleAdminRoute(request, env, pathname);
+    if (res) {
+      return res;
+    }
+  }
+
+  if (
+    (pathname.startsWith("/api/v1/submissions/") && pathname.endsWith("/challenges")) ||
+    (pathname.startsWith("/api/v1/swarms/") && pathname.endsWith("/external-claims"))
+  ) {
+    const res = await handleChallengesRoute(request, env, pathname);
+    if (res) {
+      return res;
+    }
   }
 
   if (
@@ -115,7 +136,7 @@ async function handleApiRequest(request: Request, env: Env, pathname: string): P
 
   if (pathname === "/api/v1/runtime-status") {
     try {
-      const status = await getRuntimeStatus(env.DB, env.HUB_ENV, env.HUB_ORIGIN);
+      const status = await buildPublicRuntimeStatus(env);
       return jsonWithHeaders(status, 200, "public, max-age=15, stale-while-revalidate=30");
     } catch (err) {
       const message = err instanceof Error ? err.message : "runtime_status_unavailable";
@@ -198,6 +219,10 @@ export default {
         await checkDatabaseHealth(env.DB);
         if (controller.cron === "*/15 * * * *") {
           await runScheduledRepoSync(env);
+          await runProvisionalGraduationCron(env);
+          await checkAndTripBacklogCircuitBreaker(env);
+        } else if (controller.cron === "0 3 * * *") {
+          await runHorizonWatcherCron(env);
         }
         await recordCronRun(env.DB, {
           jobName,
