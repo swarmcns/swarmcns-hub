@@ -754,6 +754,21 @@ describe("S2-04 4-Axis Cred Ledger, Anti-Cheat, Pairwise Elo & Notable Results (
     const hlData = (await hlRes.json()) as { highlights: Array<{ id: string }> };
     expect(hlData.highlights.length).toBeGreaterThanOrEqual(2);
 
+    // Auto-enqueue into broadcast_queue fires on eligible official notable results (unique_entrants >= 3).
+    await seedUser(db, { id: "entrant-a", githubId: 9101, handle: "entrantA" });
+    await seedUser(db, { id: "entrant-b", githubId: 9102, handle: "entrantB" });
+    await seedUser(db, { id: "entrant-c", githubId: 9103, handle: "entrantC" });
+    await seedSwarm(db, { id: "sw-bc-auto", mode: "duel", trustTier: "official", direction: "maximize" });
+    await seedSubmission(db, { id: "sub-bc-1", swarmId: "sw-bc-auto", userId: "entrant-a", runId: 901, status: "verified", metric: 10 });
+    await seedSubmission(db, { id: "sub-bc-2", swarmId: "sw-bc-auto", userId: "entrant-b", runId: 902, status: "verified", metric: 20 });
+    await seedSubmission(db, { id: "sub-bc-3", swarmId: "sw-bc-auto", userId: "entrant-c", runId: 903, status: "verified", metric: 30 });
+    await detectAndRecordNotableResults(env, "sub-bc-3", { nowMs: now });
+    const queuedRow = await db
+      .prepare("SELECT status, channel FROM broadcast_queue LIMIT 1")
+      .first<{ status: string; channel: string }>();
+    expect(queuedRow).not.toBeNull();
+    expect(queuedRow?.channel).toBe("x_grokbot");
+
     const detailRes = await handleLeaderboardRoute(
       new Request(`${HUB_ORIGIN}/api/v1/highlights/${hlData.highlights[0]!.id}`),
       env,

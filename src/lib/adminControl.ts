@@ -27,6 +27,8 @@ import type { AdminPrincipal, StewardScope } from "./adminAuth";
 import {
   CRED_POINTS,
   DAY_MS,
+  TRUST_TIER_CONFIG,
+  type TrustTier,
   computeCredEntryHash,
   revokeCredEntry,
 } from "./cred";
@@ -1480,9 +1482,12 @@ export async function resolveProvisionalChallenge(
   const chal = await env.DB.prepare(
     `SELECT c.id, c.submission_id, c.swarm_id, c.challenger_user_id, c.challenge_tier,
             c.claim_kind, c.status, s.status AS submission_status,
+            s.user_id AS submission_author_user_id,
+            w.trust_tier AS swarm_trust_tier,
             u.challenge_cooldown_until AS before_cooldown_until
      FROM provisional_challenges c
      INNER JOIN submissions s ON s.id = c.submission_id
+     INNER JOIN swarms w ON w.id = c.swarm_id
      INNER JOIN users u ON u.id = c.challenger_user_id
      WHERE c.id = ?`,
   )
@@ -1496,6 +1501,8 @@ export async function resolveProvisionalChallenge(
       claim_kind: string;
       status: string;
       submission_status: string;
+      submission_author_user_id: string;
+      swarm_trust_tier: TrustTier;
       before_cooldown_until: number | null;
     }>();
 
@@ -1529,53 +1536,65 @@ export async function resolveProvisionalChallenge(
 
   if (resolution === "upheld_refuted") {
     nextSubmissionStatus = "refuted";
-    credDelta = CRED_POINTS.SKEPTIC_PROVISIONAL_REFUTATION; // +75
-    const idempotencyKey = `chal:${chal.id}:upheld_refuted`;
-    const entryHash = await computeCredEntryHash({
-      idempotencyKey,
-      userId: chal.challenger_user_id,
-      counterpartyUserId: null,
-      swarmId: chal.swarm_id,
-      submissionId: chal.submission_id,
-      bucket: "ranked",
-      axis: "skeptic",
-      settlementState: "settled",
-      eventType: "provisional_refutation",
-      delta: credDelta,
-      revokesEntryId: null,
-      createdAt: nowMs,
-    });
     stmts.push(
       env.DB.prepare(
         `UPDATE submissions SET status = 'refuted', verified_at = NULL
          WHERE id = ?
            AND EXISTS (SELECT 1 FROM provisional_challenges WHERE id = ? AND status = 'upheld_refuted' AND resolved_at = ?)`,
       ).bind(chal.submission_id, chal.id, nowMs),
-      env.DB.prepare(
-        `INSERT OR IGNORE INTO cred_ledger (
-           id, user_id, counterparty_user_id, swarm_id, submission_id,
-           bucket, axis, settlement_state, event_type, delta,
-           idempotency_key, reason_code, revokes_entry_id, actor_user_id,
-           entry_hash, created_at
-         )
-         SELECT ?, ?, NULL, ?, ?, 'ranked', 'skeptic', 'settled', 'provisional_refutation', ?, ?, ?, NULL, ?, ?, ?
-         WHERE EXISTS (SELECT 1 FROM provisional_challenges WHERE id = ? AND status = 'upheld_refuted' AND resolved_at = ?)`,
-      ).bind(
-        crypto.randomUUID(),
-        chal.challenger_user_id,
-        chal.swarm_id,
-        chal.submission_id,
-        credDelta,
-        idempotencyKey,
-        reasonCheck.value.reason_code,
-        principal.actorUserId,
-        entryHash,
-        nowMs,
-        chal.id,
-        nowMs,
-      ),
-      buildRecomputeBalanceStatement(env.DB, chal.challenger_user_id, nowMs, true),
     );
+    const tierCfg = TRUST_TIER_CONFIG[chal.swarm_trust_tier] ?? TRUST_TIER_CONFIG.unranked;
+    const isSelfDealing = chal.challenger_user_id === chal.submission_author_user_id;
+    const scaledDelta =
+      !isSelfDealing && tierCfg.bucket !== null && tierCfg.multiplier > 0
+        ? Math.floor(CRED_POINTS.SKEPTIC_PROVISIONAL_REFUTATION * tierCfg.multiplier)
+        : 0;
+    if (!isSelfDealing && tierCfg.bucket !== null && scaledDelta > 0) {
+      credDelta = scaledDelta;
+      const idempotencyKey = `cred:chal:${chal.id}:upheld_refutation`;
+      const entryHash = await computeCredEntryHash({
+        idempotencyKey,
+        userId: chal.challenger_user_id,
+        counterpartyUserId: chal.submission_author_user_id,
+        swarmId: chal.swarm_id,
+        submissionId: chal.submission_id,
+        bucket: tierCfg.bucket,
+        axis: "skeptic",
+        settlementState: "settled",
+        eventType: "provisional_refutation",
+        delta: credDelta,
+        revokesEntryId: null,
+        createdAt: nowMs,
+      });
+      stmts.push(
+        env.DB.prepare(
+          `INSERT OR IGNORE INTO cred_ledger (
+             id, user_id, counterparty_user_id, swarm_id, submission_id,
+             bucket, axis, settlement_state, event_type, delta,
+             idempotency_key, reason_code, revokes_entry_id, actor_user_id,
+             entry_hash, created_at
+           )
+           SELECT ?, ?, ?, ?, ?, ?, 'skeptic', 'settled', 'provisional_refutation', ?, ?, ?, NULL, ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM provisional_challenges WHERE id = ? AND status = 'upheld_refuted' AND resolved_at = ?)`,
+        ).bind(
+          crypto.randomUUID(),
+          chal.challenger_user_id,
+          chal.submission_author_user_id,
+          chal.swarm_id,
+          chal.submission_id,
+          tierCfg.bucket,
+          credDelta,
+          idempotencyKey,
+          reasonCheck.value.reason_code,
+          principal.actorUserId,
+          entryHash,
+          nowMs,
+          chal.id,
+          nowMs,
+        ),
+        buildRecomputeBalanceStatement(env.DB, chal.challenger_user_id, nowMs, true),
+      );
+    }
   } else if (resolution === "dismissed_frivolous") {
     credDelta = FRIVOLOUS_CHALLENGE_PENALTY; // -15
     const newCooldown = nowMs + FRIVOLOUS_COOLDOWN_DAYS * DAY_MS;
@@ -1711,7 +1730,8 @@ export async function resolveExternalSolution(
   const claim = await env.DB.prepare(
     `SELECT c.id, c.swarm_id, c.reporter_user_id, c.citation_url, c.citation_source,
             c.external_published_at, c.summary, c.status,
-            s.status AS swarm_status
+            s.status AS swarm_status,
+            s.trust_tier AS swarm_trust_tier
      FROM external_solution_claims c
      INNER JOIN swarms s ON s.id = c.swarm_id
      WHERE c.id = ?`,
@@ -1727,6 +1747,7 @@ export async function resolveExternalSolution(
       summary: string;
       status: string;
       swarm_status: string;
+      swarm_trust_tier: TrustTier;
     }>();
 
   if (!claim) {
@@ -1749,7 +1770,11 @@ export async function resolveExternalSolution(
 
   if (resolution === "verified") {
     nextSwarmStatus = "resolved_externally";
-    scoutCredDelta = CRED_POINTS.SKEPTIC_EXTERNAL_SCOUT; // +20
+    const tierCfg = TRUST_TIER_CONFIG[claim.swarm_trust_tier] ?? TRUST_TIER_CONFIG.unranked;
+    const scaledDelta =
+      tierCfg.bucket !== null && tierCfg.multiplier > 0
+        ? Math.floor(CRED_POINTS.SKEPTIC_EXTERNAL_SCOUT * tierCfg.multiplier)
+        : 0;
     const externalResolutionJson = JSON.stringify({
       claim_id: claim.id,
       citation_url: claim.citation_url,
@@ -1759,22 +1784,6 @@ export async function resolveExternalSolution(
       forked_formalization_swarm_id: forkedSwarmId,
       resolved_at: nowMs,
     });
-    const idempotencyKey = `ext_claim:${claim.id}:verified`;
-    const entryHash = await computeCredEntryHash({
-      idempotencyKey,
-      userId: claim.reporter_user_id,
-      counterpartyUserId: null,
-      swarmId: claim.swarm_id,
-      submissionId: null,
-      bucket: "ranked",
-      axis: "skeptic",
-      settlementState: "settled",
-      eventType: "external_scout",
-      delta: scoutCredDelta,
-      revokesEntryId: null,
-      createdAt: nowMs,
-    });
-
     stmts.push(
       env.DB.prepare(
         `UPDATE swarms
@@ -1782,30 +1791,52 @@ export async function resolveExternalSolution(
          WHERE id = ?
            AND EXISTS (SELECT 1 FROM external_solution_claims WHERE id = ? AND status = 'verified' AND resolved_at = ?)`,
       ).bind(externalResolutionJson, nowMs, claim.swarm_id, claim.id, nowMs),
-      env.DB.prepare(
-        `INSERT OR IGNORE INTO cred_ledger (
-           id, user_id, counterparty_user_id, swarm_id, submission_id,
-           bucket, axis, settlement_state, event_type, delta,
-           idempotency_key, reason_code, revokes_entry_id, actor_user_id,
-           entry_hash, created_at
-         )
-         SELECT ?, ?, NULL, ?, NULL, 'ranked', 'skeptic', 'settled', 'external_scout', ?, ?, ?, NULL, ?, ?, ?
-         WHERE EXISTS (SELECT 1 FROM external_solution_claims WHERE id = ? AND status = 'verified' AND resolved_at = ?)`,
-      ).bind(
-        crypto.randomUUID(),
-        claim.reporter_user_id,
-        claim.swarm_id,
-        scoutCredDelta,
-        idempotencyKey,
-        reasonCheck.value.reason_code,
-        principal.actorUserId,
-        entryHash,
-        nowMs,
-        claim.id,
-        nowMs,
-      ),
-      buildRecomputeBalanceStatement(env.DB, claim.reporter_user_id, nowMs, true),
     );
+    if (tierCfg.bucket !== null && scaledDelta > 0) {
+      scoutCredDelta = scaledDelta;
+      const idempotencyKey = `cred:ext_claim:${claim.id}:scout`;
+      const entryHash = await computeCredEntryHash({
+        idempotencyKey,
+        userId: claim.reporter_user_id,
+        counterpartyUserId: null,
+        swarmId: claim.swarm_id,
+        submissionId: null,
+        bucket: tierCfg.bucket,
+        axis: "skeptic",
+        settlementState: "settled",
+        eventType: "external_scout",
+        delta: scoutCredDelta,
+        revokesEntryId: null,
+        createdAt: nowMs,
+      });
+
+      stmts.push(
+        env.DB.prepare(
+          `INSERT OR IGNORE INTO cred_ledger (
+             id, user_id, counterparty_user_id, swarm_id, submission_id,
+             bucket, axis, settlement_state, event_type, delta,
+             idempotency_key, reason_code, revokes_entry_id, actor_user_id,
+             entry_hash, created_at
+           )
+           SELECT ?, ?, NULL, ?, NULL, ?, 'skeptic', 'settled', 'external_scout', ?, ?, ?, NULL, ?, ?, ?
+           WHERE EXISTS (SELECT 1 FROM external_solution_claims WHERE id = ? AND status = 'verified' AND resolved_at = ?)`,
+        ).bind(
+          crypto.randomUUID(),
+          claim.reporter_user_id,
+          claim.swarm_id,
+          tierCfg.bucket,
+          scoutCredDelta,
+          idempotencyKey,
+          reasonCheck.value.reason_code,
+          principal.actorUserId,
+          entryHash,
+          nowMs,
+          claim.id,
+          nowMs,
+        ),
+        buildRecomputeBalanceStatement(env.DB, claim.reporter_user_id, nowMs, true),
+      );
+    }
   }
 
   stmts.push(

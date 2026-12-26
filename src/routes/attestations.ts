@@ -2,6 +2,7 @@
 
 import type { Env, VerifiedOidcClaims } from "../types";
 import { jsonWithHeaders, upsertOrClaimGitHubUser } from "../lib/auth";
+import { settleSubmissionCred } from "../lib/cred";
 import {
   base64Decode,
   base64UrlEncode,
@@ -11,6 +12,12 @@ import {
   toArrayBuffer,
 } from "../lib/crypto";
 import { hubFetch, readResponseJsonBounded } from "../lib/hubFetch";
+import { detectAndRecordNotableResults } from "../lib/notable";
+import {
+  type VerificationOracle,
+  checkEmpiricalRateCap,
+  verifyOracleSubmission,
+} from "../lib/oracles";
 import {
   AttestationError,
   readBoundedAttestationBody,
@@ -60,6 +67,7 @@ interface SwarmLookupRow {
   default_branch: string;
   status: string;
   verification_oracle: string;
+  locked_statement_sha256: string | null;
   pinned_workflow_sha: string | null;
   provisional_window_days: number;
   external_refs_json: string;
@@ -106,6 +114,7 @@ interface AttestationEnvelope {
     telemetry_trust: string;
     weight_class: string;
     lean_audit_json: string | null;
+    oracle_audit_json: string | null;
     replay_r2_key: string | null;
   } | null;
   rig_json: string;
@@ -336,6 +345,12 @@ function parseEnvelope(rawBytes: Uint8Array): AttestationEnvelope {
       evalObj.lean_audit && typeof evalObj.lean_audit === "object"
         ? JSON.stringify(evalObj.lean_audit).slice(0, 8192)
         : null;
+    const rawOracleAudit =
+      evalObj.oracle_audit ?? evalObj.empirical_audit ?? evalObj.sandbox_audit ?? evalObj.audit;
+    const oracleAuditJson =
+      rawOracleAudit && typeof rawOracleAudit === "object" && !Array.isArray(rawOracleAudit)
+        ? JSON.stringify(rawOracleAudit).slice(0, 8192)
+        : leanAuditJson;
     evalOut = {
       verification_oracle: verificationOracle,
       primary_metric_value: primaryMetricValue,
@@ -344,6 +359,7 @@ function parseEnvelope(rawBytes: Uint8Array): AttestationEnvelope {
       telemetry_trust: telemetryTrust,
       weight_class: weightClass,
       lean_audit_json: leanAuditJson,
+      oracle_audit_json: oracleAuditJson,
       replay_r2_key: null,
     };
   }
@@ -763,6 +779,15 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
     const bodySha256 = await sha256Hex(rawBytes);
     const envelope = parseEnvelope(rawBytes);
 
+    // 3b. Reject tampered proofs or base policy weakening immediately.
+    if (envelope.proof.base_policy_weakening_detected || envelope.proof.acceptance_tampered) {
+      throw new AttestationError(
+        422,
+        "proof_tampered",
+        "Attestation rejected: base policy weakening or acceptance test tampering detected",
+      );
+    }
+
     // 4. Bind OIDC token claims strictly to envelope payload fields.
     if (oidc.repository.toLowerCase() !== envelope.repo_full_name.toLowerCase()) {
       throw new AttestationError(403, "repo_mismatch", "OIDC repository claim mismatch");
@@ -778,14 +803,30 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
     }
 
     // 5. Look up registered swarm & enforce immutable repo_id + pinned workflow SHA.
+    // Match slug (owner-repo or slug), repo_full_name (owner/repo), or immutable github_repo_id.
     const swarm = await env.DB.prepare(
       `SELECT id, slug, repo_full_name, github_repo_id, default_branch, status,
-              verification_oracle, pinned_workflow_sha, provisional_window_days,
-              external_refs_json
+              verification_oracle, locked_statement_sha256, pinned_workflow_sha,
+              provisional_window_days, external_refs_json
        FROM swarms
-       WHERE slug = ? COLLATE NOCASE`,
+       WHERE slug = ? COLLATE NOCASE
+          OR repo_full_name = ? COLLATE NOCASE
+          OR github_repo_id = ?
+       ORDER BY
+         CASE
+           WHEN slug = ? COLLATE NOCASE THEN 0
+           WHEN repo_full_name = ? COLLATE NOCASE THEN 1
+           ELSE 2
+         END
+       LIMIT 1`,
     )
-      .bind(envelope.swarm_slug)
+      .bind(
+        envelope.swarm_slug,
+        envelope.repo_full_name,
+        oidc.repository_id,
+        envelope.swarm_slug,
+        envelope.repo_full_name,
+      )
       .first<SwarmLookupRow>();
 
     if (!swarm) {
@@ -1051,6 +1092,75 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
       nowMs,
     });
 
+    // 9b. Enforce 4-oracle verification before persisting R2 or inserting verified/provisional rows.
+    // Prevent callers from downgrading lean4_kernel or empirical_repro swarms via eval payload.
+    const verificationOracle = (
+      swarm.verification_oracle === "lean4_kernel" ||
+      swarm.verification_oracle === "empirical_repro"
+        ? swarm.verification_oracle
+        : (envelope.eval?.verification_oracle ?? swarm.verification_oracle)
+    ) as VerificationOracle;
+
+    if (isGithubHosted && envelope.proof.passed) {
+      if (verificationOracle === "lean4_kernel") {
+        const oracleRes = await verifyOracleSubmission({
+          oracle: "lean4_kernel",
+          auditPayload: envelope.eval?.lean_audit_json ?? envelope.eval?.oracle_audit_json ?? null,
+          expectedLockedStatementSha256: swarm.locked_statement_sha256,
+        });
+        if (!oracleRes.ok) {
+          const firstErr = oracleRes.errors[0];
+          throw new AttestationError(
+            422,
+            firstErr?.code ?? "oracle_verification_failed",
+            firstErr?.message ?? "Lean 4 kernel oracle verification failed",
+          );
+        }
+      } else if (verificationOracle === "empirical_repro") {
+        const rateCap = await checkEmpiricalRateCap(
+          env.DB,
+          swarm.id,
+          contributor.user.id,
+          nowMs,
+        );
+        if (!rateCap.ok) {
+          throw new AttestationError(
+            422,
+            "empirical_rate_cap_exceeded",
+            `Empirical submission rate cap (${rateCap.limit}/user/swarm/24h) exceeded`,
+          );
+        }
+        const oracleRes = await verifyOracleSubmission({
+          oracle: "empirical_repro",
+          auditPayload: envelope.eval?.oracle_audit_json ?? null,
+          swarmId: swarm.id,
+          commitSha: envelope.head_sha,
+          recentSubmissions24h: rateCap.count,
+        });
+        if (!oracleRes.ok) {
+          const firstErr = oracleRes.errors[0];
+          throw new AttestationError(
+            422,
+            firstErr?.code ?? "oracle_verification_failed",
+            firstErr?.message ?? "Empirical reproducibility oracle verification failed",
+          );
+        }
+      } else if (envelope.eval?.oracle_audit_json) {
+        const oracleRes = await verifyOracleSubmission({
+          oracle: verificationOracle,
+          auditPayload: envelope.eval.oracle_audit_json,
+        });
+        if (!oracleRes.ok) {
+          const firstErr = oracleRes.errors[0];
+          throw new AttestationError(
+            422,
+            firstErr?.code ?? "oracle_verification_failed",
+            firstErr?.message ?? "Oracle verification failed",
+          );
+        }
+      }
+    }
+
     // 10. Persist sanitized proof payload to R2 ARTIFACTS using deterministic key.
     const submissionId = crypto.randomUUID();
     const r2ProofKey = `submissions/${swarm.id}/${oidc.run_id}-${oidc.run_attempt}-${envelope.head_sha}/proof.json`;
@@ -1064,7 +1174,6 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
     });
 
     // 11. Atomic D1 batch: webhook_deliveries FIRST (replay defense) + submission + swarm counter.
-    const verificationOracle = envelope.eval?.verification_oracle ?? swarm.verification_oracle;
     const telemetryTrust = envelope.eval?.telemetry_trust ?? "none";
     const passedInt = envelope.proof.passed ? 1 : 0;
     const verifiedInc = submissionStatus === "verified" ? 1 : 0;
@@ -1182,6 +1291,38 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
       throw err;
     }
 
+    // 12. For 0-day verified submissions, settle Cred and emit Notable Results (+ auto-enqueue broadcasts).
+    let credAwarded = 0;
+    if (submissionStatus === "verified") {
+      try {
+        const settleRes = await settleSubmissionCred(env, submissionId, { nowMs });
+        credAwarded = settleRes.total_ranked_minted + settleRes.total_community_minted;
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            level: "error",
+            event: "attestation_cred_settlement_failed",
+            submission_id: submissionId,
+            error: err instanceof Error ? err.message : "unknown_error",
+          }),
+        );
+      }
+      try {
+        await detectAndRecordNotableResults(env, submissionId, { nowMs });
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            level: "error",
+            event: "attestation_notable_detection_failed",
+            submission_id: submissionId,
+            error: err instanceof Error ? err.message : "unknown_error",
+          }),
+        );
+      }
+    }
+
     return jsonWithHeaders(
       {
         ok: true,
@@ -1193,7 +1334,7 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
         user_account_state: contributor.user.account_state,
         r2_proof_key: r2ProofKey,
         proof_sha256: bodySha256,
-        cred_awarded: 0,
+        cred_awarded: credAwarded,
       },
       201,
     );

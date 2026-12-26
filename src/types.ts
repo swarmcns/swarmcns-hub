@@ -67,6 +67,7 @@ export interface Env {
   GITHUB_OAUTH_CLIENT_SECRET?: string;
   GITHUB_APP_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
+  GITHUB_SYNC_TOKEN?: string;
   GITHUB_WEBHOOK_SECRET?: string;
   TURNSTILE_SECRET_KEY?: string;
   SESSION_SIGNING_KEY?: string;

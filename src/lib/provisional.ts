@@ -922,7 +922,7 @@ export async function resolveProvisionalChallenge(
  * `verified_submission_count`, settles Cred, and triggers `detectAndRecordNotableResults`.
  */
 export async function runProvisionalGraduationCron(
-  env: Pick<Env, "DB" | "HUB_SYNC_QUEUE">,
+  env: Pick<Env, "DB" | "HUB_SYNC_QUEUE"> & { HUB_ORIGIN?: string },
   nowMs: number = Date.now(),
 ): Promise<GraduationCronResult> {
   const candidates = await env.DB.prepare(
