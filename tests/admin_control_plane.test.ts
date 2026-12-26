@@ -170,6 +170,7 @@ describe("S2-06 Admin & Steward Control Plane", () => {
     slug: string;
     status?: string;
     repo?: string | null;
+    trustTier?: "official" | "verified_oss" | "community" | "unranked";
     updatedAt?: number;
   }): Promise<void> {
     const ts = params.updatedAt ?? Date.now();
@@ -178,7 +179,7 @@ describe("S2-06 Admin & Steward Control Plane", () => {
         `INSERT INTO swarms (
            id, slug, repo_full_name, title, summary, mode, status,
            editorial_lane, verification_oracle, trust_tier, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, 'Summary for testing admin controls', 'duel', ?, 'community', 'lean4_kernel', 'community', ?, ?)`,
+         ) VALUES (?, ?, ?, ?, 'Summary for testing admin controls', 'duel', ?, 'community', 'lean4_kernel', ?, ?, ?)`,
       )
       .bind(
         params.id,
@@ -186,6 +187,7 @@ describe("S2-06 Admin & Steward Control Plane", () => {
         params.repo === undefined ? `owner/${params.slug}` : params.repo,
         `Swarm ${params.slug}`,
         params.status ?? "active",
+        params.trustTier ?? "community",
         ts,
         ts,
       )
@@ -535,8 +537,8 @@ describe("S2-06 Admin & Steward Control Plane", () => {
     const nowMs = Date.now();
     await seedUser({ id: "u-chal", githubId: 4001, handle: "challenger", totalCred: 0 });
     await seedUser({ id: "u-author", githubId: 4002, handle: "author", totalCred: 0 });
-    await seedSwarm({ id: "sw-a", slug: "lean-proof-a", status: "active" });
-    await seedSwarm({ id: "sw-b", slug: "lean-proof-b", status: "active" });
+    await seedSwarm({ id: "sw-a", slug: "lean-proof-a", status: "active", trustTier: "official" });
+    await seedSwarm({ id: "sw-b", slug: "lean-proof-b", status: "active", trustTier: "official" });
     await seedSubmission({ id: "sub-1", swarmId: "sw-a", userId: "u-author" });
     await seedSubmission({ id: "sub-2", swarmId: "sw-b", userId: "u-author" });
 
@@ -649,11 +651,13 @@ describe("S2-06 Admin & Steward Control Plane", () => {
       .first<{ status: string }>();
     expect(swA?.status).toBe("resolved_externally");
 
-    // 4. Clawback the +75 entry -> net +5.
+    // 4. Clawback the +75 entry -> net +5 (and confirm canonical idempotency key).
     const refutationEntry = await db
-      .prepare("SELECT id FROM cred_ledger WHERE event_type = 'provisional_refutation'")
-      .first<{ id: string }>();
+      .prepare("SELECT id, idempotency_key, bucket FROM cred_ledger WHERE event_type = 'provisional_refutation'")
+      .first<{ id: string; idempotency_key: string; bucket: string }>();
     expect(refutationEntry).toBeTruthy();
+    expect(refutationEntry?.idempotency_key).toBe("cred:chal:ch-up:upheld_refutation");
+    expect(refutationEntry?.bucket).toBe("ranked");
     const clawReq = await makeSignedAdminRequest({
       method: "POST",
       pathname: "/api/v1/admin/cred/clawback",
@@ -712,6 +716,69 @@ describe("S2-06 Admin & Steward Control Plane", () => {
     expect(
       (await handleAdminRoute(bcReq, env, "/api/v1/admin/broadcasts/bc-app/decision", nowMs)).status,
     ).toBe(200);
+
+    // Verify trust-tier bucket isolation & self-dealing guard on admin resolutions.
+    await seedUser({ id: "u-iso-author", githubId: 4010, handle: "isoauthor", totalCred: 0 });
+    await seedUser({ id: "u-iso-chal", githubId: 4011, handle: "isochal", totalCred: 0 });
+    await seedSwarm({ id: "sw-comm", slug: "comm-iso", status: "active", trustTier: "community" });
+    await seedSwarm({ id: "sw-unr", slug: "unr-iso", status: "active", trustTier: "unranked" });
+    await seedSubmission({ id: "sub-comm", swarmId: "sw-comm", userId: "u-iso-author" });
+    await seedSubmission({ id: "sub-unr", swarmId: "sw-unr", userId: "u-iso-author" });
+    await seedSubmission({ id: "sub-self", swarmId: "sw-a", userId: "u-iso-chal" });
+
+    await db
+      .prepare(
+        `INSERT INTO provisional_challenges (
+           id, submission_id, swarm_id, challenger_user_id, challenge_tier, claim_kind, status, window_expires_at, created_at
+         ) VALUES
+           ('ch-comm', 'sub-comm', 'sw-comm', 'u-iso-chal', 'steward_triaged', 'axiom_smuggle', 'open', ?, ?),
+           ('ch-unr', 'sub-unr', 'sw-unr', 'u-iso-chal', 'steward_triaged', 'axiom_smuggle', 'open', ?, ?),
+           ('ch-self', 'sub-self', 'sw-a', 'u-iso-chal', 'steward_triaged', 'axiom_smuggle', 'open', ?, ?)`,
+      )
+      .bind(nowMs + DAY_MS, nowMs, nowMs + DAY_MS, nowMs, nowMs + DAY_MS, nowMs)
+      .run();
+
+    for (const cid of ["ch-comm", "ch-unr", "ch-self"]) {
+      const req = await makeSignedAdminRequest({
+        method: "POST",
+        pathname: `/api/v1/admin/provisional-challenges/${cid}/resolve`,
+        scope: "steward:moderate",
+        body: { resolution: "upheld_refuted", reason_code: "verified_refute", reason: "Refuted" },
+      });
+      expect(
+        (await handleAdminRoute(req, env, `/api/v1/admin/provisional-challenges/${cid}/resolve`, nowMs)).status,
+      ).toBe(200);
+    }
+
+    await db
+      .prepare(
+        `INSERT INTO external_solution_claims (
+           id, swarm_id, reporter_user_id, citation_url, citation_source, summary, status, created_at
+         ) VALUES
+           ('ext-comm', 'sw-comm', 'u-iso-chal', 'https://arxiv.org/abs/2501.00002', 'arxiv', 'Community', 'pending', ?),
+           ('ext-unr', 'sw-unr', 'u-iso-chal', 'https://arxiv.org/abs/2501.00003', 'arxiv', 'Unranked', 'pending', ?)`,
+      )
+      .bind(nowMs, nowMs)
+      .run();
+
+    for (const eid of ["ext-comm", "ext-unr"]) {
+      const req = await makeSignedAdminRequest({
+        method: "POST",
+        pathname: `/api/v1/admin/external-solutions/${eid}/resolve`,
+        scope: "steward:moderate",
+        body: { resolution: "verified", reason_code: "tier1_verified", reason: "Verified" },
+      });
+      expect(
+        (await handleAdminRoute(req, env, `/api/v1/admin/external-solutions/${eid}/resolve`, nowMs)).status,
+      ).toBe(200);
+    }
+
+    const isoBalances = await db
+      .prepare("SELECT total_cred, community_cred FROM users WHERE id = 'u-iso-chal'")
+      .first<{ total_cred: number; community_cred: number }>();
+    // community: floor(75 * 0.25) + floor(20 * 0.25) = 18 + 5 = 23; unranked & self-dealing = 0.
+    expect(isoBalances?.total_cred).toBe(0);
+    expect(isoBalances?.community_cred).toBe(23);
 
     // 6. Toggle system_flags.auto_merge_paused=true -> reflected immediately top-level & nested.
     const flagReq = await makeSignedAdminRequest({

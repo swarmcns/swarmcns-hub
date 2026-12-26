@@ -569,6 +569,10 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
   let githubEtag: string | null = null;
   let verifiedScanSha: string | null = null;
   let cnsMinVersion: string | null = null;
+  let pinnedWorkflowSha: string | null = null;
+  let lockedStatementSha256: string | null = null;
+  let provisionalWindowDays = 0;
+  let continuousFrontier = 0;
   let tags: string[] = Array.isArray(body.tags)
     ? body.tags.filter((t): t is string => typeof t === "string").map((t) => t.trim().slice(0, 40)).filter(Boolean).slice(0, 10)
     : [];
@@ -615,6 +619,10 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
     if (m.auto_merge_mode && VALID_AUTO_MERGE_MODES.has(m.auto_merge_mode)) autoMergeMode = m.auto_merge_mode;
     if (m.metric_name) metricName = m.metric_name.slice(0, 80);
     if (m.cns_min_version) cnsMinVersion = m.cns_min_version.slice(0, 32);
+    if (m.pinned_workflow_sha) pinnedWorkflowSha = m.pinned_workflow_sha;
+    if (m.locked_statement_sha256) lockedStatementSha256 = m.locked_statement_sha256;
+    if (m.provisional_window_days !== undefined) provisionalWindowDays = m.provisional_window_days;
+    if (m.continuous_frontier !== undefined) continuousFrontier = m.continuous_frontier ? 1 : 0;
     if (m.tags.length > 0 && tags.length === 0) tags = m.tags.slice(0, 10);
     if (m.weight_classes.length > 0) {
       const validW = m.weight_classes.filter((w) => VALID_WEIGHT_CLASSES.has(w));
@@ -704,11 +712,12 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
       `INSERT INTO swarms (
          id, slug, repo_full_name, github_repo_id, default_branch, title, summary,
          mode, status, editorial_lane, verification_oracle, evaluator_kind,
-         metric_name, metric_direction, auto_merge_mode, trust_tier,
-         weight_classes_json, creator_user_id, verified_scan_sha, cns_min_version,
+         metric_name, metric_direction, auto_merge_mode, locked_statement_sha256,
+         pinned_workflow_sha, continuous_frontier, provisional_window_days,
+         trust_tier, weight_classes_json, creator_user_id, verified_scan_sha, cns_min_version,
          has_bounty, bounty_usd_cents, github_stars, github_etag, tags_json,
          created_at, updated_at, synced_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       swarmId,
       slugCandidate,
@@ -724,6 +733,10 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
       metricName,
       metricDirection,
       autoMergeMode,
+      lockedStatementSha256,
+      pinnedWorkflowSha,
+      continuousFrontier,
+      provisionalWindowDays,
       JSON.stringify(weightClasses),
       user.id,
       isPathA ? verifiedScanSha : null,
@@ -1038,6 +1051,42 @@ async function handleCreateBounty(request: Request, env: Env, swarmKey: string):
   return jsonWithHeaders({ ok: true, id: bountyId, swarm_id: swarm.id, bounty: b }, 201);
 }
 
+async function handleGetSwarmStatus(env: Env, key: string): Promise<Response> {
+  const swarm = await findSwarmByIdOrKey(env.DB, key);
+  if (!swarm || HIDDEN_STATUSES.has(swarm.status)) {
+    return jsonWithHeaders({ ok: false, error: "swarm_not_found" }, 404);
+  }
+  const publicSwarm = toPublicSwarm(swarm);
+  return jsonWithHeaders(
+    {
+      ok: true,
+      id: swarm.id,
+      slug: swarm.slug,
+      repo_full_name: swarm.repo_full_name,
+      status: swarm.status,
+      mode: swarm.mode,
+      trust_tier: swarm.trust_tier,
+      verification_oracle: swarm.verification_oracle,
+      evaluator_kind: swarm.evaluator_kind,
+      auto_merge_mode: swarm.auto_merge_mode,
+      submission_count: swarm.submission_count,
+      verified_submission_count: swarm.verified_submission_count,
+      vote_count: swarm.vote_count,
+      ready_card_count: swarm.ready_card_count,
+      done_card_count: swarm.done_card_count,
+      has_bounty: swarm.has_bounty === 1,
+      bounty_usd_cents: swarm.bounty_usd_cents,
+      verified_scan_sha: swarm.verified_scan_sha,
+      duel_closes_at: swarm.duel_closes_at,
+      updated_at: swarm.updated_at,
+      synced_at: swarm.synced_at,
+      swarm: publicSwarm,
+    },
+    200,
+    "public, max-age=15, stale-while-revalidate=30",
+  );
+}
+
 function decodeSegment(raw: string): string {
   try {
     return decodeURIComponent(raw);
@@ -1071,9 +1120,22 @@ export async function handleSwarmsRoute(
   }
   const segments = rest.split("/").map(decodeSegment);
 
+  if (segments.length === 3 && segments[0] && segments[1] && segments[2] === "status") {
+    if (request.method === "GET" || request.method === "HEAD") {
+      return handleGetSwarmStatus(env, `${segments[0]}/${segments[1]}`);
+    }
+    return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+  }
+
   if (segments.length === 2 && segments[0] && segments[1]) {
     const id = segments[0];
     const action = segments[1];
+    if (action === "status") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+      }
+      return handleGetSwarmStatus(env, id);
+    }
     if (action === "votes") {
       if (request.method !== "POST") {
         return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);

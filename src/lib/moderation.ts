@@ -86,6 +86,8 @@ export interface HubManifest {
   metric_name?: string;
   metric_direction?: string;
   auto_merge_mode?: string;
+  pinned_workflow_sha?: string;
+  locked_statement_sha256?: string;
   provisional_window_days?: number;
   continuous_frontier?: boolean;
   cns_min_version?: string;
@@ -208,12 +210,23 @@ function parseInlineYamlList(raw: string): string[] {
 
 /**
  * Safe, zero-dependency parser for the declarative `cns/hub.yaml` subset.
- * Ignores prototype-pollution keys (`__proto__`, `constructor`, `prototype`).
+ * Supports both canonical nested blocks (`evaluator:`, `evaluator.lean_audit:`,
+ * `join_policy:`) and flat top-level keys, while ignoring prototype-pollution
+ * keys (`__proto__`, `constructor`, `prototype`).
  */
 export function parseHubYaml(yamlText: string): HubManifest {
   const scalars = new Map<string, string>();
+  const nestedScalars = new Map<string, string>();
   const lists = new Map<string, string[]>();
+  const sectionStack: Array<{ indent: number; key: string }> = [];
   let activeListKey: string | null = null;
+  let activeListIndent = -1;
+
+  const isSafeYamlKey = (k: string): boolean =>
+    k !== "__proto__" &&
+    k !== "constructor" &&
+    k !== "prototype" &&
+    /^[a-z][a-z0-9_]{0,63}$/.test(k);
 
   for (const rawLine of yamlText.split(/\r?\n/)) {
     const cleaned = stripYamlComment(rawLine);
@@ -221,7 +234,10 @@ export function parseHubYaml(yamlText: string): HubManifest {
     if (trimmed.length === 0 || trimmed === "---" || trimmed === "...") {
       continue;
     }
-    if (trimmed.startsWith("- ") && activeListKey !== null) {
+    const indentMatch = /^(\s*)/.exec(cleaned);
+    const indent = indentMatch && indentMatch[1] ? indentMatch[1].replace(/\t/g, "  ").length : 0;
+
+    if (trimmed.startsWith("- ") && activeListKey !== null && indent >= activeListIndent) {
       const current = lists.get(activeListKey) ?? [];
       if (current.length < 32) {
         current.push(unquoteYamlScalar(trimmed.slice(2)));
@@ -233,37 +249,59 @@ export function parseHubYaml(yamlText: string): HubManifest {
     const colonIdx = trimmed.indexOf(":");
     if (colonIdx <= 0) {
       activeListKey = null;
+      activeListIndent = -1;
       continue;
     }
-    // Only parse top-level keys (no leading indentation).
-    if (/^\s/.test(cleaned)) {
-      continue;
+
+    // Pop any nested sections that are at or deeper than current indentation.
+    while (sectionStack.length > 0 && sectionStack[sectionStack.length - 1]!.indent >= indent) {
+      sectionStack.pop();
     }
+
     const key = trimmed.slice(0, colonIdx).trim();
-    if (
-      key === "__proto__" ||
-      key === "constructor" ||
-      key === "prototype" ||
-      !/^[a-z][a-z0-9_]{0,63}$/.test(key)
-    ) {
+    if (!isSafeYamlKey(key)) {
       activeListKey = null;
+      activeListIndent = -1;
       continue;
     }
 
     const rest = trimmed.slice(colonIdx + 1).trim();
+    const pathPrefix = sectionStack.map((s) => s.key).join(".");
+    const fullKey = pathPrefix.length > 0 ? `${pathPrefix}.${key}` : key;
+
     if (rest.length === 0) {
-      activeListKey = key;
-      if (!lists.has(key)) {
+      // Could be either a nested mapping block or a YAML block list.
+      sectionStack.push({ indent, key });
+      activeListKey = fullKey;
+      activeListIndent = indent;
+      if (sectionStack.length === 1 && !lists.has(key)) {
         lists.set(key, []);
       }
     } else if (rest.startsWith("[") && rest.endsWith("]")) {
       activeListKey = null;
-      lists.set(key, parseInlineYamlList(rest));
+      activeListIndent = -1;
+      lists.set(fullKey, parseInlineYamlList(rest));
     } else {
       activeListKey = null;
-      scalars.set(key, unquoteYamlScalar(rest));
+      activeListIndent = -1;
+      const val = unquoteYamlScalar(rest);
+      if (sectionStack.length === 0) {
+        scalars.set(key, val);
+      } else {
+        nestedScalars.set(fullKey, val);
+      }
     }
   }
+
+  const pickScalar = (...candidates: Array<{ source: "top" | "nested"; key: string }>): string | undefined => {
+    for (const c of candidates) {
+      const val = c.source === "top" ? scalars.get(c.key) : nestedScalars.get(c.key);
+      if (val !== undefined && val.length > 0) {
+        return val;
+      }
+    }
+    return undefined;
+  };
 
   const optInRaw = scalars.get("hub_opt_in")?.toLowerCase();
   const hub_opt_in = optInRaw === "true";
@@ -274,19 +312,8 @@ export function parseHubYaml(yamlText: string): HubManifest {
     weight_classes: lists.get("weight_classes") ?? [],
   };
 
-  const assignStr = (
-    key:
-      | "slug"
-      | "title"
-      | "summary"
-      | "mode"
-      | "status"
-      | "verification_oracle"
-      | "evaluator_kind"
-      | "metric_name"
-      | "metric_direction"
-      | "auto_merge_mode"
-      | "cns_min_version",
+  const assignDirect = (
+    key: "slug" | "title" | "summary" | "mode" | "status",
   ): void => {
     const val = scalars.get(key);
     if (val !== undefined && val.length > 0) {
@@ -294,19 +321,78 @@ export function parseHubYaml(yamlText: string): HubManifest {
     }
   };
 
-  assignStr("slug");
-  assignStr("title");
-  assignStr("summary");
-  assignStr("mode");
-  assignStr("status");
-  assignStr("verification_oracle");
-  assignStr("evaluator_kind");
-  assignStr("metric_name");
-  assignStr("metric_direction");
-  assignStr("auto_merge_mode");
-  assignStr("cns_min_version");
+  assignDirect("slug");
+  assignDirect("title");
+  assignDirect("summary");
+  assignDirect("mode");
+  assignDirect("status");
 
-  const provRaw = scalars.get("provisional_window_days");
+  const verificationOracle = pickScalar(
+    { source: "nested", key: "evaluator.verification_oracle" },
+    { source: "nested", key: "evaluator.oracle" },
+    { source: "top", key: "verification_oracle" },
+    { source: "top", key: "oracle" },
+  );
+  if (verificationOracle) manifest.verification_oracle = verificationOracle;
+
+  const evaluatorKind = pickScalar(
+    { source: "nested", key: "evaluator.kind" },
+    { source: "nested", key: "evaluator.evaluator_kind" },
+    { source: "top", key: "evaluator_kind" },
+  );
+  if (evaluatorKind) manifest.evaluator_kind = evaluatorKind;
+
+  const metricName = pickScalar(
+    { source: "nested", key: "evaluator.metric_name" },
+    { source: "nested", key: "evaluator.metric" },
+    { source: "top", key: "metric_name" },
+    { source: "top", key: "metric" },
+  );
+  if (metricName) manifest.metric_name = metricName;
+
+  const metricDirection = pickScalar(
+    { source: "nested", key: "evaluator.metric_direction" },
+    { source: "nested", key: "evaluator.direction" },
+    { source: "top", key: "metric_direction" },
+    { source: "top", key: "direction" },
+  );
+  if (metricDirection) manifest.metric_direction = metricDirection;
+
+  const autoMergeMode = pickScalar(
+    { source: "nested", key: "join_policy.auto_merge_mode" },
+    { source: "top", key: "auto_merge_mode" },
+  );
+  if (autoMergeMode) manifest.auto_merge_mode = autoMergeMode;
+
+  const cnsMinVersion = pickScalar(
+    { source: "top", key: "min_cns_version" },
+    { source: "top", key: "cns_min_version" },
+    { source: "nested", key: "join_policy.min_cns_version" },
+    { source: "nested", key: "join_policy.cns_min_version" },
+  );
+  if (cnsMinVersion) manifest.cns_min_version = cnsMinVersion;
+
+  const pinnedWorkflowSha = pickScalar(
+    { source: "nested", key: "evaluator.pinned_workflow_sha" },
+    { source: "top", key: "pinned_workflow_sha" },
+  );
+  if (pinnedWorkflowSha && /^[0-9a-f]{40}$/i.test(pinnedWorkflowSha)) {
+    manifest.pinned_workflow_sha = pinnedWorkflowSha.toLowerCase();
+  }
+
+  const lockedStatementSha = pickScalar(
+    { source: "nested", key: "evaluator.lean_audit.locked_statement_sha256" },
+    { source: "nested", key: "evaluator.locked_statement_sha256" },
+    { source: "top", key: "locked_statement_sha256" },
+  );
+  if (lockedStatementSha && /^[0-9a-f]{64}$/i.test(lockedStatementSha)) {
+    manifest.locked_statement_sha256 = lockedStatementSha.toLowerCase();
+  }
+
+  const provRaw = pickScalar(
+    { source: "nested", key: "evaluator.provisional_window_days" },
+    { source: "top", key: "provisional_window_days" },
+  );
   if (provRaw !== undefined && /^\d+$/.test(provRaw)) {
     const parsed = Number.parseInt(provRaw, 10);
     if (parsed >= 0 && parsed <= 14) {

@@ -681,11 +681,6 @@ export async function checkStagingGate(
     return null;
   }
 
-  const accessJwt = request.headers.get("Cf-Access-Jwt-Assertion")?.trim() ?? "";
-  if (accessJwt.length > 0 && accessJwt.split(".").length === 3) {
-    return null;
-  }
-
   const providedKey = request.headers.get("X-Hub-Staging-Key")?.trim() ?? "";
   const expectedKey = env.STAGING_GATE_KEY?.trim() ?? "";
   if (
@@ -763,13 +758,9 @@ export async function verifyTurnstileToken(
   return { ok: true };
 }
 
-export async function verifyHumanMutation(
+export async function verifyAuthenticatedCsrf(
   request: Request,
-  env: Pick<
-    Env,
-    "DB" | "HUB_ENV" | "HUB_ORIGIN" | "HUB_TURNSTILE_TEST_MODE" | "TURNSTILE_SECRET_KEY"
-  >,
-  turnstileToken?: string | null,
+  env: Pick<Env, "DB" | "HUB_ORIGIN">,
 ): Promise<
   | { ok: true; session: AuthenticatedSession; sessionId: string }
   | { ok: false; response: Response }
@@ -826,6 +817,25 @@ export async function verifyHumanMutation(
     };
   }
 
+  return { ok: true, session: auth.session, sessionId: auth.sessionId };
+}
+
+export async function verifyHumanMutation(
+  request: Request,
+  env: Pick<
+    Env,
+    "DB" | "HUB_ENV" | "HUB_ORIGIN" | "HUB_TURNSTILE_TEST_MODE" | "TURNSTILE_SECRET_KEY"
+  >,
+  turnstileToken?: string | null,
+): Promise<
+  | { ok: true; session: AuthenticatedSession; sessionId: string }
+  | { ok: false; response: Response }
+> {
+  const csrfGuard = await verifyAuthenticatedCsrf(request, env);
+  if (!csrfGuard.ok) {
+    return csrfGuard;
+  }
+
   // 5. Turnstile siteverify
   const effectiveTurnstile =
     (turnstileToken ?? request.headers.get("X-Turnstile-Token") ?? "").trim();
@@ -841,7 +851,7 @@ export async function verifyHumanMutation(
     };
   }
 
-  return { ok: true, session: auth.session, sessionId: auth.sessionId };
+  return csrfGuard;
 }
 
 export async function handleGitHubOAuthStart(request: Request, env: Env): Promise<Response> {
@@ -1065,7 +1075,8 @@ export async function handleAuthLogout(request: Request, env: Env): Promise<Resp
   if (request.method !== "POST") {
     return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
   }
-  const guard = await verifyHumanMutation(request, env);
+  // Logout enforces Origin + Sec-Fetch-Site + Session + CSRF without requiring Turnstile.
+  const guard = await verifyAuthenticatedCsrf(request, env);
   if (!guard.ok) {
     return guard.response;
   }

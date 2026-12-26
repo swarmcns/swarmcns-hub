@@ -25,7 +25,7 @@ export interface OgMetadata {
   ogType: "website" | "article" | "profile";
 }
 
-const SLUG_ROUTE_RE = /^\/s\/([^/]+)\/?$/;
+const SLUG_ROUTE_RE = /^\/s\/([^/]+(?:\/[^/]+)?)\/?$/;
 const HIGHLIGHT_ROUTE_RE = /^\/h\/([^/]+)\/?$/;
 const PROFILE_ROUTE_RE = /^\/@([^/]+)\/?$/;
 const HANDLE_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
@@ -148,11 +148,11 @@ async function resolveOgMetadata(
         `SELECT id, slug, title, summary, mode, status, verification_oracle,
                 has_bounty, bounty_usd_cents
          FROM swarms
-         WHERE slug = ? COLLATE NOCASE
+         WHERE (slug = ? COLLATE NOCASE OR repo_full_name = ? COLLATE NOCASE)
            AND status NOT IN ('paused', 'quarantined', 'removed')
          LIMIT 1`,
       )
-      .bind(slug)
+      .bind(slug, slug)
       .first<SwarmOgRow>();
     if (!row) return fallback;
 

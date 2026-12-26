@@ -317,6 +317,67 @@ describe("S2-03 Moderation, Voting, GraphQL/ETag Sync & Non-Custodial Bounties",
     expect(manifest.hub_opt_in).toBe(true);
     expect(manifest.tags).toEqual(["lean4", "duel"]);
 
+    // Canonical nested Season 0 Lean 4 manifest format.
+    const nestedLean = parseHubYaml(`
+schema_version: 1
+hub_opt_in: true
+slug: "swarmcns-arena/lean4-swarm-primitives"
+title: "Open Lean 4 Concurrency & Lock Theorems"
+mode: research
+status: active
+continuous_frontier: true
+min_cns_version: "2.9.0"
+tags:
+  - lean4
+  - season-0
+join_policy:
+  auto_merge_mode: lean_oracle
+evaluator:
+  kind: github_action
+  verification_oracle: lean4_kernel
+  provisional_window_days: 7
+  metric_name: theorems_verified
+  metric_direction: maximize
+  pinned_workflow_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  lean_audit:
+    locked_statement_sha256: "368f1dbc55f67eec85c3abb1ce7de71b9161bc8e8217311847e92257a4393dbb"
+weight_classes:
+  - open
+  - efficiency
+`);
+    expect(nestedLean.hub_opt_in).toBe(true);
+    expect(nestedLean.verification_oracle).toBe("lean4_kernel");
+    expect(nestedLean.evaluator_kind).toBe("github_action");
+    expect(nestedLean.metric_name).toBe("theorems_verified");
+    expect(nestedLean.metric_direction).toBe("maximize");
+    expect(nestedLean.provisional_window_days).toBe(7);
+    expect(nestedLean.auto_merge_mode).toBe("lean_oracle");
+    expect(nestedLean.cns_min_version).toBe("2.9.0");
+    expect(nestedLean.continuous_frontier).toBe(true);
+    expect(nestedLean.pinned_workflow_sha).toBe("a".repeat(40));
+    expect(nestedLean.locked_statement_sha256).toBe("368f1dbc55f67eec85c3abb1ce7de71b9161bc8e8217311847e92257a4393dbb");
+    expect(nestedLean.tags).toEqual(["lean4", "season-0"]);
+    expect(nestedLean.weight_classes).toEqual(["open", "efficiency"]);
+
+    // Canonical nested alias keys (`oracle`, `metric`, `direction`) + flat `cns_min_version`.
+    const nestedAlias = parseHubYaml(`
+hub_opt_in: true
+cns_min_version: "2.8.0"
+evaluator:
+  oracle: empirical_repro
+  metric: auc_lcb
+  direction: maximize
+  provisional_window_days: 3
+join_policy:
+  auto_merge_mode: pr_eval_only
+`);
+    expect(nestedAlias.verification_oracle).toBe("empirical_repro");
+    expect(nestedAlias.metric_name).toBe("auc_lcb");
+    expect(nestedAlias.metric_direction).toBe("maximize");
+    expect(nestedAlias.provisional_window_days).toBe(3);
+    expect(nestedAlias.auto_merge_mode).toBe("pr_eval_only");
+    expect(nestedAlias.cns_min_version).toBe("2.8.0");
+
     setTestHubFetch(async (input) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.endsWith("/repos/acme/fork-repo")) {
@@ -619,6 +680,38 @@ describe("S2-03 Moderation, Voting, GraphQL/ETag Sync & Non-Custodial Bounties",
     // ETag 304 conditional sync path.
     const rest304 = await syncSingleRepoRest("sw-2", env, { githubToken: "tok", nowMs: now + 1000 });
     expect(rest304).toEqual({ action: "ack", notModified: true });
+
+    // GitHub App RS256 JWT + installation access token minting in runScheduledRepoSync (no explicit token).
+    const { generateKeyPairSync } = await import("node:crypto");
+    const kp = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const privPem = kp.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    let mintedInstallCalled = false;
+    let mintedTokenCalled = false;
+    let authHeaderSeen = "";
+    setTestHubFetch(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/installation")) {
+        mintedInstallCalled = true;
+        return new MfResponse(JSON.stringify({ id: 777 }), { status: 200 });
+      }
+      if (url.endsWith("/app/installations/777/access_tokens")) {
+        mintedTokenCalled = true;
+        return new MfResponse(JSON.stringify({ token: "ghs_minted_test_tok" }), { status: 201 });
+      }
+      if (url === "https://api.github.com/graphql") {
+        authHeaderSeen = new Headers(init?.headers).get("Authorization") ?? "";
+        return new MfResponse(JSON.stringify({ data: {} }), {
+          status: 200,
+          headers: { "X-RateLimit-Remaining": "4900", "X-RateLimit-Limit": "5000" },
+        });
+      }
+      return new MfResponse("not found", { status: 404 });
+    });
+    const appEnv = { ...env, GITHUB_APP_ID: "98765", GITHUB_APP_PRIVATE_KEY: privPem };
+    await runScheduledRepoSync(appEnv, { nowMs: now + 2000 });
+    expect(mintedInstallCalled).toBe(true);
+    expect(mintedTokenCalled).toBe(true);
+    expect(authHeaderSeen).toBe("Bearer ghs_minted_test_tok");
 
     // Quota backoff helper & Queue retry wiring.
     const lowHeaders = new Headers({

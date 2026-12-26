@@ -500,25 +500,40 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
     };
   }
 
-  async function seedSwarm(opts?: { id?: string; slug?: string; provisionalDays?: number; repoId?: number; pinnedSha?: string }) {
+  async function seedSwarm(opts?: {
+    id?: string;
+    slug?: string;
+    repoFullName?: string;
+    provisionalDays?: number;
+    repoId?: number;
+    pinnedSha?: string;
+    oracle?: string;
+    lockedStatementSha256?: string | null;
+    trustTier?: string;
+  }) {
     const id = opts?.id ?? "sw-ctf";
     const slug = opts?.slug ?? "swarmcns-arena/swarm-wars-ctf";
+    const repoFullName = opts?.repoFullName ?? slug;
     await db
       .prepare(
         `INSERT OR REPLACE INTO swarms (
            id, slug, repo_full_name, github_repo_id, default_branch, title, summary,
-           mode, status, verification_oracle, pinned_workflow_sha, provisional_window_days,
+           mode, status, verification_oracle, locked_statement_sha256,
+           pinned_workflow_sha, provisional_window_days, trust_tier,
            external_refs_json, created_at, updated_at
          ) VALUES (?, ?, ?, ?, 'main', 'Swarm Wars CTF', 'Deterministic bot arena',
-                   'duel', 'active', 'deterministic_sandbox', ?, ?, ?, 1, 1)`,
+                   'duel', 'active', ?, ?, ?, ?, ?, ?, 1, 1)`,
       )
       .bind(
         id,
         slug,
-        slug,
+        repoFullName,
         opts?.repoId ?? 900001,
+        opts?.oracle ?? "deterministic_sandbox",
+        opts?.lockedStatementSha256 ?? null,
         opts?.pinnedSha ?? PINNED_WF_SHA,
         opts?.provisionalDays ?? 0,
+        opts?.trustTier ?? "community",
         JSON.stringify({ stage1_workflow_path: STAGE1_WF_PATH }),
       )
       .run();
@@ -604,11 +619,22 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
 
   beforeEach(async () => {
     mock = defaultMockState();
+    await db.exec("PRAGMA foreign_keys = OFF;");
+    await db.exec("DROP TRIGGER IF EXISTS trg_cred_ledger_no_delete;");
+    await db.prepare("DELETE FROM broadcast_queue").run();
+    await db.prepare("DELETE FROM notable_results").run();
+    await db.prepare("DELETE FROM cred_ledger").run();
     await db.prepare("DELETE FROM submissions").run();
     await db.prepare("DELETE FROM webhook_deliveries").run();
     await db.prepare("DELETE FROM sessions").run();
     await db.prepare("DELETE FROM users").run();
     await db.prepare("DELETE FROM swarms").run();
+    await db
+      .prepare(
+        "CREATE TRIGGER IF NOT EXISTS trg_cred_ledger_no_delete BEFORE DELETE ON cred_ledger BEGIN SELECT RAISE(ABORT, 'cred_ledger is append-only; use a revokes_entry_id compensating entry'); END;",
+      )
+      .run();
+    await db.exec("PRAGMA foreign_keys = ON;");
     await seedSwarm();
   });
 
@@ -658,6 +684,257 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
     expect(conflictRes.status).toBe(409);
     const conflictBody = (await conflictRes.json()) as { error: string };
     expect(conflictBody.error).toBe("attestation_conflict");
+  });
+
+  it("rejects tampered proofs, enforces lean4_kernel + empirical_repro oracles, matches owner/repo slugs, and settles 0-day verified cred", async () => {
+    // 1. base_policy_weakening_detected -> 422 proof_tampered
+    const weakRes = await postAttestation(
+      makeEnvelope({
+        proof: {
+          verdict: "pass_verified",
+          passed: true,
+          blast_radius_lines: 10,
+          cross_model_distinct: true,
+          writer_model_family: "gemini",
+          auditor_model_family: "claude",
+          signed_commits_verified: true,
+          base_policy_weakening_detected: true,
+          acceptance_tampered: false,
+        },
+      }),
+      signJwt(makeOidcClaims({ jti: "jti-weak-1" })),
+    );
+    expect(weakRes.status).toBe(422);
+    expect(((await weakRes.json()) as { error: string }).error).toBe("proof_tampered");
+
+    // 2. acceptance_tampered -> 422 proof_tampered
+    const tampRes = await postAttestation(
+      makeEnvelope({
+        proof: {
+          verdict: "pass_verified",
+          passed: true,
+          blast_radius_lines: 10,
+          cross_model_distinct: true,
+          writer_model_family: "gemini",
+          auditor_model_family: "claude",
+          signed_commits_verified: true,
+          base_policy_weakening_detected: false,
+          acceptance_tampered: true,
+        },
+      }),
+      signJwt(makeOidcClaims({ jti: "jti-tamp-1" })),
+    );
+    expect(tampRes.status).toBe(422);
+    expect(((await tampRes.json()) as { error: string }).error).toBe("proof_tampered");
+
+    // 3. lean4_kernel rejects sorryAx, Lean.ofReduceBool, lean4checker_ok:false, and wrong locked_statement_sha256
+    const lockedSha = "368f1dbc55f67eec85c3abb1ce7de71b9161bc8e8217311847e92257a4393dbb";
+    await seedSwarm({
+      id: "sw-lean-oracle",
+      slug: "swarmcns-arena-lean-oracle",
+      repoFullName: "swarmcns-arena/swarm-wars-ctf",
+      repoId: 900001,
+      oracle: "lean4_kernel",
+      lockedStatementSha256: lockedSha,
+      provisionalDays: 0,
+      trustTier: "official",
+    });
+
+    const badLeanAuditCases: Array<{ label: string; audit: Record<string, unknown>; expectedErr: string }> = [
+      {
+        label: "sorryAx",
+        audit: {
+          verify_harness_defeq_ok: true,
+          lean4checker_ok: true,
+          metaprog_clean: true,
+          non_vacuity_linked: true,
+          locked_statement_sha256: lockedSha,
+          axioms: ["propext", "sorryAx"],
+        },
+        expectedErr: "forbidden_axiom_sorry",
+      },
+      {
+        label: "native_decide",
+        audit: {
+          verify_harness_defeq_ok: true,
+          lean4checker_ok: true,
+          metaprog_clean: true,
+          non_vacuity_linked: true,
+          locked_statement_sha256: lockedSha,
+          axioms: ["Lean.ofReduceBool"],
+        },
+        expectedErr: "forbidden_axiom_native_decide",
+      },
+      {
+        label: "lean4checker_false",
+        audit: {
+          verify_harness_defeq_ok: true,
+          lean4checker_ok: false,
+          metaprog_clean: true,
+          non_vacuity_linked: true,
+          locked_statement_sha256: lockedSha,
+          axioms: ["propext"],
+        },
+        expectedErr: "lean4checker_failed",
+      },
+      {
+        label: "wrong_locked_sha",
+        audit: {
+          verify_harness_defeq_ok: true,
+          lean4checker_ok: true,
+          metaprog_clean: true,
+          non_vacuity_linked: true,
+          locked_statement_sha256: "f".repeat(64),
+          axioms: ["propext"],
+        },
+        expectedErr: "locked_statement_sha_mismatch",
+      },
+    ];
+
+    let idx = 0;
+    for (const tc of badLeanAuditCases) {
+      idx += 1;
+      const res = await postAttestation(
+        makeEnvelope({
+          swarm_slug: "swarmcns-arena-lean-oracle",
+          eval: {
+            verification_oracle: "lean4_kernel",
+            metric_value: 1,
+            lean_audit: tc.audit,
+          },
+        }),
+        signJwt(makeOidcClaims({ jti: `jti-bad-lean-${idx}` })),
+      );
+      expect(res.status, tc.label).toBe(422);
+      expect(((await res.json()) as { error: string }).error, tc.label).toBe(tc.expectedErr);
+    }
+
+    // 4. Valid lean4_kernel submission succeeds, settles Cred, and records notable_result.
+    const goodLean = await postAttestation(
+      makeEnvelope({
+        swarm_slug: "swarmcns-arena-lean-oracle",
+        eval: {
+          verification_oracle: "lean4_kernel",
+          metric_value: 1,
+          lean_audit: {
+            verify_harness_defeq_ok: true,
+            lean4checker_ok: true,
+            metaprog_clean: true,
+            non_vacuity_linked: true,
+            locked_statement_sha256: lockedSha,
+            axioms: ["propext", "Classical.choice", "Quot.sound"],
+          },
+        },
+      }),
+      signJwt(makeOidcClaims({ jti: "jti-good-lean-1" })),
+    );
+    expect(goodLean.status).toBe(201);
+    const goodLeanBody = (await goodLean.json()) as {
+      status: string;
+      cred_awarded: number;
+      submission_id: string;
+    };
+    expect(goodLeanBody.status).toBe("verified");
+    expect(goodLeanBody.cred_awarded).toBeGreaterThan(0);
+
+    const notableRow = await db
+      .prepare("SELECT kind FROM notable_results WHERE submission_id = ?")
+      .bind(goodLeanBody.submission_id)
+      .all<{ kind: string }>();
+    expect(notableRow.results.some((r) => r.kind === "proof_cracked")).toBe(true);
+
+    // 5. Slug format mismatch: registered as owner-repo, attested with swarm_slug: owner/repo
+    await db.prepare("DELETE FROM swarms WHERE id = 'sw-ctf'").run();
+    await seedSwarm({
+      id: "sw-hyphen",
+      slug: "acme-widget-bench",
+      repoFullName: "acme/widget-bench",
+      repoId: 900055,
+      provisionalDays: 0,
+      trustTier: "official",
+    });
+    const slugRes = await postAttestation(
+      makeEnvelope({
+        swarm_slug: "acme/widget-bench",
+        repo_full_name: "acme/widget-bench",
+        github_repo_id: 900055,
+      }),
+      signJwt(
+        makeOidcClaims({
+          jti: "jti-slug-match-1",
+          repository: "acme/widget-bench",
+          repository_owner: "acme",
+          repository_id: 900055,
+        }),
+      ),
+    );
+    expect(slugRes.status).toBe(201);
+
+    // 5b. Live status route works for both /:slug/status and /:owner/:repo/status
+    const stSlug = await mf.dispatchFetch(`${HUB_ORIGIN}/api/v1/swarms/acme-widget-bench/status`);
+    expect(stSlug.status).toBe(200);
+    const stRepo = await mf.dispatchFetch(`${HUB_ORIGIN}/api/v1/swarms/acme/widget-bench/status`);
+    expect(stRepo.status).toBe(200);
+    const stRepoJson = (await stRepo.json()) as { ok: boolean; status: string; slug: string };
+    expect(stRepoJson.ok).toBe(true);
+    expect(stRepoJson.status).toBe("active");
+    expect(stRepoJson.slug).toBe("acme-widget-bench");
+
+    // 6. empirical_repro enforces 3/user/swarm/24h rate cap (422)
+    await seedSwarm({
+      id: "sw-emp",
+      slug: "swarmcns-arena-emp",
+      repoFullName: "swarmcns-arena/emp",
+      repoId: 900077,
+      oracle: "empirical_repro",
+    });
+    await db
+      .prepare(
+        `INSERT INTO users (id, github_id, handle, account_state, eligibility_tier, created_at, updated_at)
+         VALUES ('u-emp', 42001, 'ShadowHero', 'active', 'ranked_eligible', 1, 1)
+         ON CONFLICT(github_id) DO NOTHING`,
+      )
+      .run();
+    const empUser = await db
+      .prepare("SELECT id FROM users WHERE github_id = 42001")
+      .first<{ id: string }>();
+    const now = Date.now();
+    for (let i = 0; i < 3; i += 1) {
+      await db
+        .prepare(
+          `INSERT INTO submissions (
+             id, swarm_id, user_id, repo_full_name, github_repo_id, pr_number,
+             commit_sha, job_workflow_sha, runner_environment, run_id, run_attempt,
+             eval_trust, verification_oracle, verdict, passed, status, attested_at
+           ) VALUES (?, 'sw-emp', ?, 'swarmcns-arena/emp', 900077, ?, ?, ?, 'github-hosted', ?, 1,
+                     'ci_oidc_verified', 'empirical_repro', 'pass_verified', 1, 'verified', ?)`,
+        )
+        .bind(`sub-emp-${i}`, empUser!.id, 10 + i, `${i}`.repeat(40), PINNED_WF_SHA, 8000 + i, now)
+        .run();
+    }
+    const empCapRes = await postAttestation(
+      makeEnvelope({
+        swarm_slug: "swarmcns-arena-emp",
+        repo_full_name: "swarmcns-arena/emp",
+        github_repo_id: 900077,
+        workflow_run_id: 7002,
+        triggering_run_id: 7001,
+        eval: {
+          verification_oracle: "empirical_repro",
+          metric_value: 0.91,
+        },
+      }),
+      signJwt(
+        makeOidcClaims({
+          jti: "jti-emp-cap-1",
+          repository: "swarmcns-arena/emp",
+          repository_id: 900077,
+          run_id: 7002,
+        }),
+      ),
+    );
+    expect(empCapRes.status).toBe(422);
+    expect(((await empCapRes.json()) as { error: string }).error).toBe("empirical_rate_cap_exceeded");
   });
 
   it("sets provisional status when swarm has provisional_window_days > 0", async () => {
@@ -844,7 +1121,7 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
     expect(me.user.github_id).toBe(42001);
     expect(me.csrf_token.length).toBeGreaterThanOrEqual(32);
 
-    // 4. Logout fails closed without Origin / Sec-Fetch-Site / CSRF / Turnstile
+    // 4. Logout enforces Origin + Sec-Fetch-Site + Session + CSRF WITHOUT requiring Turnstile.
     const badOrigin = await mf.dispatchFetch(`${HUB_ORIGIN}/auth/logout`, {
       method: "POST",
       headers: {
@@ -852,7 +1129,6 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
         "Sec-Fetch-Site": "same-origin",
         Cookie: `__Host-cns_hub_sid=${sid}`,
         "X-Hub-CSRF": me.csrf_token,
-        "X-Turnstile-Token": "ok",
       },
     });
     expect(badOrigin.status).toBe(403);
@@ -864,25 +1140,12 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
         "Sec-Fetch-Site": "same-origin",
         Cookie: `__Host-cns_hub_sid=${sid}`,
         "X-Hub-CSRF": "wrong",
-        "X-Turnstile-Token": "ok",
       },
     });
     expect(badCsrf.status).toBe(403);
 
+    // Succeeds even when Turnstile fails or token is omitted.
     mock.turnstileSuccess = false;
-    const badTs = await mf.dispatchFetch(`${HUB_ORIGIN}/auth/logout`, {
-      method: "POST",
-      headers: {
-        Origin: HUB_ORIGIN,
-        "Sec-Fetch-Site": "same-origin",
-        Cookie: `__Host-cns_hub_sid=${sid}`,
-        "X-Hub-CSRF": me.csrf_token,
-        "X-Turnstile-Token": "bad",
-      },
-    });
-    expect(badTs.status).toBe(403);
-
-    mock.turnstileSuccess = true;
     const goodLogout = await mf.dispatchFetch(`${HUB_ORIGIN}/auth/logout`, {
       method: "POST",
       headers: {
@@ -890,10 +1153,10 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
         "Sec-Fetch-Site": "same-origin",
         Cookie: `__Host-cns_hub_sid=${sid}`,
         "X-Hub-CSRF": me.csrf_token,
-        "X-Turnstile-Token": "ok",
       },
     });
     expect(goodLogout.status).toBe(200);
+    mock.turnstileSuccess = true;
 
     const afterLogout = await mf.dispatchFetch(`${HUB_ORIGIN}/auth/me`, {
       headers: { Cookie: `__Host-cns_hub_sid=${sid}` },
@@ -981,11 +1244,11 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
       });
       expect(withKey.status).toBe(200);
 
-      // Allowed with Cf-Access-Jwt-Assertion
-      const withAccess = await stagingMf.dispatchFetch(`${HUB_ORIGIN}/api/v1/runtime-status`, {
+      // Unverified Cf-Access-Jwt-Assertion MUST be rejected (bypass removed!)
+      const spoofedAccess = await stagingMf.dispatchFetch(`${HUB_ORIGIN}/api/v1/runtime-status`, {
         headers: { "Cf-Access-Jwt-Assertion": "hdr.pay.sig" },
       });
-      expect(withAccess.status).toBe(200);
+      expect(spoofedAccess.status).toBe(403);
 
       // Private repo from disallowed org rejected even in staging
       const disallowedOrg = await stagingMf.dispatchFetch(`${HUB_ORIGIN}/api/v1/attestations`, {

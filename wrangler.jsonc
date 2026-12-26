@@ -84,6 +84,7 @@
     // Isolated Wave 3.5 Private Sim Lab staging environment.
     "staging": {
       "name": "swarmcns-hub-staging",
+      "workers_dev": false,
       "d1_databases": [
         {
           "binding": "DB",

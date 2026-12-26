@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { HubQueueMessage } from "../types";
+import { enqueueBroadcastForNotableResult } from "./broadcasts";
 import { CRED_GUARDRAILS, lookupParCostUsdMicros } from "./cred";
 
 export type NotableKind =
@@ -15,6 +16,7 @@ export type NotableKind =
 export interface NotableEnv {
   DB: D1Database;
   HUB_SYNC_QUEUE: Queue<HubQueueMessage>;
+  HUB_ORIGIN?: string;
 }
 
 export interface DetectNotableOptions {
@@ -330,6 +332,25 @@ export async function detectAndRecordNotableResults(
           enqueued_at: nowMs,
         });
         enqueuedOg = true;
+      }
+
+      // Auto-enqueue eligible verified highlights into broadcast_queue (enforces tier, rate cap & pause flags).
+      try {
+        await enqueueBroadcastForNotableResult(
+          { DB: env.DB, HUB_ORIGIN: env.HUB_ORIGIN ?? "https://hub.swarmcns.ai" },
+          id,
+          { nowMs },
+        );
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            level: "error",
+            event: "notable_broadcast_enqueue_failed",
+            notable_result_id: id,
+            error: err instanceof Error ? err.message : "unknown_error",
+          }),
+        );
       }
 
       recorded.push({
