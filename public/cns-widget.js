@@ -804,10 +804,11 @@
       }));
 
       var denom = total > 0 ? total : Math.max(1, done + inProg + ready + blocked);
+      // Ready (unclaimed) cards remain represented by the subtle unfilled track so
+      // 0% done reads visually as an empty bar rather than 100% filled.
       var segs = [
         { color: "#10b981", val: done },
         { color: "#3b82f6", val: inProg },
-        { color: "#E2553F", val: ready },
         { color: "#ef4444", val: blocked }
       ];
       var cursor = 0;
