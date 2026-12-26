@@ -1,0 +1,1218 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import type { Env, VerifiedOidcClaims } from "../types";
+import { jsonWithHeaders, upsertOrClaimGitHubUser } from "../lib/auth";
+import {
+  base64Decode,
+  base64UrlEncode,
+  decodeUtf8Strict,
+  encodeUtf8,
+  sha256Hex,
+  toArrayBuffer,
+} from "../lib/crypto";
+import { hubFetch, readResponseJsonBounded } from "../lib/hubFetch";
+import {
+  AttestationError,
+  readBoundedAttestationBody,
+  verifyGitHubOidcJwt,
+} from "../lib/oidc";
+
+const GITHUB_API_BASE = "https://api.github.com";
+const WEBHOOK_DELIVERY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const HEX40_RE = /^[0-9a-f]{40}$/i;
+const HEX64_RE = /^[0-9a-f]{64}$/i;
+const MAX_PR_FILES_PAGES = 3;
+
+const DEFAULT_PROTECTED_PREFIXES = [
+  ".github/",
+  "cns/",
+  "eos/",
+  "evaluator/",
+  "holdout/",
+  "par_bots/",
+] as const;
+
+const VALID_WEIGHT_CLASSES = new Set([
+  "open",
+  "efficiency",
+  "local_open_weight",
+  "bot_bracket",
+]);
+const VALID_ORACLES = new Set([
+  "lean4_kernel",
+  "deterministic_sandbox",
+  "empirical_repro",
+  "oss_catalyst",
+]);
+const VALID_TELEMETRY_TRUST = new Set([
+  "runner_metered",
+  "no_net_sandbox_attested",
+  "self_reported_local",
+  "none",
+]);
+
+interface SwarmLookupRow {
+  id: string;
+  slug: string;
+  repo_full_name: string | null;
+  github_repo_id: number | null;
+  default_branch: string;
+  status: string;
+  verification_oracle: string;
+  pinned_workflow_sha: string | null;
+  provisional_window_days: number;
+  external_refs_json: string;
+}
+
+interface ExistingSubmissionRow {
+  id: string;
+  status: string;
+  proof_sha256: string | null;
+  verdict: string;
+  passed: number;
+  primary_metric_value: number | null;
+}
+
+interface AttestationEnvelope {
+  schema_version: 1;
+  swarm_slug: string;
+  repo_full_name: string;
+  github_repo_id: number;
+  default_branch: string;
+  pr_number: number;
+  head_sha: string;
+  workflow_run_id: number;
+  run_attempt: number;
+  triggering_run_id: number;
+  triggering_workflow_path: string;
+  runner_environment: string;
+  proof: {
+    verdict: string;
+    passed: boolean;
+    blast_radius_lines: number;
+    cross_model_distinct: boolean;
+    writer_model_family: string | null;
+    auditor_model_family: string | null;
+    signed_commits_verified: boolean;
+    base_policy_weakening_detected: boolean;
+    acceptance_tampered: boolean;
+  };
+  eval: {
+    verification_oracle: string | null;
+    primary_metric_value: number | null;
+    verified_cost_usd_micros: number | null;
+    wall_clock_s: number | null;
+    telemetry_trust: string;
+    weight_class: string;
+    lean_audit_json: string | null;
+    replay_r2_key: string | null;
+  } | null;
+  rig_json: string;
+  weight_class: string;
+}
+
+interface GitHubRunResponse {
+  id?: number;
+  status?: string;
+  conclusion?: string | null;
+  event?: string;
+  head_branch?: string;
+  head_sha?: string;
+  path?: string;
+  runner_environment?: string;
+}
+
+interface GitHubPrResponse {
+  number?: number;
+  state?: string;
+  base?: { ref?: string };
+  head?: { sha?: string };
+  user?: {
+    id?: number;
+    login?: string;
+    avatar_url?: string | null;
+  };
+}
+
+interface GitHubPrFileEntry {
+  filename?: string;
+  previous_filename?: string;
+}
+
+interface GitHubAttestationsResponse {
+  attestations?: Array<{
+    bundle?: {
+      dsseEnvelope?: {
+        payloadType?: string;
+        payload?: string;
+      };
+    };
+  }>;
+}
+
+function getAllowedPrivateOrgs(raw: string | undefined): Set<string> {
+  const out = new Set<string>();
+  if (!raw) return out;
+  for (const item of raw.split(",")) {
+    const cleaned = item.trim().toLowerCase();
+    if (cleaned.length > 0) {
+      out.add(cleaned);
+    }
+  }
+  return out;
+}
+
+function enforceRepoVisibilityPolicy(claims: VerifiedOidcClaims, env: Env): void {
+  if (claims.repository_visibility === "public") {
+    return;
+  }
+  const allowPrivate =
+    env.HUB_ENV === "staging" && env.HUB_ALLOW_PRIVATE_REPOS === "true";
+  if (allowPrivate) {
+    const allowedOrgs = getAllowedPrivateOrgs(env.HUB_ALLOWED_ORGS);
+    if (allowedOrgs.has(claims.repository_owner.toLowerCase())) {
+      return;
+    }
+  }
+  throw new AttestationError(
+    403,
+    "private_repo_forbidden",
+    "Private or internal repositories are not allowed for attestations in this environment",
+  );
+}
+
+function isSafeRepoPath(rawPath: string): string {
+  const normalized = rawPath.replace(/\\/g, "/").trim();
+  if (
+    normalized.length === 0 ||
+    normalized.startsWith("/") ||
+    /[\x00-\x1f\x7f]/.test(normalized)
+  ) {
+    throw new AttestationError(403, "protected_path_modified", `Invalid PR path: ${rawPath}`);
+  }
+  for (const seg of normalized.split("/")) {
+    if (seg === "..") {
+      throw new AttestationError(403, "protected_path_modified", `Path traversal in PR: ${rawPath}`);
+    }
+  }
+  return normalized.replace(/^\.\//, "");
+}
+
+function isProtectedPath(relPath: string): boolean {
+  const lower = relPath.toLowerCase();
+  for (const prefix of DEFAULT_PROTECTED_PREFIXES) {
+    if (lower.startsWith(prefix) || lower === prefix.slice(0, -1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parsePositiveIntStrict(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new AttestationError(400, "invalid_envelope", `Expected positive integer for ${field}`);
+  }
+  return value;
+}
+
+function parseNonEmptyStr(value: unknown, field: string, maxLen: number): string {
+  if (typeof value !== "string") {
+    throw new AttestationError(400, "invalid_envelope", `Missing string field ${field}`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > maxLen) {
+    throw new AttestationError(400, "invalid_envelope", `Invalid string field ${field}`);
+  }
+  return trimmed;
+}
+
+function parseEnvelope(rawBytes: Uint8Array): AttestationEnvelope {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(decodeUtf8Strict(rawBytes));
+  } catch {
+    throw new AttestationError(400, "invalid_json", "Attestation body must be valid UTF-8 JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new AttestationError(400, "invalid_envelope", "Attestation body must be a JSON object");
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.schema_version !== 1) {
+    throw new AttestationError(400, "invalid_envelope", "Unsupported schema_version (expected 1)");
+  }
+
+  const swarmSlug = parseNonEmptyStr(obj.swarm_slug, "swarm_slug", 200);
+  const repoFullName = parseNonEmptyStr(obj.repo_full_name, "repo_full_name", 200);
+  const githubRepoId = parsePositiveIntStrict(obj.github_repo_id, "github_repo_id");
+  const defaultBranch = parseNonEmptyStr(obj.default_branch, "default_branch", 128);
+  const prNumber = parsePositiveIntStrict(obj.pr_number, "pr_number");
+  const headSha = parseNonEmptyStr(obj.head_sha, "head_sha", 64).toLowerCase();
+  if (!HEX40_RE.test(headSha)) {
+    throw new AttestationError(400, "invalid_envelope", "head_sha must be a 40-char hex SHA");
+  }
+  const workflowRunId = parsePositiveIntStrict(obj.workflow_run_id, "workflow_run_id");
+  const runAttempt = parsePositiveIntStrict(obj.run_attempt, "run_attempt");
+  const triggeringRunId = parsePositiveIntStrict(obj.triggering_run_id, "triggering_run_id");
+  if (workflowRunId === triggeringRunId) {
+    throw new AttestationError(
+      400,
+      "run_id_matches_triggering",
+      "Stage 2 workflow_run_id must differ from Stage 1 triggering_run_id",
+    );
+  }
+  const triggeringWorkflowPath = parseNonEmptyStr(
+    obj.triggering_workflow_path,
+    "triggering_workflow_path",
+    200,
+  );
+  if (!triggeringWorkflowPath.startsWith(".github/workflows/")) {
+    throw new AttestationError(
+      400,
+      "invalid_envelope",
+      "triggering_workflow_path must reside under .github/workflows/",
+    );
+  }
+  const runnerEnvironment =
+    typeof obj.runner_environment === "string"
+      ? obj.runner_environment.trim().toLowerCase().slice(0, 48)
+      : "github-hosted";
+
+  if (!obj.proof || typeof obj.proof !== "object" || Array.isArray(obj.proof)) {
+    throw new AttestationError(400, "invalid_envelope", "Missing proof object");
+  }
+  const proofObj = obj.proof as Record<string, unknown>;
+  const verdict = parseNonEmptyStr(proofObj.verdict, "proof.verdict", 80);
+  const passed = proofObj.passed === true;
+  const blastRadiusLines =
+    typeof proofObj.blast_radius_lines === "number" &&
+    Number.isSafeInteger(proofObj.blast_radius_lines) &&
+    proofObj.blast_radius_lines >= 0
+      ? proofObj.blast_radius_lines
+      : 0;
+  const writerFamily =
+    typeof proofObj.writer_model_family === "string" &&
+    proofObj.writer_model_family.trim().length > 0
+      ? proofObj.writer_model_family.trim().slice(0, 64)
+      : null;
+  const auditorFamily =
+    typeof proofObj.auditor_model_family === "string" &&
+    proofObj.auditor_model_family.trim().length > 0
+      ? proofObj.auditor_model_family.trim().slice(0, 64)
+      : null;
+
+  let evalOut: AttestationEnvelope["eval"] = null;
+  if (obj.eval !== null && obj.eval !== undefined) {
+    if (typeof obj.eval !== "object" || Array.isArray(obj.eval)) {
+      throw new AttestationError(400, "invalid_envelope", "Invalid eval object");
+    }
+    const evalObj = obj.eval as Record<string, unknown>;
+    const rawOracle =
+      typeof evalObj.verification_oracle === "string"
+        ? evalObj.verification_oracle.trim()
+        : null;
+    const verificationOracle =
+      rawOracle !== null && VALID_ORACLES.has(rawOracle) ? rawOracle : null;
+    const rawMetric = evalObj.metric_value ?? evalObj.primary_metric_value;
+    const primaryMetricValue =
+      typeof rawMetric === "number" && Number.isFinite(rawMetric) ? rawMetric : null;
+    const rawCost = evalObj.verified_cost_usd_micros;
+    const verifiedCostUsdMicros =
+      typeof rawCost === "number" && Number.isSafeInteger(rawCost) && rawCost >= 0
+        ? rawCost
+        : null;
+    const rawWall = evalObj.wall_clock_s;
+    const wallClockS =
+      typeof rawWall === "number" && Number.isFinite(rawWall) && rawWall >= 0
+        ? rawWall
+        : null;
+    const rawTel =
+      typeof evalObj.telemetry_trust === "string" ? evalObj.telemetry_trust.trim() : "none";
+    const telemetryTrust = VALID_TELEMETRY_TRUST.has(rawTel) ? rawTel : "none";
+    const rawWc =
+      typeof evalObj.weight_class === "string" ? evalObj.weight_class.trim() : "open";
+    const weightClass = VALID_WEIGHT_CLASSES.has(rawWc) ? rawWc : "open";
+    const leanAuditJson =
+      evalObj.lean_audit && typeof evalObj.lean_audit === "object"
+        ? JSON.stringify(evalObj.lean_audit).slice(0, 8192)
+        : null;
+    evalOut = {
+      verification_oracle: verificationOracle,
+      primary_metric_value: primaryMetricValue,
+      verified_cost_usd_micros: verifiedCostUsdMicros,
+      wall_clock_s: wallClockS,
+      telemetry_trust: telemetryTrust,
+      weight_class: weightClass,
+      lean_audit_json: leanAuditJson,
+      replay_r2_key: null,
+    };
+  }
+
+  const subMeta =
+    obj.submission_meta && typeof obj.submission_meta === "object" && !Array.isArray(obj.submission_meta)
+      ? (obj.submission_meta as Record<string, unknown>)
+      : null;
+  const metaWc =
+    subMeta && typeof subMeta.weight_class === "string" ? subMeta.weight_class.trim() : "";
+  const weightClass = VALID_WEIGHT_CLASSES.has(metaWc)
+    ? metaWc
+    : evalOut?.weight_class ?? "open";
+
+  const rigJson =
+    obj.rig_json && typeof obj.rig_json === "object" && !Array.isArray(obj.rig_json)
+      ? JSON.stringify(obj.rig_json).slice(0, 2048)
+      : "{}";
+
+  return {
+    schema_version: 1,
+    swarm_slug: swarmSlug,
+    repo_full_name: repoFullName,
+    github_repo_id: githubRepoId,
+    default_branch: defaultBranch,
+    pr_number: prNumber,
+    head_sha: headSha,
+    workflow_run_id: workflowRunId,
+    run_attempt: runAttempt,
+    triggering_run_id: triggeringRunId,
+    triggering_workflow_path: triggeringWorkflowPath,
+    runner_environment: runnerEnvironment,
+    proof: {
+      verdict,
+      passed,
+      blast_radius_lines: blastRadiusLines,
+      cross_model_distinct: proofObj.cross_model_distinct === true,
+      writer_model_family: writerFamily,
+      auditor_model_family: auditorFamily,
+      signed_commits_verified: proofObj.signed_commits_verified === true,
+      base_policy_weakening_detected: proofObj.base_policy_weakening_detected === true,
+      acceptance_tampered: proofObj.acceptance_tampered === true,
+    },
+    eval: evalOut,
+    rig_json: rigJson,
+    weight_class: weightClass,
+  };
+}
+
+function pemToPkcs8Bytes(pem: string): Uint8Array {
+  const cleaned = pem
+    .replace(/-----BEGIN [A-Z ]+-----/g, "")
+    .replace(/-----END [A-Z ]+-----/g, "")
+    .replace(/\s+/g, "");
+  return base64Decode(cleaned);
+}
+
+async function resolveGitHubReaderHeaders(
+  repoFullName: string,
+  env: Env,
+  nowMs: number,
+): Promise<Headers> {
+  const headers = new Headers({
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+  });
+
+  const appId = env.GITHUB_APP_ID?.trim() ?? "";
+  const privateKeyPem = env.GITHUB_APP_PRIVATE_KEY?.trim() ?? "";
+
+  if (appId.length === 0 || privateKeyPem.length === 0) {
+    if (env.HUB_ENV === "test") {
+      return headers;
+    }
+    throw new AttestationError(
+      503,
+      "github_reader_unconfigured",
+      "GitHub App reader credentials are not configured",
+    );
+  }
+
+  // Mint short-lived RS256 GitHub App JWT and exchange for installation token.
+  const nowSec = Math.floor(nowMs / 1000);
+  const jwtHeader = base64UrlEncode(encodeUtf8(JSON.stringify({ alg: "RS256", typ: "JWT" })));
+  const jwtPayload = base64UrlEncode(
+    encodeUtf8(JSON.stringify({ iat: nowSec - 60, exp: nowSec + 540, iss: appId })),
+  );
+  const signingInput = `${jwtHeader}.${jwtPayload}`;
+
+  const key = await crypto.subtle.importKey(
+    "pkcs8",
+    toArrayBuffer(pemToPkcs8Bytes(privateKeyPem)),
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign(
+    "RSASSA-PKCS1-v1_5",
+    key,
+    toArrayBuffer(encodeUtf8(signingInput)),
+  );
+  const appJwt = `${signingInput}.${base64UrlEncode(new Uint8Array(sig))}`;
+
+  const installRes = await hubFetch(
+    `${GITHUB_API_BASE}/repos/${repoFullName}/installation`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${appJwt}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    },
+    env,
+    { maxBytes: 64 * 1024 },
+  );
+  if (!installRes.ok) {
+    throw new AttestationError(502, "github_app_install_error", "Failed to locate GitHub App installation");
+  }
+  const installData = await readResponseJsonBounded<{ id?: number }>(installRes, 64 * 1024);
+  if (typeof installData.id !== "number" || !Number.isSafeInteger(installData.id)) {
+    throw new AttestationError(502, "github_app_install_error", "Invalid GitHub App installation id");
+  }
+
+  const tokRes = await hubFetch(
+    `${GITHUB_API_BASE}/app/installations/${installData.id}/access_tokens`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${appJwt}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    },
+    env,
+    { maxBytes: 64 * 1024 },
+  );
+  if (!tokRes.ok) {
+    throw new AttestationError(502, "github_app_token_error", "Failed to mint GitHub App token");
+  }
+  const tokData = await readResponseJsonBounded<{ token?: string }>(tokRes, 64 * 1024);
+  if (typeof tokData.token !== "string" || tokData.token.trim().length === 0) {
+    throw new AttestationError(502, "github_app_token_error", "Missing GitHub App installation token");
+  }
+
+  headers.set("Authorization", `Bearer ${tokData.token.trim()}`);
+  return headers;
+}
+
+async function fetchGitHubJson<T>(
+  url: string,
+  headers: Headers,
+  env: Env,
+  errorCode: string,
+  maxBytes: number = 512 * 1024,
+): Promise<{ status: number; data: T; headers: Headers }> {
+  let res: Response;
+  try {
+    res = await hubFetch(url, { method: "GET", headers }, env, { maxBytes });
+  } catch {
+    throw new AttestationError(502, errorCode, "GitHub API cross-check request failed");
+  }
+  if (!res.ok) {
+    throw new AttestationError(
+      res.status === 404 ? 403 : 502,
+      errorCode,
+      `GitHub API returned HTTP ${res.status}`,
+    );
+  }
+  let data: T;
+  try {
+    data = await readResponseJsonBounded<T>(res, maxBytes);
+  } catch {
+    throw new AttestationError(502, errorCode, "Invalid JSON from GitHub API");
+  }
+  return { status: res.status, data, headers: res.headers };
+}
+
+function getExpectedStage1WorkflowPath(externalRefsJson: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(externalRefsJson);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const val = (parsed as Record<string, unknown>).stage1_workflow_path;
+      if (typeof val === "string" && val.trim().startsWith(".github/workflows/")) {
+        return val.trim();
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function parseLinkNext(linkHeader: string | null): string | null {
+  if (!linkHeader) return null;
+  for (const segment of linkHeader.split(",")) {
+    const match = /^\s*<([^>]+)>\s*;\s*rel=["']?next["']?\s*$/i.exec(segment);
+    if (match && match[1]) {
+      return match[1];
+    }
+  }
+  return null;
+}
+
+/**
+ * Verify a DSSE in-toto provenance bundle returned by GitHub Artifact Attestations API
+ * (`GET /repos/{owner}/{repo}/attestations/sha256:{digest}`).
+ */
+function verifyDsseProvenanceBundle(
+  resp: GitHubAttestationsResponse,
+  expected: {
+    bodySha256: string;
+    oidcRunId: number;
+    headSha: string;
+    jobWorkflowSha: string;
+  },
+): void {
+  const list = resp.attestations;
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new AttestationError(
+      403,
+      "attestation_bundle_missing",
+      "No GitHub Artifact Attestation bundle found for payload SHA-256",
+    );
+  }
+
+  for (const entry of list) {
+    const dsse = entry?.bundle?.dsseEnvelope;
+    if (!dsse || typeof dsse.payload !== "string" || dsse.payload.length === 0) {
+      continue;
+    }
+
+    let statement: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(decodeUtf8Strict(base64Decode(dsse.payload)));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        continue;
+      }
+      statement = parsed as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    // 1. Confirm subject digest matches exact SHA-256 of POST body.
+    const subjects = Array.isArray(statement.subject) ? statement.subject : [];
+    const subjectMatched = subjects.some((sub) => {
+      if (!sub || typeof sub !== "object") return false;
+      const digest = (sub as { digest?: { sha256?: unknown } }).digest;
+      return (
+        typeof digest?.sha256 === "string" &&
+        HEX64_RE.test(digest.sha256) &&
+        digest.sha256.toLowerCase() === expected.bodySha256.toLowerCase()
+      );
+    });
+    if (!subjectMatched) {
+      continue;
+    }
+
+    const predicate =
+      statement.predicate && typeof statement.predicate === "object"
+        ? (statement.predicate as Record<string, unknown>)
+        : {};
+    const buildDef =
+      predicate.buildDefinition && typeof predicate.buildDefinition === "object"
+        ? (predicate.buildDefinition as Record<string, unknown>)
+        : {};
+    const internalParams =
+      buildDef.internalParameters && typeof buildDef.internalParameters === "object"
+        ? (buildDef.internalParameters as Record<string, unknown>)
+        : {};
+    const ghInternal =
+      internalParams.github && typeof internalParams.github === "object"
+        ? (internalParams.github as Record<string, unknown>)
+        : {};
+    const runDetails =
+      predicate.runDetails && typeof predicate.runDetails === "object"
+        ? (predicate.runDetails as Record<string, unknown>)
+        : {};
+    const metadata =
+      runDetails.metadata && typeof runDetails.metadata === "object"
+        ? (runDetails.metadata as Record<string, unknown>)
+        : {};
+    const builder =
+      runDetails.builder && typeof runDetails.builder === "object"
+        ? (runDetails.builder as Record<string, unknown>)
+        : {};
+    const resolvedDeps = Array.isArray(buildDef.resolvedDependencies)
+      ? buildDef.resolvedDependencies
+      : [];
+
+    // 2. Match Stage 2 run_id.
+    let bundleRunId: number | null = null;
+    const rawInternalRunId = ghInternal.run_id;
+    if (typeof rawInternalRunId === "number" && Number.isSafeInteger(rawInternalRunId)) {
+      bundleRunId = rawInternalRunId;
+    } else if (typeof rawInternalRunId === "string" && /^\d+$/.test(rawInternalRunId.trim())) {
+      bundleRunId = Number.parseInt(rawInternalRunId.trim(), 10);
+    } else if (typeof metadata.invocationId === "string") {
+      const m = /\/actions\/runs\/(\d+)(?:\/attempts\/\d+)?/.exec(metadata.invocationId);
+      if (m && m[1]) {
+        bundleRunId = Number.parseInt(m[1], 10);
+      }
+    }
+    if (bundleRunId !== expected.oidcRunId) {
+      continue;
+    }
+
+    // 3. Match head_sha.
+    const candidateHeadShas = new Set<string>();
+    if (typeof ghInternal.sha === "string" && HEX40_RE.test(ghInternal.sha)) {
+      candidateHeadShas.add(ghInternal.sha.toLowerCase());
+    }
+    if (typeof ghInternal.head_sha === "string" && HEX40_RE.test(ghInternal.head_sha)) {
+      candidateHeadShas.add(ghInternal.head_sha.toLowerCase());
+    }
+    for (const dep of resolvedDeps) {
+      if (!dep || typeof dep !== "object") continue;
+      const dig = (dep as { digest?: { gitCommit?: unknown } }).digest;
+      if (typeof dig?.gitCommit === "string" && HEX40_RE.test(dig.gitCommit)) {
+        candidateHeadShas.add(dig.gitCommit.toLowerCase());
+      }
+    }
+    if (!candidateHeadShas.has(expected.headSha.toLowerCase())) {
+      continue;
+    }
+
+    // 4. Match pinned job_workflow_sha.
+    const candidateWfShas = new Set<string>();
+    if (
+      typeof ghInternal.job_workflow_sha === "string" &&
+      HEX40_RE.test(ghInternal.job_workflow_sha)
+    ) {
+      candidateWfShas.add(ghInternal.job_workflow_sha.toLowerCase());
+    }
+    if (typeof builder.id === "string") {
+      const m = /@([0-9a-f]{40})$/i.exec(builder.id);
+      if (m && m[1]) {
+        candidateWfShas.add(m[1].toLowerCase());
+      }
+    }
+    for (const dep of resolvedDeps) {
+      if (!dep || typeof dep !== "object") continue;
+      const depObj = dep as { uri?: unknown; digest?: { gitCommit?: unknown } };
+      if (
+        typeof depObj.uri === "string" &&
+        depObj.uri.includes(".github/workflows/") &&
+        typeof depObj.digest?.gitCommit === "string" &&
+        HEX40_RE.test(depObj.digest.gitCommit)
+      ) {
+        candidateWfShas.add(depObj.digest.gitCommit.toLowerCase());
+      }
+    }
+    if (!candidateWfShas.has(expected.jobWorkflowSha.toLowerCase())) {
+      continue;
+    }
+
+    return;
+  }
+
+  throw new AttestationError(
+    403,
+    "attestation_bundle_mismatch",
+    "GitHub Artifact Attestation DSSE bundle does not match body SHA-256, run_id, head_sha, or job_workflow_sha",
+  );
+}
+
+function isConflictingSubmission(
+  existing: ExistingSubmissionRow,
+  bodySha256: string,
+  envelope: AttestationEnvelope,
+): boolean {
+  if (existing.proof_sha256 && existing.proof_sha256.toLowerCase() !== bodySha256.toLowerCase()) {
+    return true;
+  }
+  if (existing.verdict !== envelope.proof.verdict) {
+    return true;
+  }
+  if (existing.passed !== (envelope.proof.passed ? 1 : 0)) {
+    return true;
+  }
+  const incomingMetric = envelope.eval?.primary_metric_value ?? null;
+  if (existing.primary_metric_value !== incomingMetric) {
+    return true;
+  }
+  return false;
+}
+
+export async function handlePostAttestation(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "POST") {
+    return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+  }
+
+  try {
+    // Rate limit by connecting IP when RATE_LIMITER binding is available.
+    if (env.RATE_LIMITER && typeof env.RATE_LIMITER.limit === "function") {
+      const ipKey = request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
+      const rl = await env.RATE_LIMITER.limit({ key: `attest:${ipKey}` });
+      if (!rl.success) {
+        return jsonWithHeaders({ ok: false, error: "rate_limited" }, 429);
+      }
+    }
+
+    // 1. Extract and verify RS256 GitHub Actions OIDC JWT.
+    const authHeader = request.headers.get("Authorization")?.trim() ?? "";
+    const bearerMatch = /^Bearer\s+(\S+)$/i.exec(authHeader);
+    if (!bearerMatch || !bearerMatch[1]) {
+      throw new AttestationError(401, "missing_oidc_token", "Missing Bearer OIDC JWT");
+    }
+    const nowMs = Date.now();
+    const oidc = await verifyGitHubOidcJwt(bearerMatch[1], env, nowMs);
+
+    // 2. Enforce repository visibility policy (public in prod; staging opt-in org allowlist).
+    enforceRepoVisibilityPolicy(oidc, env);
+
+    // 3. Read bounded JSON or gzip-compressed body (<=256 KiB gz / <=768 KiB raw).
+    const { rawBytes } = await readBoundedAttestationBody(request);
+    const bodySha256 = await sha256Hex(rawBytes);
+    const envelope = parseEnvelope(rawBytes);
+
+    // 4. Bind OIDC token claims strictly to envelope payload fields.
+    if (oidc.repository.toLowerCase() !== envelope.repo_full_name.toLowerCase()) {
+      throw new AttestationError(403, "repo_mismatch", "OIDC repository claim mismatch");
+    }
+    if (oidc.repository_id !== envelope.github_repo_id) {
+      throw new AttestationError(403, "repo_id_mismatch", "OIDC repository_id claim mismatch");
+    }
+    if (oidc.run_id !== envelope.workflow_run_id) {
+      throw new AttestationError(403, "run_id_mismatch", "OIDC run_id claim mismatch");
+    }
+    if (oidc.run_attempt !== envelope.run_attempt) {
+      throw new AttestationError(403, "run_attempt_mismatch", "OIDC run_attempt claim mismatch");
+    }
+
+    // 5. Look up registered swarm & enforce immutable repo_id + pinned workflow SHA.
+    const swarm = await env.DB.prepare(
+      `SELECT id, slug, repo_full_name, github_repo_id, default_branch, status,
+              verification_oracle, pinned_workflow_sha, provisional_window_days,
+              external_refs_json
+       FROM swarms
+       WHERE slug = ? COLLATE NOCASE`,
+    )
+      .bind(envelope.swarm_slug)
+      .first<SwarmLookupRow>();
+
+    if (!swarm) {
+      throw new AttestationError(404, "swarm_not_found", "Swarm is not registered on Hub");
+    }
+    if (swarm.status === "quarantined" || swarm.status === "removed") {
+      throw new AttestationError(403, "swarm_unavailable", "Swarm is not accepting attestations");
+    }
+    if (swarm.github_repo_id !== null && swarm.github_repo_id !== oidc.repository_id) {
+      throw new AttestationError(
+        403,
+        "repo_id_mismatch",
+        "Attestation repository_id does not match registered swarm github_repo_id",
+      );
+    }
+    if (
+      !swarm.pinned_workflow_sha ||
+      !HEX40_RE.test(swarm.pinned_workflow_sha) ||
+      swarm.pinned_workflow_sha.toLowerCase() !== oidc.job_workflow_sha.toLowerCase()
+    ) {
+      throw new AttestationError(
+        403,
+        "unpinned_workflow_sha",
+        "OIDC job_workflow_sha does not match swarm pinned_workflow_sha",
+      );
+    }
+
+    // 6. Fast replay/conflict pre-check before spending GitHub API quota.
+    const deliveryKey = `oidc:${oidc.jti}`;
+    const existingDelivery = await env.DB.prepare(
+      "SELECT delivery_key FROM webhook_deliveries WHERE delivery_key = ?",
+    )
+      .bind(deliveryKey)
+      .first<{ delivery_key: string }>();
+    if (existingDelivery) {
+      return jsonWithHeaders(
+        { ok: true, status: "idempotent_replay", jti: oidc.jti },
+        200,
+      );
+    }
+
+    const existingSub = await env.DB.prepare(
+      `SELECT id, status, proof_sha256, verdict, passed, primary_metric_value
+       FROM submissions
+       WHERE swarm_id = ? AND github_repo_id = ? AND run_id = ? AND run_attempt = ? AND commit_sha = ?`,
+    )
+      .bind(swarm.id, oidc.repository_id, oidc.run_id, oidc.run_attempt, envelope.head_sha)
+      .first<ExistingSubmissionRow>();
+    if (existingSub) {
+      if (isConflictingSubmission(existingSub, bodySha256, envelope)) {
+        return jsonWithHeaders(
+          { ok: false, error: "attestation_conflict", submission_id: existingSub.id },
+          409,
+        );
+      }
+      return jsonWithHeaders(
+        { ok: true, status: "idempotent_replay", submission_id: existingSub.id },
+        200,
+      );
+    }
+
+    // 7. Server-side GitHub API cross-check via hubFetch (api.github.com ONLY).
+    const ghHeaders = await resolveGitHubReaderHeaders(oidc.repository, env, nowMs);
+    const repoApi = `${GITHUB_API_BASE}/repos/${oidc.repository}`;
+
+    // 7a. Stage 2 run must be in_progress on default_branch.
+    const stage2 = await fetchGitHubJson<GitHubRunResponse>(
+      `${repoApi}/actions/runs/${oidc.run_id}`,
+      ghHeaders,
+      env,
+      "github_stage2_check_failed",
+      128 * 1024,
+    );
+    if (stage2.data.status !== "in_progress") {
+      throw new AttestationError(
+        403,
+        "stage2_not_in_progress",
+        `Stage 2 run must be in_progress (got ${stage2.data.status ?? "unknown"})`,
+      );
+    }
+    if (stage2.data.event !== "workflow_run") {
+      throw new AttestationError(
+        403,
+        "stage2_wrong_event",
+        "Stage 2 run event must be workflow_run",
+      );
+    }
+    if (stage2.data.head_branch !== swarm.default_branch) {
+      throw new AttestationError(
+        403,
+        "stage2_wrong_branch",
+        "Stage 2 run must execute on repository default_branch",
+      );
+    }
+
+    // 7b. Stage 1 triggering_run_id must be completed/success, pull_request, matching path & head_sha.
+    const stage1 = await fetchGitHubJson<GitHubRunResponse>(
+      `${repoApi}/actions/runs/${envelope.triggering_run_id}`,
+      ghHeaders,
+      env,
+      "github_stage1_check_failed",
+      128 * 1024,
+    );
+    if (stage1.data.status !== "completed" || stage1.data.conclusion !== "success") {
+      throw new AttestationError(
+        403,
+        "stage1_not_success",
+        "Stage 1 triggering run must be completed with conclusion=success",
+      );
+    }
+    if (stage1.data.event !== "pull_request") {
+      throw new AttestationError(
+        403,
+        "stage1_wrong_event",
+        "Stage 1 triggering run event must be pull_request",
+      );
+    }
+    if ((stage1.data.head_sha ?? "").toLowerCase() !== envelope.head_sha) {
+      throw new AttestationError(
+        403,
+        "stage1_head_sha_mismatch",
+        "Stage 1 head_sha does not match attestation head_sha",
+      );
+    }
+    const configuredStage1Path = getExpectedStage1WorkflowPath(swarm.external_refs_json);
+    const liveStage1Path = (stage1.data.path ?? "").trim();
+    if (
+      liveStage1Path.length === 0 ||
+      liveStage1Path !== envelope.triggering_workflow_path ||
+      (configuredStage1Path !== null && liveStage1Path !== configuredStage1Path)
+    ) {
+      throw new AttestationError(
+        403,
+        "stage1_workflow_path_mismatch",
+        "Stage 1 workflow path mismatch",
+      );
+    }
+
+    // 7c. Live PR check: base.ref == default_branch, head.sha == head_sha, anchor identity to pr.user.id.
+    const prRes = await fetchGitHubJson<GitHubPrResponse>(
+      `${repoApi}/pulls/${envelope.pr_number}`,
+      ghHeaders,
+      env,
+      "github_pr_check_failed",
+      128 * 1024,
+    );
+    if (prRes.data.base?.ref !== swarm.default_branch) {
+      throw new AttestationError(
+        403,
+        "pr_base_not_default_branch",
+        "PR base branch must equal repository default_branch",
+      );
+    }
+    if ((prRes.data.head?.sha ?? "").toLowerCase() !== envelope.head_sha) {
+      throw new AttestationError(
+        403,
+        "pr_head_sha_mismatch",
+        "Live PR head.sha does not match attestation head_sha",
+      );
+    }
+    const prAuthorId = prRes.data.user?.id;
+    const prAuthorHandle = prRes.data.user?.login?.trim() ?? "";
+    if (
+      typeof prAuthorId !== "number" ||
+      !Number.isSafeInteger(prAuthorId) ||
+      prAuthorId <= 0 ||
+      prAuthorHandle.length === 0
+    ) {
+      throw new AttestationError(403, "missing_pr_author", "Live PR is missing valid pr.user.id");
+    }
+
+    // 7d. Zero protected-path diffs across all PR files (bounded pagination).
+    let filesUrl: string | null = `${repoApi}/pulls/${envelope.pr_number}/files?per_page=100`;
+    let pagesRead = 0;
+    while (filesUrl !== null) {
+      if (pagesRead >= MAX_PR_FILES_PAGES) {
+        throw new AttestationError(
+          403,
+          "pr_files_truncated",
+          "PR file diff exceeds bounded inspection cap",
+        );
+      }
+      const page = await fetchGitHubJson<GitHubPrFileEntry[]>(
+        filesUrl,
+        ghHeaders,
+        env,
+        "github_pr_files_failed",
+        512 * 1024,
+      );
+      if (!Array.isArray(page.data)) {
+        throw new AttestationError(502, "github_pr_files_failed", "Invalid PR files payload");
+      }
+      for (const fileEntry of page.data) {
+        if (typeof fileEntry.filename === "string") {
+          const norm = isSafeRepoPath(fileEntry.filename);
+          if (isProtectedPath(norm)) {
+            throw new AttestationError(
+              403,
+              "protected_path_modified",
+              `PR modifies protected path: ${norm}`,
+            );
+          }
+        }
+        if (typeof fileEntry.previous_filename === "string") {
+          const normPrev = isSafeRepoPath(fileEntry.previous_filename);
+          if (isProtectedPath(normPrev)) {
+            throw new AttestationError(
+              403,
+              "protected_path_modified",
+              `PR renames protected path: ${normPrev}`,
+            );
+          }
+        }
+      }
+      pagesRead += 1;
+      filesUrl = parseLinkNext(page.headers.get("Link"));
+    }
+
+    // 7e. GitHub Artifact Attestations API DSSE provenance cross-check.
+    const attestationsRes = await fetchGitHubJson<GitHubAttestationsResponse>(
+      `${repoApi}/attestations/sha256:${bodySha256}`,
+      ghHeaders,
+      env,
+      "github_attestations_check_failed",
+      512 * 1024,
+    );
+    verifyDsseProvenanceBundle(attestationsRes.data, {
+      bodySha256,
+      oidcRunId: oidc.run_id,
+      headSha: envelope.head_sha,
+      jobWorkflowSha: oidc.job_workflow_sha,
+    });
+
+    // 8. Determine runner trust & provisional/verified submission status.
+    const liveRunnerEnv = (stage2.data.runner_environment ?? "").trim().toLowerCase();
+    const isGithubHosted =
+      oidc.runner_environment === "github-hosted" &&
+      (liveRunnerEnv === "" || liveRunnerEnv === "github-hosted");
+    const runnerEnvironment: "github-hosted" | "self-hosted" = isGithubHosted
+      ? "github-hosted"
+      : "self-hosted";
+    const evalTrust = isGithubHosted ? "ci_oidc_verified" : "unranked_self_hosted";
+
+    let submissionStatus: "verified" | "provisional" | "unranked_self_hosted";
+    let provisionalExpiresAt: number | null = null;
+    let verifiedAt: number | null = null;
+    if (!isGithubHosted) {
+      submissionStatus = "unranked_self_hosted";
+    } else if (swarm.provisional_window_days > 0) {
+      submissionStatus = "provisional";
+      provisionalExpiresAt = nowMs + swarm.provisional_window_days * DAY_MS;
+    } else {
+      submissionStatus = "verified";
+      verifiedAt = nowMs;
+    }
+
+    // 9. Auto-upsert shadow_unclaimed contributor strictly anchored to live pr.user.id.
+    const contributor = await upsertOrClaimGitHubUser(env.DB, {
+      githubId: prAuthorId,
+      handle: prAuthorHandle,
+      avatarUrl: prRes.data.user?.avatar_url ?? null,
+      mode: "shadow_upsert",
+      nowMs,
+    });
+
+    // 10. Persist sanitized proof payload to R2 ARTIFACTS using deterministic key.
+    const submissionId = crypto.randomUUID();
+    const r2ProofKey = `submissions/${swarm.id}/${oidc.run_id}-${oidc.run_attempt}-${envelope.head_sha}/proof.json`;
+    await env.ARTIFACTS.put(r2ProofKey, toArrayBuffer(rawBytes), {
+      httpMetadata: { contentType: "application/json" },
+      customMetadata: {
+        sha256: bodySha256,
+        swarm_id: swarm.id,
+        oidc_jti: oidc.jti,
+      },
+    });
+
+    // 11. Atomic D1 batch: webhook_deliveries FIRST (replay defense) + submission + swarm counter.
+    const verificationOracle = envelope.eval?.verification_oracle ?? swarm.verification_oracle;
+    const telemetryTrust = envelope.eval?.telemetry_trust ?? "none";
+    const passedInt = envelope.proof.passed ? 1 : 0;
+    const verifiedInc = submissionStatus === "verified" ? 1 : 0;
+
+    try {
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO webhook_deliveries (
+             delivery_key, source, repo_full_name, status, http_status, received_at, expires_at
+           ) VALUES (?, 'oidc', ?, 'accepted', 201, ?, ?)`,
+        ).bind(deliveryKey, oidc.repository, nowMs, nowMs + WEBHOOK_DELIVERY_TTL_MS),
+        env.DB.prepare(
+          `INSERT INTO submissions (
+             id, swarm_id, user_id, repo_full_name, github_repo_id, pr_number,
+             commit_sha, git_ref, workflow_ref, job_workflow_sha, runner_environment,
+             run_id, triggering_run_id, run_attempt, eval_trust, telemetry_trust,
+             verification_oracle, verdict, passed, primary_metric_value,
+             verified_cost_usd_micros, wall_clock_s, substantive_diff_lines,
+             cross_model_distinct, writer_model_family, auditor_model_family,
+             signed_commits, weight_class, rig_json, lean_audit_json,
+             replay_r2_key, r2_proof_key, proof_sha256, status,
+             provisional_expires_at, verified_at, attested_at
+           ) VALUES (
+             ?, ?, ?, ?, ?, ?,
+             ?, ?, ?, ?, ?,
+             ?, ?, ?, ?, ?,
+             ?, ?, ?, ?,
+             ?, ?, ?,
+             ?, ?, ?,
+             ?, ?, ?, ?,
+             ?, ?, ?, ?,
+             ?, ?, ?
+           )`,
+        ).bind(
+          submissionId,
+          swarm.id,
+          contributor.user.id,
+          oidc.repository,
+          oidc.repository_id,
+          envelope.pr_number,
+          envelope.head_sha,
+          oidc.ref || null,
+          oidc.job_workflow_ref || null,
+          oidc.job_workflow_sha,
+          runnerEnvironment,
+          oidc.run_id,
+          envelope.triggering_run_id,
+          oidc.run_attempt,
+          evalTrust,
+          telemetryTrust,
+          verificationOracle,
+          envelope.proof.verdict,
+          passedInt,
+          envelope.eval?.primary_metric_value ?? null,
+          envelope.eval?.verified_cost_usd_micros ?? null,
+          envelope.eval?.wall_clock_s ?? null,
+          envelope.proof.blast_radius_lines,
+          envelope.proof.cross_model_distinct ? 1 : 0,
+          envelope.proof.writer_model_family,
+          envelope.proof.auditor_model_family,
+          envelope.proof.signed_commits_verified ? 1 : 0,
+          envelope.weight_class,
+          envelope.rig_json,
+          envelope.eval?.lean_audit_json ?? null,
+          envelope.eval?.replay_r2_key ?? null,
+          r2ProofKey,
+          bodySha256,
+          submissionStatus,
+          provisionalExpiresAt,
+          verifiedAt,
+          nowMs,
+        ),
+        env.DB.prepare(
+          `UPDATE swarms
+           SET submission_count = submission_count + 1,
+               verified_submission_count = verified_submission_count + ?,
+               updated_at = ?
+           WHERE id = ?`,
+        ).bind(verifiedInc, nowMs, swarm.id),
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.includes("UNIQUE") || msg.includes("PRIMARY KEY")) {
+        const dupDelivery = await env.DB.prepare(
+          "SELECT delivery_key FROM webhook_deliveries WHERE delivery_key = ?",
+        )
+          .bind(deliveryKey)
+          .first<{ delivery_key: string }>();
+        if (dupDelivery) {
+          return jsonWithHeaders(
+            { ok: true, status: "idempotent_replay", jti: oidc.jti },
+            200,
+          );
+        }
+        const racedSub = await env.DB.prepare(
+          `SELECT id, status, proof_sha256, verdict, passed, primary_metric_value
+           FROM submissions
+           WHERE swarm_id = ? AND github_repo_id = ? AND run_id = ? AND run_attempt = ? AND commit_sha = ?`,
+        )
+          .bind(swarm.id, oidc.repository_id, oidc.run_id, oidc.run_attempt, envelope.head_sha)
+          .first<ExistingSubmissionRow>();
+        if (racedSub) {
+          if (isConflictingSubmission(racedSub, bodySha256, envelope)) {
+            return jsonWithHeaders(
+              { ok: false, error: "attestation_conflict", submission_id: racedSub.id },
+              409,
+            );
+          }
+          return jsonWithHeaders(
+            { ok: true, status: "idempotent_replay", submission_id: racedSub.id },
+            200,
+          );
+        }
+      }
+      throw err;
+    }
+
+    return jsonWithHeaders(
+      {
+        ok: true,
+        status: submissionStatus,
+        eval_trust: evalTrust,
+        submission_id: submissionId,
+        user_id: contributor.user.id,
+        user_handle: contributor.user.handle,
+        user_account_state: contributor.user.account_state,
+        r2_proof_key: r2ProofKey,
+        proof_sha256: bodySha256,
+        cred_awarded: 0,
+      },
+      201,
+    );
+  } catch (err) {
+    if (err instanceof AttestationError) {
+      return jsonWithHeaders(
+        { ok: false, error: err.code, message: err.message },
+        err.status,
+      );
+    }
+    const detail = err instanceof Error ? err.message : "attestation_internal_error";
+    console.error(
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        level: "error",
+        event: "attestation_handler_failed",
+        error: detail,
+      }),
+    );
+    return jsonWithHeaders({ ok: false, error: "attestation_internal_error" }, 500);
+  }
+}

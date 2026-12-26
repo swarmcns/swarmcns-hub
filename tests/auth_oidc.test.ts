@@ -1,0 +1,1044 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
+import { build } from "esbuild";
+import { Miniflare, Response as MfResponse } from "miniflare";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  buildCspHeader,
+  computePkceChallenge,
+  generateCspNonce,
+  generatePkcePair,
+  openOAuthPkceCookie,
+  sanitizeReturnTo,
+  sealOAuthPkceCookie,
+  upsertOrClaimGitHubUser,
+} from "../src/lib/auth";
+import {
+  ALLOWED_HUB_HOSTS,
+  HubFetchError,
+  hubFetch,
+  setTestHubFetch,
+  validateHubFetchUrl,
+} from "../src/lib/hubFetch";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+const MIGRATION_PATH = path.join(REPO_ROOT, "migrations", "0001_init.sql");
+const PUBLIC_DIR = path.join(REPO_ROOT, "public");
+
+const HUB_ORIGIN = "http://127.0.0.1:8787";
+const OIDC_ISSUER = "https://token.actions.githubusercontent.com";
+const OIDC_KID = "test-rsa-key-1";
+const SIGNING_KEY = "test-session-signing-key-32-bytes-minimum!!";
+const STAGING_KEY = "test-staging-gate-secret-key-1234";
+const PINNED_WF_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ALT_WF_SHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const HEAD_SHA = "1111111111111111111111111111111111111111";
+const WRONG_HEAD_SHA = "2222222222222222222222222222222222222222";
+const STAGE1_WF_PATH = ".github/workflows/cns-hub-eval.yml";
+
+function splitSqlStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let current = "";
+  let inTriggerBody = false;
+
+  for (const rawLine of sql.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("--") || trimmed.length === 0) {
+      continue;
+    }
+    current += rawLine + "\n";
+    if (/^BEGIN\b/i.test(trimmed)) {
+      inTriggerBody = true;
+      continue;
+    }
+    if (inTriggerBody) {
+      if (/^END\s*;/i.test(trimmed)) {
+        inTriggerBody = false;
+        statements.push(current.trim());
+        current = "";
+      }
+      continue;
+    }
+    if (trimmed.endsWith(";")) {
+      statements.push(current.trim());
+      current = "";
+    }
+  }
+  if (current.trim().length > 0) {
+    statements.push(current.trim());
+  }
+  return statements;
+}
+
+function b64url(input: Buffer | string): string {
+  const buf = typeof input === "string" ? Buffer.from(input, "utf8") : input;
+  return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function sha256Hex(input: Buffer | string): string {
+  return crypto.createHash("sha256").update(input).digest("hex");
+}
+
+function extractCookieValue(setCookies: string[], name: string): string | null {
+  for (const header of setCookies) {
+    const first = header.split(";")[0] ?? "";
+    const eq = first.indexOf("=");
+    if (eq > 0 && first.slice(0, eq).trim() === name) {
+      return first.slice(eq + 1).trim();
+    }
+  }
+  return null;
+}
+
+function getSetCookies(res: { headers: { getSetCookie?: () => string[]; get: (k: string) => string | null } }): string[] {
+  if (typeof res.headers.getSetCookie === "function") {
+    return res.headers.getSetCookie();
+  }
+  const single = res.headers.get("set-cookie");
+  return single ? [single] : [];
+}
+
+interface MockState {
+  stage2Status: string;
+  stage2Event: string;
+  stage2Branch: string;
+  stage2RunnerEnv: string;
+  stage1Status: string;
+  stage1Conclusion: string;
+  stage1Event: string;
+  stage1Path: string;
+  stage1HeadSha: string;
+  prBaseRef: string;
+  prHeadSha: string;
+  prAuthorId: number;
+  prAuthorLogin: string;
+  prFiles: Array<{ filename: string; previous_filename?: string }>;
+  dsseOverrideSha?: string;
+  dsseOverrideRunId?: number;
+  dsseOverrideHeadSha?: string;
+  dsseOverrideWfSha?: string;
+  dsseMissing: boolean;
+  oauthToken: string;
+  oauthUser: { id: number; login: string; name: string; avatar_url: string; created_at: string };
+  turnstileSuccess: boolean;
+}
+
+function defaultMockState(): MockState {
+  return {
+    stage2Status: "in_progress",
+    stage2Event: "workflow_run",
+    stage2Branch: "main",
+    stage2RunnerEnv: "github-hosted",
+    stage1Status: "completed",
+    stage1Conclusion: "success",
+    stage1Event: "pull_request",
+    stage1Path: STAGE1_WF_PATH,
+    stage1HeadSha: HEAD_SHA,
+    prBaseRef: "main",
+    prHeadSha: HEAD_SHA,
+    prAuthorId: 42001,
+    prAuthorLogin: "ShadowHero",
+    prFiles: [{ filename: "bots/u42001/bot.py" }],
+    dsseMissing: false,
+    oauthToken: "gho_test_access_token",
+    oauthUser: {
+      id: 42001,
+      login: "ShadowHero",
+      name: "Shadow Hero",
+      avatar_url: "https://avatars.githubusercontent.com/u/42001?v=4",
+      created_at: "2024-01-10T00:00:00Z",
+    },
+    turnstileSuccess: true,
+  };
+}
+
+function makeEnvelope(overrides?: Record<string, unknown>): Record<string, unknown> {
+  return {
+    schema_version: 1,
+    swarm_slug: "swarmcns-arena/swarm-wars-ctf",
+    repo_full_name: "swarmcns-arena/swarm-wars-ctf",
+    github_repo_id: 900001,
+    default_branch: "main",
+    pr_number: 17,
+    pr_author_id: 42001,
+    pr_author_handle: "ShadowHero",
+    head_sha: HEAD_SHA,
+    base_sha: "3333333333333333333333333333333333333333",
+    workflow_run_id: 7002,
+    run_attempt: 1,
+    triggering_run_id: 7001,
+    triggering_workflow_path: STAGE1_WF_PATH,
+    runner_environment: "github-hosted",
+    auto_merge_mode: "author_slot_dir",
+    proof: {
+      verdict: "pass_verified",
+      passed: true,
+      blast_radius_lines: 42,
+      cross_model_distinct: true,
+      writer_model_family: "gemini",
+      auditor_model_family: "claude",
+      signed_commits_verified: true,
+      base_policy_weakening_detected: false,
+      acceptance_tampered: false,
+    },
+    eval: {
+      verification_oracle: "deterministic_sandbox",
+      metric_value: 98.5,
+      verified_cost_usd_micros: 12000,
+      wall_clock_s: 4.2,
+      telemetry_trust: "no_net_sandbox_attested",
+      weight_class: "bot_bracket",
+    },
+    rig_json: {
+      ide: "vscode",
+      models: ["gemini-4"],
+      harness_source: "cns-cli",
+    },
+    submission_meta: {
+      telemetry_opt_in: true,
+      weight_class: "bot_bracket",
+    },
+    ...overrides,
+  };
+}
+
+describe("hubFetch SSRF allowlist, redirect blocking & response cap", () => {
+  afterAll(() => {
+    setTestHubFetch(null);
+  });
+
+  it("allows strictly the 5 frozen HTTPS hosts and rejects all others", async () => {
+    expect(ALLOWED_HUB_HOSTS.size).toBe(5);
+    for (const host of [
+      "api.github.com",
+      "token.actions.githubusercontent.com",
+      "challenges.cloudflare.com",
+      "export.arxiv.org",
+      "api.crossref.org",
+    ]) {
+      expect(validateHubFetchUrl(`https://${host}/ok`).hostname).toBe(host);
+    }
+
+    const blockedUrls = [
+      "https://github.com/login/oauth/access_token",
+      "https://evil.example/steal",
+      "https://sub.api.github.com/repos",
+      "http://api.github.com/user",
+      "https://user:pass@api.github.com/user",
+      "https://api.github.com:8443/user",
+      "https://127.0.0.1/admin",
+      "https://[::1]/admin",
+      "https://2130706433/admin",
+      "https://0x7f000001/admin",
+      "ftp://api.github.com/file",
+    ];
+    for (const bad of blockedUrls) {
+      expect(() => validateHubFetchUrl(bad), `expected block: ${bad}`).toThrow(HubFetchError);
+    }
+  });
+
+  it("blocks redirects and oversized >2 MiB responses fail-closed", async () => {
+    setTestHubFetch(async () => new Response("", { status: 302, headers: { Location: "https://evil.example/" } }));
+    await expect(
+      hubFetch("https://api.github.com/repos/a/b", undefined, { HUB_ENV: "test" }),
+    ).rejects.toMatchObject({ code: "redirect_blocked" });
+
+    setTestHubFetch(async () =>
+      new Response("x", {
+        status: 200,
+        headers: { "Content-Length": String(2 * 1024 * 1024 + 1) },
+      }),
+    );
+    await expect(
+      hubFetch("https://api.github.com/repos/a/b", undefined, { HUB_ENV: "test" }),
+    ).rejects.toMatchObject({ code: "response_too_large" });
+
+    // Streaming overflow with no Content-Length header
+    setTestHubFetch(async () => {
+      const big = new Uint8Array(2 * 1024 * 1024 + 64);
+      const stream = new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          ctrl.enqueue(big);
+          ctrl.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    });
+    const res = await hubFetch("https://api.github.com/repos/a/b", undefined, { HUB_ENV: "test" });
+    await expect(res.arrayBuffer()).rejects.toThrow(/exceeded/i);
+  });
+
+  it("supports PKCE S256, OAuth cookie sealing, CSP nonce, and safe return_to", async () => {
+    const { codeVerifier, codeChallenge } = await generatePkcePair();
+    expect(codeVerifier.length).toBeGreaterThanOrEqual(43);
+    expect(await computePkceChallenge(codeVerifier)).toBe(codeChallenge);
+
+    const sealed = await sealOAuthPkceCookie(
+      { state: "st-1", code_verifier: codeVerifier, return_to: "/s/demo", exp: Date.now() + 60_000 },
+      SIGNING_KEY,
+    );
+    const opened = await openOAuthPkceCookie(sealed, SIGNING_KEY);
+    expect(opened?.state).toBe("st-1");
+    expect(opened?.code_verifier).toBe(codeVerifier);
+    expect(await openOAuthPkceCookie(sealed, "wrong-signing-key-value-123456")).toBeNull();
+    expect(await openOAuthPkceCookie(`${sealed}tamper`, SIGNING_KEY)).toBeNull();
+
+    const n1 = generateCspNonce();
+    const n2 = generateCspNonce();
+    expect(n1).not.toBe(n2);
+    const csp = buildCspHeader(n1);
+    expect(csp).toContain(`script-src 'self' 'nonce-${n1}'`);
+    expect(csp).toContain("img-src 'self' https://avatars.githubusercontent.com");
+
+    expect(sanitizeReturnTo("/s/foo?tab=1")).toBe("/s/foo?tab=1");
+    expect(sanitizeReturnTo("https://evil.example")).toBe("/");
+    expect(sanitizeReturnTo("//evil.example")).toBe("/");
+  });
+});
+
+describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real Miniflare)", () => {
+  let mf: Miniflare;
+  let db: D1Database;
+  let r2: Awaited<ReturnType<Miniflare["getR2Bucket"]>>;
+  let workerScript: string;
+  let rsaPublicJwk: JsonWebKey & { kid: string; alg: string; use: string };
+  let rsaPrivateKey: crypto.KeyObject;
+  let mock: MockState;
+  let lastExpectedBodySha = "";
+
+  function signJwt(
+    claims: Record<string, unknown>,
+    headerOverrides?: Record<string, unknown>,
+    customKey?: crypto.KeyObject,
+  ): string {
+    const header = { alg: "RS256", typ: "JWT", kid: OIDC_KID, ...headerOverrides };
+    const signingInput = `${b64url(JSON.stringify(header))}.${b64url(JSON.stringify(claims))}`;
+    if (header.alg === "none") {
+      return `${signingInput}.`;
+    }
+    if (header.alg === "HS256") {
+      const mac = crypto.createHmac("sha256", "not-an-rsa-key").update(signingInput).digest();
+      return `${signingInput}.${b64url(mac)}`;
+    }
+    const sig = crypto.sign("RSA-SHA256", Buffer.from(signingInput, "utf8"), customKey ?? rsaPrivateKey);
+    return `${signingInput}.${b64url(sig)}`;
+  }
+
+  function makeOidcClaims(overrides?: Record<string, unknown>): Record<string, unknown> {
+    const nowSec = Math.floor(Date.now() / 1000);
+    return {
+      iss: OIDC_ISSUER,
+      aud: HUB_ORIGIN,
+      jti: crypto.randomUUID(),
+      iat: nowSec - 10,
+      nbf: nowSec - 10,
+      exp: nowSec + 300,
+      repository: "swarmcns-arena/swarm-wars-ctf",
+      repository_id: "900001",
+      repository_owner: "swarmcns-arena",
+      repository_visibility: "public",
+      run_id: "7002",
+      run_attempt: "1",
+      sha: HEAD_SHA,
+      ref: "refs/heads/main",
+      job_workflow_ref: "swarmcns-arena/swarm-wars-ctf/.github/workflows/cns-hub-report.yml@refs/heads/main",
+      job_workflow_sha: PINNED_WF_SHA,
+      runner_environment: "github-hosted",
+      ...overrides,
+    };
+  }
+
+  function createOutboundHandler(stateRef: () => MockState) {
+    return async (request: Request): Promise<MfResponse> => {
+      const state = stateRef();
+      const url = new URL(request.url);
+      if (url.hostname === "token.actions.githubusercontent.com" && url.pathname === "/.well-known/jwks") {
+        return new MfResponse(JSON.stringify({ keys: [rsaPublicJwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.hostname === "github.com" && url.pathname === "/login/oauth/access_token") {
+        return new MfResponse(JSON.stringify({ access_token: state.oauthToken, scope: "read:user" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.hostname === "api.github.com" && url.pathname === "/user") {
+        return new MfResponse(JSON.stringify(state.oauthUser), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.hostname === "challenges.cloudflare.com" && url.pathname === "/turnstile/v0/siteverify") {
+        return new MfResponse(JSON.stringify({ success: state.turnstileSuccess }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.hostname === "api.github.com" && url.pathname.endsWith("/installation")) {
+        return new MfResponse(JSON.stringify({ id: 555 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.hostname === "api.github.com" && url.pathname === "/app/installations/555/access_tokens") {
+        return new MfResponse(JSON.stringify({ token: "ghs_test_app_token" }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.hostname === "api.github.com") {
+        const p = url.pathname;
+        if (p.endsWith("/actions/runs/7002")) {
+          return new MfResponse(
+            JSON.stringify({
+              id: 7002,
+              status: state.stage2Status,
+              event: state.stage2Event,
+              head_branch: state.stage2Branch,
+              runner_environment: state.stage2RunnerEnv,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (p.endsWith("/actions/runs/7001")) {
+          return new MfResponse(
+            JSON.stringify({
+              id: 7001,
+              status: state.stage1Status,
+              conclusion: state.stage1Conclusion,
+              event: state.stage1Event,
+              head_sha: state.stage1HeadSha,
+              path: state.stage1Path,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (p.endsWith("/pulls/17")) {
+          return new MfResponse(
+            JSON.stringify({
+              number: 17,
+              state: "open",
+              base: { ref: state.prBaseRef },
+              head: { sha: state.prHeadSha },
+              user: {
+                id: state.prAuthorId,
+                login: state.prAuthorLogin,
+                avatar_url: `https://avatars.githubusercontent.com/u/${state.prAuthorId}?v=4`,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (p.endsWith("/pulls/17/files")) {
+          return new MfResponse(JSON.stringify(state.prFiles), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (p.includes("/attestations/sha256:")) {
+          if (state.dsseMissing) {
+            return new MfResponse(JSON.stringify({ attestations: [] }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          const statement = {
+            _type: "https://in-toto.io/Statement/v1",
+            subject: [
+              {
+                name: "cns-hub-attestation.json",
+                digest: { sha256: state.dsseOverrideSha ?? lastExpectedBodySha },
+              },
+            ],
+            predicateType: "https://slsa.dev/provenance/v1",
+            predicate: {
+              buildDefinition: {
+                internalParameters: {
+                  github: {
+                    run_id: String(state.dsseOverrideRunId ?? 7002),
+                    sha: state.dsseOverrideHeadSha ?? HEAD_SHA,
+                    job_workflow_sha: state.dsseOverrideWfSha ?? PINNED_WF_SHA,
+                  },
+                },
+              },
+              runDetails: {
+                builder: {
+                  id: `https://github.com/swarmcns-arena/swarm-wars-ctf/.github/workflows/cns-hub-report.yml@${state.dsseOverrideWfSha ?? PINNED_WF_SHA}`,
+                },
+                metadata: {
+                  invocationId: `https://github.com/swarmcns-arena/swarm-wars-ctf/actions/runs/${state.dsseOverrideRunId ?? 7002}/attempts/1`,
+                },
+              },
+            },
+          };
+          return new MfResponse(
+            JSON.stringify({
+              attestations: [
+                {
+                  bundle: {
+                    dsseEnvelope: {
+                      payloadType: "application/vnd.in-toto+json",
+                      payload: Buffer.from(JSON.stringify(statement), "utf8").toString("base64"),
+                    },
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+      }
+      return new MfResponse("unexpected outbound host", { status: 500 });
+    };
+  }
+
+  async function seedSwarm(opts?: { id?: string; slug?: string; provisionalDays?: number; repoId?: number; pinnedSha?: string }) {
+    const id = opts?.id ?? "sw-ctf";
+    const slug = opts?.slug ?? "swarmcns-arena/swarm-wars-ctf";
+    await db
+      .prepare(
+        `INSERT OR REPLACE INTO swarms (
+           id, slug, repo_full_name, github_repo_id, default_branch, title, summary,
+           mode, status, verification_oracle, pinned_workflow_sha, provisional_window_days,
+           external_refs_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'main', 'Swarm Wars CTF', 'Deterministic bot arena',
+                   'duel', 'active', 'deterministic_sandbox', ?, ?, ?, 1, 1)`,
+      )
+      .bind(
+        id,
+        slug,
+        slug,
+        opts?.repoId ?? 900001,
+        opts?.pinnedSha ?? PINNED_WF_SHA,
+        opts?.provisionalDays ?? 0,
+        JSON.stringify({ stage1_workflow_path: STAGE1_WF_PATH }),
+      )
+      .run();
+  }
+
+  async function postAttestation(
+    envelope: Record<string, unknown>,
+    token: string,
+    options?: { gzip?: boolean; rawOverride?: Buffer },
+  ) {
+    const raw = options?.rawOverride ?? Buffer.from(JSON.stringify(envelope), "utf8");
+    lastExpectedBodySha = sha256Hex(raw);
+    const body = options?.gzip ? zlib.gzipSync(raw) : raw;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+    if (options?.gzip) {
+      headers["Content-Encoding"] = "gzip";
+    }
+    return mf.dispatchFetch(`${HUB_ORIGIN}/api/v1/attestations`, {
+      method: "POST",
+      headers,
+      body,
+    });
+  }
+
+  beforeAll(async () => {
+    const pair = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+    rsaPrivateKey = pair.privateKey;
+    const jwk = pair.publicKey.export({ format: "jwk" }) as JsonWebKey;
+    rsaPublicJwk = { ...jwk, kid: OIDC_KID, alg: "RS256", use: "sig" };
+
+    const bundled = await build({
+      entryPoints: [path.join(REPO_ROOT, "src", "index.ts")],
+      bundle: true,
+      format: "esm",
+      platform: "browser",
+      target: "es2022",
+      write: false,
+    });
+    const script = bundled.outputFiles[0]?.text;
+    if (!script) throw new Error("esbuild produced empty bundle");
+    workerScript = script;
+
+    mock = defaultMockState();
+    mf = new Miniflare({
+      modules: true,
+      script: workerScript,
+      compatibilityDate: "2026-07-08",
+      bindings: {
+        HUB_ENV: "test",
+        HUB_ORIGIN,
+        HUB_ALLOW_PRIVATE_REPOS: "false",
+        HUB_TURNSTILE_TEST_MODE: "true",
+        HUB_STAGING_GATE_REQUIRED: "false",
+        GITHUB_OAUTH_CLIENT_ID: "gh_client_id_test",
+        GITHUB_OAUTH_CLIENT_SECRET: "gh_client_secret_test",
+        TURNSTILE_SECRET_KEY: "ts_secret_test",
+        SESSION_SIGNING_KEY: SIGNING_KEY,
+        OWNER_ADMIN_GITHUB_IDS: "99999",
+      },
+      d1Databases: { DB: "swarmcns-hub-s202-db" },
+      r2Buckets: { ARTIFACTS: "swarmcns-hub-s202-r2" },
+      queueProducers: { HUB_SYNC_QUEUE: "swarmcns-hub-s202-q" },
+      outboundService: createOutboundHandler(() => mock),
+      assets: {
+        directory: PUBLIC_DIR,
+        binding: "ASSETS",
+        routerConfig: {
+          has_user_worker: true,
+          invoke_user_worker_ahead_of_assets: false,
+          static_routing: {
+            user_worker: ["/api/*", "/auth/*", "/og/*", "/u/*/badge.svg", "/feed.atom", "/h/*", "/s/*", "/@*"],
+          },
+        },
+        assetConfig: { not_found_handling: "single-page-application" },
+      },
+    });
+
+    db = await mf.getD1Database("DB");
+    r2 = await mf.getR2Bucket("ARTIFACTS");
+    const sql = fs.readFileSync(MIGRATION_PATH, "utf8");
+    for (const stmt of splitSqlStatements(sql)) {
+      await db.prepare(stmt).run();
+    }
+    await db.prepare("PRAGMA foreign_keys = ON").run();
+  });
+
+  afterAll(async () => {
+    if (mf) await mf.dispose();
+  });
+
+  beforeEach(async () => {
+    mock = defaultMockState();
+    await db.prepare("DELETE FROM submissions").run();
+    await db.prepare("DELETE FROM webhook_deliveries").run();
+    await db.prepare("DELETE FROM sessions").run();
+    await db.prepare("DELETE FROM users").run();
+    await db.prepare("DELETE FROM swarms").run();
+    await seedSwarm();
+  });
+
+  it("accepts valid gzipped RS256 OIDC attestation, upserts shadow_unclaimed pr.user.id, and writes R2 + D1 atomically", async () => {
+    const jti = "jti-valid-001";
+    const env = makeEnvelope();
+    const res = await postAttestation(env, signJwt(makeOidcClaims({ jti })), { gzip: true });
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.ok).toBe(true);
+    expect(body.status).toBe("verified");
+    expect(body.eval_trust).toBe("ci_oidc_verified");
+    expect(body.user_account_state).toBe("shadow_unclaimed");
+
+    const userRow = await db
+      .prepare("SELECT github_id, handle, account_state, claimed_at FROM users WHERE github_id = ?")
+      .bind(42001)
+      .first<{ github_id: number; handle: string; account_state: string; claimed_at: number | null }>();
+    expect(userRow?.handle).toBe("ShadowHero");
+    expect(userRow?.account_state).toBe("shadow_unclaimed");
+    expect(userRow?.claimed_at).toBeNull();
+
+    const r2Obj = await r2.get(String(body.r2_proof_key));
+    expect(r2Obj).not.toBeNull();
+
+    const swarmRow = await db
+      .prepare("SELECT submission_count, verified_submission_count FROM swarms WHERE id = 'sw-ctf'")
+      .first<{ submission_count: number; verified_submission_count: number }>();
+    expect(swarmRow?.submission_count).toBe(1);
+    expect(swarmRow?.verified_submission_count).toBe(1);
+
+    // Replayed jti -> 200 idempotent_replay (no duplicate rows)
+    const replayRes = await postAttestation(env, signJwt(makeOidcClaims({ jti })), { gzip: true });
+    expect(replayRes.status).toBe(200);
+    const replayBody = (await replayRes.json()) as { status: string };
+    expect(replayBody.status).toBe("idempotent_replay");
+
+    // New jti with conflicting metric for same (swarm, repo, run, attempt, sha) -> 409
+    const conflictEnv = makeEnvelope({
+      eval: {
+        verification_oracle: "deterministic_sandbox",
+        metric_value: 12.0,
+        weight_class: "bot_bracket",
+      },
+    });
+    const conflictRes = await postAttestation(conflictEnv, signJwt(makeOidcClaims({ jti: "jti-conflict-002" })), { gzip: true });
+    expect(conflictRes.status).toBe(409);
+    const conflictBody = (await conflictRes.json()) as { error: string };
+    expect(conflictBody.error).toBe("attestation_conflict");
+  });
+
+  it("sets provisional status when swarm has provisional_window_days > 0", async () => {
+    await seedSwarm({ id: "sw-lean", slug: "swarmcns-arena/lean-test", repoId: 900001, provisionalDays: 7 });
+    const env = makeEnvelope({ swarm_slug: "swarmcns-arena/lean-test" });
+    const res = await postAttestation(env, signJwt(makeOidcClaims()), { gzip: false });
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { status: string };
+    expect(body.status).toBe("provisional");
+
+    const swarmRow = await db
+      .prepare("SELECT submission_count, verified_submission_count FROM swarms WHERE id = 'sw-lean'")
+      .first<{ submission_count: number; verified_submission_count: number }>();
+    expect(swarmRow?.submission_count).toBe(1);
+    expect(swarmRow?.verified_submission_count).toBe(0);
+  });
+
+  it("rejects expired exp, wrong aud/iss, future nbf, stale iat, alg:none, HS256, and bad signature", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const env = makeEnvelope();
+
+    const cases: Array<{ label: string; token: string; expectedErr: string }> = [
+      { label: "expired exp", token: signJwt(makeOidcClaims({ exp: nowSec - 5 })), expectedErr: "oidc_token_expired" },
+      { label: "wrong aud", token: signJwt(makeOidcClaims({ aud: "https://evil.example" })), expectedErr: "invalid_oidc_aud" },
+      { label: "wrong iss", token: signJwt(makeOidcClaims({ iss: "https://fake.issuer" })), expectedErr: "invalid_oidc_iss" },
+      { label: "future nbf", token: signJwt(makeOidcClaims({ nbf: nowSec + 120 })), expectedErr: "oidc_token_not_yet_valid" },
+      { label: "stale iat", token: signJwt(makeOidcClaims({ iat: nowSec - 301 })), expectedErr: "oidc_iat_stale" },
+      { label: "alg none", token: signJwt(makeOidcClaims(), { alg: "none" }), expectedErr: "invalid_oidc_alg" },
+      { label: "alg HS256", token: signJwt(makeOidcClaims(), { alg: "HS256" }), expectedErr: "invalid_oidc_alg" },
+    ];
+
+    for (const c of cases) {
+      const res = await postAttestation(env, c.token);
+      expect(res.status, c.label).toBe(401);
+      const body = (await res.json()) as { error: string };
+      expect(body.error, c.label).toBe(c.expectedErr);
+    }
+
+    const otherKey = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
+    const badSigRes = await postAttestation(env, signJwt(makeOidcClaims(), undefined, otherKey));
+    expect(badSigRes.status).toBe(401);
+    expect(((await badSigRes.json()) as { error: string }).error).toBe("invalid_oidc_signature");
+  });
+
+  it("enforces sha/repo_id/pinned job_workflow_sha, Stage 2 lifecycle, protected paths, and DSSE tamper check", async () => {
+    // Mismatched repo_id
+    const repoRes = await postAttestation(
+      makeEnvelope({ github_repo_id: 999999 }),
+      signJwt(makeOidcClaims({ repository_id: "999999" })),
+    );
+    expect(repoRes.status).toBe(403);
+    expect(((await repoRes.json()) as { error: string }).error).toBe("repo_id_mismatch");
+
+    // Unpinned job_workflow_sha
+    const wfRes = await postAttestation(
+      makeEnvelope(),
+      signJwt(makeOidcClaims({ job_workflow_sha: ALT_WF_SHA })),
+    );
+    expect(wfRes.status).toBe(403);
+    expect(((await wfRes.json()) as { error: string }).error).toBe("unpinned_workflow_sha");
+
+    // Stage 2 completed instead of in_progress
+    mock.stage2Status = "completed";
+    const s2Res = await postAttestation(makeEnvelope(), signJwt(makeOidcClaims()));
+    expect(s2Res.status).toBe(403);
+    expect(((await s2Res.json()) as { error: string }).error).toBe("stage2_not_in_progress");
+    mock.stage2Status = "in_progress";
+
+    // Mismatched head_sha vs live PR
+    mock.prHeadSha = WRONG_HEAD_SHA;
+    const shaRes = await postAttestation(makeEnvelope(), signJwt(makeOidcClaims()));
+    expect(shaRes.status).toBe(403);
+    expect(((await shaRes.json()) as { error: string }).error).toBe("pr_head_sha_mismatch");
+    mock.prHeadSha = HEAD_SHA;
+
+    // Protected path modification
+    mock.prFiles = [{ filename: ".github/workflows/pwn.yml" }];
+    const protRes = await postAttestation(makeEnvelope(), signJwt(makeOidcClaims()));
+    expect(protRes.status).toBe(403);
+    expect(((await protRes.json()) as { error: string }).error).toBe("protected_path_modified");
+    mock.prFiles = [{ filename: "bots/u42001/bot.py" }];
+
+    // Tampered POST body vs DSSE provenance digest
+    mock.dsseOverrideSha = "9".repeat(64);
+    const tamperRes = await postAttestation(makeEnvelope(), signJwt(makeOidcClaims()));
+    expect(tamperRes.status).toBe(403);
+    expect(((await tamperRes.json()) as { error: string }).error).toBe("attestation_bundle_mismatch");
+  });
+
+  it("downgrades self-hosted runner to unranked_self_hosted with 0 Cred", async () => {
+    mock.stage2RunnerEnv = "self-hosted";
+    const res = await postAttestation(
+      makeEnvelope({ runner_environment: "self-hosted" }),
+      signJwt(makeOidcClaims({ runner_environment: "self-hosted" })),
+    );
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { status: string; eval_trust: string; cred_awarded: number };
+    expect(body.status).toBe("unranked_self_hosted");
+    expect(body.eval_trust).toBe("unranked_self_hosted");
+    expect(body.cred_awarded).toBe(0);
+  });
+
+  it("rejects gzip bombs (>768 KiB decompressed) and oversized >256 KiB compressed bodies with 413", async () => {
+    const bombRaw = Buffer.alloc(800 * 1024, 0x41); // Compresses to < 2 KiB, decompresses to 800 KiB
+    const bombRes = await postAttestation({}, signJwt(makeOidcClaims()), { gzip: true, rawOverride: bombRaw });
+    expect(bombRes.status).toBe(413);
+    expect(((await bombRes.json()) as { error: string }).error).toBe("decompressed_payload_too_large");
+
+    const hugeRaw = crypto.randomBytes(260 * 1024); // Incompressible -> >256 KiB gzipped
+    const hugeRes = await postAttestation({}, signJwt(makeOidcClaims()), { gzip: true, rawOverride: hugeRaw });
+    expect(hugeRes.status).toBe(413);
+    expect(((await hugeRes.json()) as { error: string }).error).toBe("payload_too_large");
+  });
+
+  it("runs full OAuth PKCE S256 flow, claims shadow_unclaimed user, handles rename collisions, and enforces CSRF + Turnstile on logout", async () => {
+    // Seed shadow_unclaimed user (github_id 42001) + colliding active user (github_id 55555, handle 'ShadowHero')
+    await upsertOrClaimGitHubUser(db, {
+      githubId: 42001,
+      handle: "OldShadow",
+      mode: "shadow_upsert",
+      nowMs: 1000,
+    });
+    await upsertOrClaimGitHubUser(db, {
+      githubId: 55555,
+      handle: "ShadowHero",
+      mode: "oauth_claim",
+      nowMs: 1000,
+    });
+
+    // 1. OAuth start
+    const startRes = await mf.dispatchFetch(`${HUB_ORIGIN}/auth/github/start?return_to=/s/demo`, {
+      redirect: "manual",
+    });
+    expect(startRes.status).toBe(302);
+    const loc = new URL(startRes.headers.get("Location")!);
+    expect(loc.origin).toBe("https://github.com");
+    expect(loc.searchParams.get("scope")).toBe("read:user");
+    expect(loc.searchParams.get("code_challenge_method")).toBe("S256");
+    const state = loc.searchParams.get("state")!;
+    const oauthCookie = extractCookieValue(getSetCookies(startRes), "__Host-cns_oauth_pkce");
+    expect(oauthCookie).not.toBeNull();
+
+    // 2. OAuth callback claims shadow row safely without stealing github_id 55555's handle
+    const cbRes = await mf.dispatchFetch(
+      `${HUB_ORIGIN}/auth/github/callback?code=test-code-123&state=${encodeURIComponent(state)}`,
+      {
+        redirect: "manual",
+        headers: { Cookie: `__Host-cns_oauth_pkce=${oauthCookie}` },
+      },
+    );
+    expect(cbRes.status).toBe(302);
+    expect(cbRes.headers.get("Location")).toBe("/s/demo");
+    const sid = extractCookieValue(getSetCookies(cbRes), "__Host-cns_hub_sid");
+    expect(sid).not.toBeNull();
+
+    const claimedRow = await db
+      .prepare("SELECT github_id, handle, account_state, claimed_at FROM users WHERE github_id = 42001")
+      .first<{ github_id: number; handle: string; account_state: string; claimed_at: number | null }>();
+    expect(claimedRow?.account_state).toBe("active");
+    expect(claimedRow?.claimed_at).not.toBeNull();
+    expect(claimedRow?.handle).toBe("ShadowHero-gh42001");
+
+    const otherRow = await db
+      .prepare("SELECT handle FROM users WHERE github_id = 55555")
+      .first<{ handle: string }>();
+    expect(otherRow?.handle).toBe("ShadowHero");
+
+    // Replaying OAuth callback fails closed
+    const replayCb = await mf.dispatchFetch(
+      `${HUB_ORIGIN}/auth/github/callback?code=test-code-123&state=${encodeURIComponent(state)}`,
+      {
+        redirect: "manual",
+        headers: { Cookie: `__Host-cns_oauth_pkce=${oauthCookie}` },
+      },
+    );
+    expect(replayCb.status).toBe(400);
+
+    // 3. /auth/me returns user + csrf_token
+    const meRes = await mf.dispatchFetch(`${HUB_ORIGIN}/auth/me`, {
+      headers: { Cookie: `__Host-cns_hub_sid=${sid}` },
+    });
+    expect(meRes.status).toBe(200);
+    const me = (await meRes.json()) as { csrf_token: string; user: { github_id: number } };
+    expect(me.user.github_id).toBe(42001);
+    expect(me.csrf_token.length).toBeGreaterThanOrEqual(32);
+
+    // 4. Logout fails closed without Origin / Sec-Fetch-Site / CSRF / Turnstile
+    const badOrigin = await mf.dispatchFetch(`${HUB_ORIGIN}/auth/logout`, {
+      method: "POST",
+      headers: {
+        Origin: "https://evil.example",
+        "Sec-Fetch-Site": "same-origin",
+        Cookie: `__Host-cns_hub_sid=${sid}`,
+        "X-Hub-CSRF": me.csrf_token,
+        "X-Turnstile-Token": "ok",
+      },
+    });
+    expect(badOrigin.status).toBe(403);
+
+    const badCsrf = await mf.dispatchFetch(`${HUB_ORIGIN}/auth/logout`, {
+      method: "POST",
+      headers: {
+        Origin: HUB_ORIGIN,
+        "Sec-Fetch-Site": "same-origin",
+        Cookie: `__Host-cns_hub_sid=${sid}`,
+        "X-Hub-CSRF": "wrong",
+        "X-Turnstile-Token": "ok",
+      },
+    });
+    expect(badCsrf.status).toBe(403);
+
+    mock.turnstileSuccess = false;
+    const badTs = await mf.dispatchFetch(`${HUB_ORIGIN}/auth/logout`, {
+      method: "POST",
+      headers: {
+        Origin: HUB_ORIGIN,
+        "Sec-Fetch-Site": "same-origin",
+        Cookie: `__Host-cns_hub_sid=${sid}`,
+        "X-Hub-CSRF": me.csrf_token,
+        "X-Turnstile-Token": "bad",
+      },
+    });
+    expect(badTs.status).toBe(403);
+
+    mock.turnstileSuccess = true;
+    const goodLogout = await mf.dispatchFetch(`${HUB_ORIGIN}/auth/logout`, {
+      method: "POST",
+      headers: {
+        Origin: HUB_ORIGIN,
+        "Sec-Fetch-Site": "same-origin",
+        Cookie: `__Host-cns_hub_sid=${sid}`,
+        "X-Hub-CSRF": me.csrf_token,
+        "X-Turnstile-Token": "ok",
+      },
+    });
+    expect(goodLogout.status).toBe(200);
+
+    const afterLogout = await mf.dispatchFetch(`${HUB_ORIGIN}/auth/me`, {
+      headers: { Cookie: `__Host-cns_hub_sid=${sid}` },
+    });
+    expect(afterLogout.status).toBe(401);
+
+    // 5. Per-request nonce CSP header on HTML asset responses
+    const html1 = await mf.dispatchFetch(`${HUB_ORIGIN}/`);
+    const html2 = await mf.dispatchFetch(`${HUB_ORIGIN}/`);
+    const csp1 = html1.headers.get("Content-Security-Policy") ?? "";
+    const csp2 = html2.headers.get("Content-Security-Policy") ?? "";
+    const m1 = /'nonce-([A-Za-z0-9_-]+)'/.exec(csp1);
+    const m2 = /'nonce-([A-Za-z0-9_-]+)'/.exec(csp2);
+    expect(m1).not.toBeNull();
+    expect(m2).not.toBeNull();
+    expect(m1![1]).not.toBe(m2![1]);
+    expect(csp1).toContain("img-src 'self' https://avatars.githubusercontent.com");
+  });
+
+  it("blocks private repos in production and allows HUB_ALLOWED_ORGS in staging with staging gate enforcement", async () => {
+    // Private repo blocked in test/prod env (HUB_ALLOW_PRIVATE_REPOS=false)
+    const prodPriv = await postAttestation(
+      makeEnvelope(),
+      signJwt(makeOidcClaims({ repository_visibility: "private" })),
+    );
+    expect(prodPriv.status).toBe(403);
+    expect(((await prodPriv.json()) as { error: string }).error).toBe("private_repo_forbidden");
+
+    const appKeyPair = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const appPrivatePem = appKeyPair.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+    // Spin up staging-configured Miniflare instance
+    const stagingMf = new Miniflare({
+      modules: true,
+      script: workerScript,
+      compatibilityDate: "2026-07-08",
+      bindings: {
+        HUB_ENV: "staging",
+        HUB_ORIGIN,
+        HUB_ALLOW_PRIVATE_REPOS: "true",
+        HUB_ALLOWED_ORGS: "swarmcns,swarmcns-arena",
+        HUB_TURNSTILE_TEST_MODE: "true",
+        HUB_STAGING_GATE_REQUIRED: "true",
+        STAGING_GATE_KEY: STAGING_KEY,
+        GITHUB_APP_ID: "12345",
+        GITHUB_APP_PRIVATE_KEY: appPrivatePem,
+      },
+      d1Databases: { DB: "swarmcns-hub-s202-staging-db" },
+      r2Buckets: { ARTIFACTS: "swarmcns-hub-s202-staging-r2" },
+      queueProducers: { HUB_SYNC_QUEUE: "swarmcns-hub-s202-staging-q" },
+      outboundService: createOutboundHandler(() => mock),
+      assets: {
+        directory: PUBLIC_DIR,
+        binding: "ASSETS",
+        routerConfig: {
+          has_user_worker: true,
+          invoke_user_worker_ahead_of_assets: false,
+          static_routing: {
+            user_worker: ["/api/*", "/auth/*"],
+          },
+        },
+        assetConfig: { not_found_handling: "single-page-application" },
+      },
+    });
+
+    try {
+      const sdb = await stagingMf.getD1Database("DB");
+      const sql = fs.readFileSync(MIGRATION_PATH, "utf8");
+      for (const stmt of splitSqlStatements(sql)) {
+        await sdb.prepare(stmt).run();
+      }
+      await sdb.prepare("PRAGMA foreign_keys = ON").run();
+
+      // Health exempt from staging gate
+      const health = await stagingMf.dispatchFetch(`${HUB_ORIGIN}/api/v1/health`);
+      expect(health.status).toBe(200);
+
+      // Non-health blocked without Access JWT or X-Hub-Staging-Key
+      const blocked = await stagingMf.dispatchFetch(`${HUB_ORIGIN}/api/v1/runtime-status`);
+      expect(blocked.status).toBe(403);
+
+      // Allowed with matching X-Hub-Staging-Key
+      const withKey = await stagingMf.dispatchFetch(`${HUB_ORIGIN}/api/v1/runtime-status`, {
+        headers: { "X-Hub-Staging-Key": STAGING_KEY },
+      });
+      expect(withKey.status).toBe(200);
+
+      // Allowed with Cf-Access-Jwt-Assertion
+      const withAccess = await stagingMf.dispatchFetch(`${HUB_ORIGIN}/api/v1/runtime-status`, {
+        headers: { "Cf-Access-Jwt-Assertion": "hdr.pay.sig" },
+      });
+      expect(withAccess.status).toBe(200);
+
+      // Private repo from disallowed org rejected even in staging
+      const disallowedOrg = await stagingMf.dispatchFetch(`${HUB_ORIGIN}/api/v1/attestations`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${signJwt(makeOidcClaims({ repository: "evil-org/repo", repository_owner: "evil-org", repository_visibility: "private" }))}`,
+          "X-Hub-Staging-Key": STAGING_KEY,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(makeEnvelope({ repo_full_name: "evil-org/repo" })),
+      });
+      expect(disallowedOrg.status).toBe(403);
+      expect(((await disallowedOrg.json()) as { error: string }).error).toBe("private_repo_forbidden");
+
+      // Seed swarm & allow private repo in staging for HUB_ALLOWED_ORGS (also exercises GitHub App RS256 JWT exchange!)
+      await sdb
+        .prepare(
+          `INSERT INTO swarms (
+             id, slug, repo_full_name, github_repo_id, default_branch, title, summary,
+             mode, status, verification_oracle, pinned_workflow_sha, provisional_window_days,
+             external_refs_json, created_at, updated_at
+           ) VALUES ('sw-priv', 'swarmcns-arena/swarm-wars-ctf', 'swarmcns-arena/swarm-wars-ctf',
+                     900001, 'main', 'Private Sim', 'Staging sim', 'duel', 'active',
+                     'deterministic_sandbox', ?, 0, ?, 1, 1)`,
+        )
+        .bind(PINNED_WF_SHA, JSON.stringify({ stage1_workflow_path: STAGE1_WF_PATH }))
+        .run();
+
+      const allowedRaw = Buffer.from(JSON.stringify(makeEnvelope()), "utf8");
+      lastExpectedBodySha = sha256Hex(allowedRaw);
+      const allowedOrg = await stagingMf.dispatchFetch(`${HUB_ORIGIN}/api/v1/attestations`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${signJwt(makeOidcClaims({ repository_visibility: "private" }))}`,
+          "X-Hub-Staging-Key": STAGING_KEY,
+          "Content-Type": "application/json",
+        },
+        body: allowedRaw,
+      });
+      expect(allowedOrg.status).toBe(201);
+      expect(((await allowedOrg.json()) as { status: string }).status).toBe("verified");
+    } finally {
+      await stagingMf.dispose();
+    }
+  });
+});

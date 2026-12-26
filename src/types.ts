@@ -73,6 +73,7 @@ export interface Env {
   OWNER_ADMIN_GITHUB_IDS?: string;
   GROKBOT_BROADCAST_TOKEN?: string;
   HUB_OPS_ADMIN_HMAC_KEY?: string;
+  STAGING_GATE_KEY?: string;
 }
 
 export interface HealthResponse {
@@ -97,4 +98,52 @@ export interface SystemFlagRow {
   key: string;
   value_json: string;
   updated_at: number;
+}
+
+export type AccountState = "shadow_unclaimed" | "active" | "suspended";
+export type EligibilityTier =
+  | "probationary"
+  | "voter_eligible"
+  | "ranked_eligible"
+  | "suspended";
+
+export interface AuthenticatedUser {
+  id: string;
+  github_id: number;
+  handle: string;
+  display_name: string | null;
+  avatar_url: string | null;
+  account_state: AccountState;
+  eligibility_tier: EligibilityTier;
+  is_admin: boolean;
+  total_cred: number;
+  community_cred: number;
+  claimed_at: number | null;
+}
+
+export interface AuthenticatedSession {
+  tokenHash: string;
+  csrfSecretHash: string;
+  expiresAt: number;
+  user: AuthenticatedUser;
+}
+
+export interface VerifiedOidcClaims {
+  iss: string;
+  aud: string;
+  jti: string;
+  exp: number;
+  nbf: number | null;
+  iat: number;
+  repository: string;
+  repository_id: number;
+  repository_owner: string;
+  repository_visibility: "public" | "private" | "internal";
+  run_id: number;
+  run_attempt: number;
+  sha: string;
+  ref: string;
+  job_workflow_ref: string;
+  job_workflow_sha: string;
+  runner_environment: string;
 }

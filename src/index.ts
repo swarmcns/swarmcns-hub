@@ -5,24 +5,18 @@ import {
   getRuntimeStatus,
   recordCronRun,
 } from "./db/client";
+import {
+  applySecurityHeaders,
+  checkStagingGate,
+  generateCspNonce,
+  handleAuthLogout,
+  handleAuthMe,
+  handleGitHubOAuthCallback,
+  handleGitHubOAuthStart,
+  jsonWithHeaders,
+} from "./lib/auth";
+import { handlePostAttestation } from "./routes/attestations";
 import type { Env, HealthResponse, HubQueueMessage } from "./types";
-
-const SECURITY_HEADERS: Record<string, string> = {
-  "X-Content-Type-Options": "nosniff",
-  "Referrer-Policy": "strict-origin-when-cross-origin",
-  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
-};
-
-function jsonResponse(
-  body: unknown,
-  status: number = 200,
-  cacheControl: string = "no-store",
-): Response {
-  const headers = new Headers(SECURITY_HEADERS);
-  headers.set("Content-Type", "application/json; charset=utf-8");
-  headers.set("Cache-Control", cacheControl);
-  return new Response(JSON.stringify(body), { status, headers });
-}
 
 function logEvent(level: "info" | "error", event: string, detail: Record<string, unknown>): void {
   const payload = JSON.stringify({
@@ -38,9 +32,29 @@ function logEvent(level: "info" | "error", event: string, detail: Record<string,
   }
 }
 
+async function handleAuthRequest(request: Request, env: Env, pathname: string): Promise<Response> {
+  if (pathname === "/auth/github/start") {
+    return handleGitHubOAuthStart(request, env);
+  }
+  if (pathname === "/auth/github/callback") {
+    return handleGitHubOAuthCallback(request, env);
+  }
+  if (pathname === "/auth/logout") {
+    return handleAuthLogout(request, env);
+  }
+  if (pathname === "/auth/me") {
+    return handleAuthMe(request, env);
+  }
+  return jsonWithHeaders({ ok: false, error: "not_found", path: pathname }, 404);
+}
+
 async function handleApiRequest(request: Request, env: Env, pathname: string): Promise<Response> {
+  if (pathname === "/api/v1/attestations") {
+    return handlePostAttestation(request, env);
+  }
+
   if (request.method !== "GET" && request.method !== "HEAD") {
-    return jsonResponse({ ok: false, error: "method_not_allowed" }, 405);
+    return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
   }
 
   if (pathname === "/api/v1/health") {
@@ -54,7 +68,7 @@ async function handleApiRequest(request: Request, env: Env, pathname: string): P
         db: "ok",
         timestamp_ms: nowMs,
       };
-      return jsonResponse(body, 200);
+      return jsonWithHeaders(body, 200);
     } catch (err) {
       const message = err instanceof Error ? err.message : "unknown_database_error";
       logEvent("error", "health_check_failed", { env: env.HUB_ENV, error: message });
@@ -66,22 +80,22 @@ async function handleApiRequest(request: Request, env: Env, pathname: string): P
         timestamp_ms: nowMs,
         error: message,
       };
-      return jsonResponse(body, 503);
+      return jsonWithHeaders(body, 503);
     }
   }
 
   if (pathname === "/api/v1/runtime-status") {
     try {
       const status = await getRuntimeStatus(env.DB, env.HUB_ENV, env.HUB_ORIGIN);
-      return jsonResponse(status, 200, "public, max-age=15, stale-while-revalidate=30");
+      return jsonWithHeaders(status, 200, "public, max-age=15, stale-while-revalidate=30");
     } catch (err) {
       const message = err instanceof Error ? err.message : "runtime_status_unavailable";
       logEvent("error", "runtime_status_failed", { env: env.HUB_ENV, error: message });
-      return jsonResponse({ ok: false, error: "runtime_status_unavailable", detail: message }, 503);
+      return jsonWithHeaders({ ok: false, error: "runtime_status_unavailable", detail: message }, 503);
     }
   }
 
-  return jsonResponse({ ok: false, error: "not_found", path: pathname }, 404);
+  return jsonWithHeaders({ ok: false, error: "not_found", path: pathname }, 404);
 }
 
 const KNOWN_QUEUE_KINDS = new Set<HubQueueMessage["kind"]>([
@@ -95,10 +109,30 @@ const KNOWN_QUEUE_KINDS = new Set<HubQueueMessage["kind"]>([
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const gateBlock = await checkStagingGate(request, env, url.pathname);
+    if (gateBlock) {
+      return gateBlock;
+    }
+
+    if (url.pathname.startsWith("/auth/")) {
+      return handleAuthRequest(request, env, url.pathname);
+    }
     if (url.pathname.startsWith("/api/")) {
       return handleApiRequest(request, env, url.pathname);
     }
-    return env.ASSETS.fetch(request);
+
+    const assetRes = await env.ASSETS.fetch(request);
+    const contentType = assetRes.headers.get("Content-Type") ?? "";
+    if (contentType.toLowerCase().includes("text/html")) {
+      const nonce = generateCspNonce();
+      const headers = applySecurityHeaders(new Headers(assetRes.headers), nonce);
+      return new Response(assetRes.body, {
+        status: assetRes.status,
+        statusText: assetRes.statusText,
+        headers,
+      });
+    }
+    return assetRes;
   },
 
   async queue(batch: MessageBatch<HubQueueMessage>, env: Env): Promise<void> {
