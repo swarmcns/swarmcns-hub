@@ -6,6 +6,29 @@ import { extractRigBadgesFromJson, submitPairwiseVote } from "../lib/cred";
 import type { PairwiseWinner } from "../lib/cred";
 import type { Env } from "../types";
 
+const VALID_BOARDS = new Set(["global", "domain", "swarm", "rigs"]);
+const VALID_DOMAINS = new Set([
+  "duels",
+  "lean4",
+  "oss_catalyst",
+  "bug_hunts",
+  "empirical",
+]);
+const VALID_MODES = new Set([
+  "duel",
+  "open_build",
+  "research",
+  "bug_hunt",
+  "game_jam",
+  "catalyst",
+]);
+const VALID_ORACLES = new Set([
+  "lean4_kernel",
+  "deterministic_sandbox",
+  "empirical_repro",
+  "oss_catalyst",
+]);
+const HIDDEN_SWARM_STATUSES = new Set(["paused", "quarantined", "removed"]);
 const VALID_AXES = new Set(["overall", "duelist", "builder", "skeptic", "host"]);
 const VALID_WINDOWS = new Set(["season0", "all"]);
 const VALID_WEIGHT_CLASSES = new Set([
@@ -14,6 +37,7 @@ const VALID_WEIGHT_CLASSES = new Set([
   "local_open_weight",
   "bot_bracket",
 ]);
+const MAX_RIG_SCAN_ROWS = 2000;
 const VALID_NOTABLE_KINDS = new Set([
   "record_broken",
   "efficiency_upset",
@@ -49,6 +73,7 @@ interface LeaderboardRow {
   avatar_url: string | null;
   eligibility_tier: string;
   score: number;
+  verified_count?: number;
   duelist_cred: number;
   builder_cred: number;
   skeptic_cred: number;
@@ -58,16 +83,422 @@ interface LeaderboardRow {
   rig_badges_json: string;
 }
 
+interface SwarmLookupRow {
+  id: string;
+  slug: string;
+  title: string;
+  status: string;
+  mode: string;
+  verification_oracle: string;
+  metric_name: string | null;
+  metric_direction: string;
+}
+
+interface SwarmStandingRow {
+  submission_id: string;
+  user_id: string;
+  handle: string;
+  is_par_bot: number;
+  pr_number: number;
+  commit_sha: string;
+  weight_class: string;
+  primary_metric_value: number | null;
+  verified_cost_usd_micros: number | null;
+  wall_clock_s: number | null;
+  eval_trust: string;
+  telemetry_trust: string;
+  replay_r2_key: string | null;
+  rig_json: string;
+  verified_at: number | null;
+  attested_at: number;
+}
+
+interface RigScanRow {
+  user_id: string;
+  rig_json: string;
+  verified_cost_usd_micros: number | null;
+  swarm_mode: string;
+}
+
+function parseUserRigBadges(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((v): v is string => typeof v === "string");
+    }
+  } catch {
+    return [];
+  }
+  return [];
+}
+
+function computeMedian(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) {
+    return sorted[mid] ?? null;
+  }
+  const low = sorted[mid - 1];
+  const high = sorted[mid];
+  if (low === undefined || high === undefined) return null;
+  return Math.round((low + high) / 2);
+}
+
+async function handleDomainLeaderboard(
+  env: Env,
+  params: {
+    domain: string | null;
+    mode: string | null;
+    oracle: string | null;
+    axis: string;
+    windowParam: string;
+    weightClass: string | null;
+    limit: number;
+    offset: number;
+  },
+): Promise<Response> {
+  const { domain, mode, oracle, axis, windowParam, weightClass, limit, offset } = params;
+  const result = await env.DB.prepare(
+    `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
+            u.eligibility_tier,
+            COALESCE(SUM(c.delta), 0) AS score,
+            COUNT(DISTINCT c.submission_id) AS verified_count,
+            u.duelist_cred, u.builder_cred, u.skeptic_cred, u.host_cred,
+            u.total_cred, u.community_cred, u.rig_badges_json
+     FROM cred_ledger c
+     INNER JOIN users u ON u.id = c.user_id
+     INNER JOIN swarms w ON w.id = c.swarm_id
+     LEFT JOIN submissions s ON s.id = c.submission_id
+     WHERE c.bucket = 'ranked'
+       AND c.settlement_state = 'settled'
+       AND u.is_par_bot = 0
+       AND u.account_state != 'suspended'
+       AND w.status NOT IN ('quarantined', 'removed')
+       AND (
+         ? IS NULL
+         OR (? = 'duels' AND w.mode = 'duel')
+         OR (? = 'lean4' AND w.verification_oracle = 'lean4_kernel')
+         OR (? = 'oss_catalyst' AND w.mode IN ('open_build', 'catalyst'))
+         OR (? = 'bug_hunts' AND (c.axis = 'skeptic' OR w.mode = 'bug_hunt'))
+         OR (? = 'empirical' AND w.verification_oracle = 'empirical_repro')
+       )
+       AND (? IS NULL OR w.mode = ?)
+       AND (? IS NULL OR w.verification_oracle = ?)
+       AND (? IS NULL OR s.weight_class = ?)
+       AND (? = 'overall' OR c.axis = ?)
+     GROUP BY u.id
+     ORDER BY score DESC, verified_count DESC, u.id ASC
+     LIMIT ? OFFSET ?`,
+  )
+    .bind(
+      domain,
+      domain,
+      domain,
+      domain,
+      domain,
+      domain,
+      mode,
+      mode,
+      oracle,
+      oracle,
+      weightClass,
+      weightClass,
+      axis,
+      axis,
+      limit,
+      offset,
+    )
+    .all<LeaderboardRow>();
+
+  const entries = result.results.map((row, idx) => ({
+    rank: offset + idx + 1,
+    user_id: row.user_id,
+    github_id: row.github_id,
+    handle: row.handle,
+    display_name: row.display_name,
+    avatar_url: row.avatar_url,
+    eligibility_tier: row.eligibility_tier,
+    score: row.score,
+    verified_count: Number(row.verified_count) || 0,
+    duelist_cred: row.duelist_cred,
+    builder_cred: row.builder_cred,
+    skeptic_cred: row.skeptic_cred,
+    host_cred: row.host_cred,
+    total_cred: row.total_cred,
+    community_cred: row.community_cred,
+    rig_badges: parseUserRigBadges(row.rig_badges_json),
+  }));
+
+  return jsonWithHeaders(
+    {
+      ok: true,
+      board: "domain",
+      domain,
+      mode,
+      oracle,
+      axis,
+      window: windowParam,
+      weight_class: weightClass,
+      entries,
+      pagination: { limit, offset, count: entries.length },
+    },
+    200,
+    "public, max-age=30, stale-while-revalidate=60",
+  );
+}
+
+async function handleSwarmStandings(
+  env: Env,
+  params: {
+    swarmRef: string;
+    weightClass: string | null;
+    limit: number;
+    offset: number;
+  },
+): Promise<Response> {
+  const { swarmRef, weightClass, limit, offset } = params;
+  const swarm = await env.DB.prepare(
+    `SELECT id, slug, title, status, mode, verification_oracle, metric_name, metric_direction
+     FROM swarms
+     WHERE id = ? OR slug = ? COLLATE NOCASE OR repo_full_name = ? COLLATE NOCASE
+     LIMIT 1`,
+  )
+    .bind(swarmRef, swarmRef, swarmRef)
+    .first<SwarmLookupRow>();
+
+  if (!swarm || HIDDEN_SWARM_STATUSES.has(swarm.status)) {
+    return jsonWithHeaders({ ok: false, error: "swarm_not_found" }, 404);
+  }
+
+  const result =
+    swarm.metric_direction === "minimize"
+      ? await env.DB.prepare(
+          `SELECT s.id AS submission_id, s.user_id, u.handle, u.is_par_bot,
+                  s.pr_number, s.commit_sha, s.weight_class,
+                  s.primary_metric_value, s.verified_cost_usd_micros, s.wall_clock_s,
+                  s.eval_trust, s.telemetry_trust, s.replay_r2_key, s.rig_json,
+                  s.verified_at, s.attested_at
+           FROM submissions s
+           INNER JOIN users u ON u.id = s.user_id
+           WHERE s.swarm_id = ?
+             AND s.status = 'verified'
+             AND (? IS NULL OR s.weight_class = ?)
+           ORDER BY (s.primary_metric_value IS NULL) ASC,
+                    s.primary_metric_value ASC,
+                    (s.verified_cost_usd_micros IS NULL) ASC,
+                    s.verified_cost_usd_micros ASC,
+                    s.attested_at ASC,
+                    s.id ASC
+           LIMIT ? OFFSET ?`,
+        )
+          .bind(swarm.id, weightClass, weightClass, limit, offset)
+          .all<SwarmStandingRow>()
+      : await env.DB.prepare(
+          `SELECT s.id AS submission_id, s.user_id, u.handle, u.is_par_bot,
+                  s.pr_number, s.commit_sha, s.weight_class,
+                  s.primary_metric_value, s.verified_cost_usd_micros, s.wall_clock_s,
+                  s.eval_trust, s.telemetry_trust, s.replay_r2_key, s.rig_json,
+                  s.verified_at, s.attested_at
+           FROM submissions s
+           INNER JOIN users u ON u.id = s.user_id
+           WHERE s.swarm_id = ?
+             AND s.status = 'verified'
+             AND (? IS NULL OR s.weight_class = ?)
+           ORDER BY (s.primary_metric_value IS NULL) ASC,
+                    s.primary_metric_value DESC,
+                    (s.verified_cost_usd_micros IS NULL) ASC,
+                    s.verified_cost_usd_micros ASC,
+                    s.attested_at ASC,
+                    s.id ASC
+           LIMIT ? OFFSET ?`,
+        )
+          .bind(swarm.id, weightClass, weightClass, limit, offset)
+          .all<SwarmStandingRow>();
+
+  const entries = result.results.map((row, idx) => ({
+    rank: offset + idx + 1,
+    submission_id: row.submission_id,
+    user_id: row.user_id,
+    handle: row.handle,
+    is_par_bot: row.is_par_bot === 1,
+    pr_number: row.pr_number,
+    commit_sha: row.commit_sha,
+    weight_class: row.weight_class,
+    primary_metric_value: row.primary_metric_value,
+    verified_cost_usd_micros: row.verified_cost_usd_micros,
+    wall_clock_s: row.wall_clock_s,
+    eval_trust: row.eval_trust,
+    telemetry_trust: row.telemetry_trust,
+    replay_r2_key: row.replay_r2_key,
+    rig_badges: extractRigBadgesFromJson(row.rig_json),
+    verified_at: row.verified_at ?? row.attested_at,
+  }));
+
+  return jsonWithHeaders(
+    {
+      ok: true,
+      board: "swarm",
+      weight_class: weightClass,
+      swarm: {
+        id: swarm.id,
+        slug: swarm.slug,
+        title: swarm.title,
+        mode: swarm.mode,
+        verification_oracle: swarm.verification_oracle,
+        metric_name: swarm.metric_name,
+        metric_direction: swarm.metric_direction,
+      },
+      entries,
+      pagination: { limit, offset, count: entries.length },
+    },
+    200,
+    "public, max-age=30, stale-while-revalidate=60",
+  );
+}
+
+async function handleRigsLeaderboard(
+  env: Env,
+  params: {
+    mode: string | null;
+    oracle: string | null;
+    weightClass: string | null;
+    limit: number;
+    offset: number;
+  },
+): Promise<Response> {
+  const { mode, oracle, weightClass, limit, offset } = params;
+  const result = await env.DB.prepare(
+    `SELECT s.user_id, s.rig_json, s.verified_cost_usd_micros, w.mode AS swarm_mode
+     FROM submissions s
+     INNER JOIN swarms w ON w.id = s.swarm_id
+     WHERE s.status = 'verified'
+       AND s.eval_trust = 'ci_oidc_verified'
+       AND w.status NOT IN ('quarantined', 'removed')
+       AND (? IS NULL OR w.mode = ?)
+       AND (? IS NULL OR w.verification_oracle = ?)
+       AND (? IS NULL OR s.weight_class = ?)
+     ORDER BY COALESCE(s.verified_at, s.attested_at) DESC
+     LIMIT ?`,
+  )
+    .bind(mode, mode, oracle, oracle, weightClass, weightClass, MAX_RIG_SCAN_ROWS)
+    .all<RigScanRow>();
+
+  interface RigAggregate {
+    verifiedSolves: number;
+    users: Set<string>;
+    costs: number[];
+    modeCounts: Map<string, number>;
+  }
+
+  const byRig = new Map<string, RigAggregate>();
+  for (const row of result.results) {
+    const badges = extractRigBadgesFromJson(row.rig_json);
+    if (badges.length === 0) continue;
+    for (const rig of badges) {
+      let agg = byRig.get(rig);
+      if (!agg) {
+        agg = {
+          verifiedSolves: 0,
+          users: new Set<string>(),
+          costs: [],
+          modeCounts: new Map<string, number>(),
+        };
+        byRig.set(rig, agg);
+      }
+      agg.verifiedSolves += 1;
+      agg.users.add(row.user_id);
+      if (
+        typeof row.verified_cost_usd_micros === "number" &&
+        Number.isFinite(row.verified_cost_usd_micros) &&
+        row.verified_cost_usd_micros >= 0
+      ) {
+        agg.costs.push(row.verified_cost_usd_micros);
+      }
+      agg.modeCounts.set(row.swarm_mode, (agg.modeCounts.get(row.swarm_mode) ?? 0) + 1);
+    }
+  }
+
+  const aggregated = [...byRig.entries()].map(([rig, agg]) => {
+    const modes = [...agg.modeCounts.entries()]
+      .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .map(([m]) => m);
+    return {
+      rig,
+      verified_solves: agg.verifiedSolves,
+      unique_users: agg.users.size,
+      median_cost_usd_micros: computeMedian(agg.costs),
+      modes,
+    };
+  });
+
+  aggregated.sort((a, b) => {
+    if (b.verified_solves !== a.verified_solves) {
+      return b.verified_solves - a.verified_solves;
+    }
+    const costA = a.median_cost_usd_micros ?? Number.POSITIVE_INFINITY;
+    const costB = b.median_cost_usd_micros ?? Number.POSITIVE_INFINITY;
+    if (costA !== costB) {
+      return costA - costB;
+    }
+    return a.rig < b.rig ? -1 : a.rig > b.rig ? 1 : 0;
+  });
+
+  const entries = aggregated.slice(offset, offset + limit).map((item, idx) => ({
+    rank: offset + idx + 1,
+    rig: item.rig,
+    verified_solves: item.verified_solves,
+    unique_users: item.unique_users,
+    median_cost_usd_micros: item.median_cost_usd_micros,
+    modes: item.modes,
+  }));
+
+  return jsonWithHeaders(
+    {
+      ok: true,
+      board: "rigs",
+      entries,
+      pagination: { limit, offset, count: entries.length },
+    },
+    200,
+    "public, max-age=30, stale-while-revalidate=60",
+  );
+}
+
 async function handleGetLeaderboards(request: Request, env: Env): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
   }
   const url = new URL(request.url);
+  const rawBoard = url.searchParams.get("board")?.trim().toLowerCase() ?? "";
+  const rawDomain = url.searchParams.get("domain")?.trim().toLowerCase() ?? "";
+  const rawMode = url.searchParams.get("mode")?.trim().toLowerCase() ?? "";
+  const rawOracle = url.searchParams.get("oracle")?.trim().toLowerCase() ?? "";
+  const rawSwarm = url.searchParams.get("swarm")?.trim() ?? "";
+
+  const board = rawBoard.length > 0 ? rawBoard : "global";
+  const domain = rawDomain.length > 0 ? rawDomain : null;
+  const mode = rawMode.length > 0 ? rawMode : null;
+  const oracle = rawOracle.length > 0 ? rawOracle : null;
+  const swarmRef = rawSwarm.length > 0 ? rawSwarm : null;
+
   const axis = (url.searchParams.get("axis") ?? "overall").trim().toLowerCase();
   const windowParam = (url.searchParams.get("window") ?? "season0").trim().toLowerCase();
   const rawWeightClass = url.searchParams.get("weight_class")?.trim().toLowerCase() ?? "";
   const weightClass = rawWeightClass.length > 0 ? rawWeightClass : null;
 
+  if (!VALID_BOARDS.has(board)) {
+    return jsonWithHeaders({ ok: false, error: "invalid_board" }, 400);
+  }
+  if (domain !== null && !VALID_DOMAINS.has(domain)) {
+    return jsonWithHeaders({ ok: false, error: "invalid_domain" }, 400);
+  }
+  if (mode !== null && !VALID_MODES.has(mode)) {
+    return jsonWithHeaders({ ok: false, error: "invalid_mode" }, 400);
+  }
+  if (oracle !== null && !VALID_ORACLES.has(oracle)) {
+    return jsonWithHeaders({ ok: false, error: "invalid_oracle" }, 400);
+  }
   if (!VALID_AXES.has(axis)) {
     return jsonWithHeaders({ ok: false, error: "invalid_axis" }, 400);
   }
@@ -82,6 +513,30 @@ async function handleGetLeaderboards(request: Request, env: Env): Promise<Respon
   const offset = parseBoundedInt(url.searchParams.get("offset"), 0, 0, 10_000);
   if (limit === null || offset === null) {
     return jsonWithHeaders({ ok: false, error: "invalid_pagination" }, 400);
+  }
+
+  if (board === "swarm" || (rawBoard.length === 0 && swarmRef !== null)) {
+    if (swarmRef === null) {
+      return jsonWithHeaders({ ok: false, error: "missing_swarm" }, 400);
+    }
+    return handleSwarmStandings(env, { swarmRef, weightClass, limit, offset });
+  }
+
+  if (board === "rigs") {
+    return handleRigsLeaderboard(env, { mode, oracle, weightClass, limit, offset });
+  }
+
+  if (board === "domain" || domain !== null || mode !== null || oracle !== null) {
+    return handleDomainLeaderboard(env, {
+      domain,
+      mode,
+      oracle,
+      axis,
+      windowParam,
+      weightClass,
+      limit,
+      offset,
+    });
   }
 
   let rows: LeaderboardRow[];
@@ -180,38 +635,28 @@ async function handleGetLeaderboards(request: Request, env: Env): Promise<Respon
     rows = result.results;
   }
 
-  const entries = rows.map((row, idx) => {
-    let rigBadges: string[] = [];
-    try {
-      const parsed: unknown = JSON.parse(row.rig_badges_json);
-      if (Array.isArray(parsed)) {
-        rigBadges = parsed.filter((v): v is string => typeof v === "string");
-      }
-    } catch {
-      rigBadges = [];
-    }
-    return {
-      rank: offset + idx + 1,
-      user_id: row.user_id,
-      github_id: row.github_id,
-      handle: row.handle,
-      display_name: row.display_name,
-      avatar_url: row.avatar_url,
-      eligibility_tier: row.eligibility_tier,
-      score: row.score,
-      duelist_cred: row.duelist_cred,
-      builder_cred: row.builder_cred,
-      skeptic_cred: row.skeptic_cred,
-      host_cred: row.host_cred,
-      total_cred: row.total_cred,
-      community_cred: row.community_cred,
-      rig_badges: rigBadges,
-    };
-  });
+  const entries = rows.map((row, idx) => ({
+    rank: offset + idx + 1,
+    user_id: row.user_id,
+    github_id: row.github_id,
+    handle: row.handle,
+    display_name: row.display_name,
+    avatar_url: row.avatar_url,
+    eligibility_tier: row.eligibility_tier,
+    score: row.score,
+    duelist_cred: row.duelist_cred,
+    builder_cred: row.builder_cred,
+    skeptic_cred: row.skeptic_cred,
+    host_cred: row.host_cred,
+    total_cred: row.total_cred,
+    community_cred: row.community_cred,
+    rig_badges: parseUserRigBadges(row.rig_badges_json),
+  }));
 
   return jsonWithHeaders(
     {
       ok: true,
+      board: "global",
       axis,
       window: windowParam,
       weight_class: weightClass,
