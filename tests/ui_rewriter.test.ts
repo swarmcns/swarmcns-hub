@@ -189,7 +189,7 @@ describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
                                created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, 'open_build', 'quarantined', 'community',
                    'deterministic_sandbox', 'pr_proof_only', 'pass_fail',
-                   'community', 'unranked', ?, ?)`,
+                   'none', 'unranked', ?, ?)`,
         )
         .bind(
           "sw-quar",
