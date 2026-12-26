@@ -3,10 +3,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { scanRepository } from "../scripts/lint-invariants.mjs";
+import { bundleWorkerWithWasm } from "./helpers/bundleWorker";
 import {
   escapeHtmlAttr,
   isOgRewritePath,
@@ -59,22 +59,11 @@ describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
   let db: D1Database;
 
   beforeAll(async () => {
-    const bundled = await build({
-      entryPoints: [path.join(REPO_ROOT, "src", "index.ts")],
-      bundle: true,
-      format: "esm",
-      platform: "browser",
-      target: "es2022",
-      write: false,
-    });
-    const script = bundled.outputFiles[0]?.text;
-    if (!script) {
-      throw new Error("esbuild produced empty Worker bundle");
-    }
+    const bundled = await bundleWorkerWithWasm(REPO_ROOT);
 
     mf = new Miniflare({
-      modules: true,
-      script,
+      modules: bundled.modules,
+      modulesRoot: bundled.modulesRoot,
       compatibilityDate: "2026-07-08",
       bindings: {
         HUB_ENV: "test",

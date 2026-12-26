@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { resvgWasmModule } from "@cf-wasm/resvg/workerd";
 import {
   checkDatabaseHealth,
   recordCronRun,
@@ -21,8 +22,10 @@ import { handleAdminRoute } from "./routes/admin";
 import { handlePostAttestation } from "./routes/attestations";
 import { handleChallengesRoute } from "./routes/challenges";
 import { handleLeaderboardRoute } from "./routes/leaderboards";
+import { handleMediaRequest, isMediaRoute } from "./routes/media";
 import { handleSwarmsRoute } from "./routes/swarms";
 import { handleUsersRoute } from "./routes/users";
+import { configureResvgWasm, processRenderOgQueueJob } from "./lib/ogRenderer";
 import { handleSyncQueueMessage, runScheduledRepoSync } from "./lib/sync";
 import { handleOgRewriteRequest, isOgRewritePath } from "./lib/ogRewriter";
 import type { Env, HealthResponse, HubQueueMessage } from "./types";
@@ -172,6 +175,10 @@ export default {
       return handleApiRequest(request, env, url.pathname);
     }
 
+    if (isMediaRoute(url.pathname)) {
+      return handleMediaRequest(request, env, url);
+    }
+
     if (isOgRewritePath(url.pathname) && (request.method === "GET" || request.method === "HEAD")) {
       return handleOgRewriteRequest(request, env, url);
     }
@@ -204,6 +211,44 @@ export default {
       }
       if (body.kind === "github_sync" || body.kind === "moderate_listing") {
         await handleSyncQueueMessage(message, env);
+        continue;
+      }
+      if (body.kind === "render_og_png") {
+        const notableResultId = body.notable_result_id?.trim() ?? "";
+        if (!notableResultId) {
+          logEvent("error", "queue_render_og_missing_id", {
+            env: env.HUB_ENV,
+            queue: batch.queue,
+            id: message.id,
+          });
+          message.ack();
+          continue;
+        }
+        try {
+          await configureResvgWasm(resvgWasmModule);
+          const result = await processRenderOgQueueJob(env, notableResultId);
+          logEvent(result.ok ? "info" : "error", "queue_render_og_completed", {
+            env: env.HUB_ENV,
+            queue: batch.queue,
+            id: message.id,
+            notable_result_id: notableResultId,
+            ok: result.ok,
+            skipped_reason: result.skippedReason ?? null,
+            key: result.key ?? null,
+            bytes: result.bytes ?? null,
+          });
+          message.ack();
+        } catch (err) {
+          const error = err instanceof Error ? err.message : "render_og_failed";
+          logEvent("error", "queue_render_og_failed", {
+            env: env.HUB_ENV,
+            queue: batch.queue,
+            id: message.id,
+            notable_result_id: notableResultId,
+            error,
+          });
+          message.retry({ delaySeconds: 30 });
+        }
         continue;
       }
       logEvent("info", "queue_message_received", {

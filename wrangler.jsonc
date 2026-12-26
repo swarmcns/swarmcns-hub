@@ -19,6 +19,7 @@
       "/og/*",
       "/u/*/badge.svg",
       "/feed.atom",
+      "/feed/weekly.atom",
       "/h/*",
       "/s/*",
       "/@*"

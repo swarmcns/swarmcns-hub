@@ -5,9 +5,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
-import { build } from "esbuild";
 import { Miniflare, Response as MfResponse } from "miniflare";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { bundleWorkerWithWasm, type BundledWorkerWithWasm } from "./helpers/bundleWorker";
 import {
   buildCspHeader,
   computePkceChallenge,
@@ -306,7 +306,7 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
   let mf: Miniflare;
   let db: D1Database;
   let r2: Awaited<ReturnType<Miniflare["getR2Bucket"]>>;
-  let workerScript: string;
+  let workerBundle: BundledWorkerWithWasm;
   let rsaPublicJwk: JsonWebKey & { kid: string; alg: string; use: string };
   let rsaPrivateKey: crypto.KeyObject;
   let mock: MockState;
@@ -552,22 +552,12 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
     const jwk = pair.publicKey.export({ format: "jwk" }) as JsonWebKey;
     rsaPublicJwk = { ...jwk, kid: OIDC_KID, alg: "RS256", use: "sig" };
 
-    const bundled = await build({
-      entryPoints: [path.join(REPO_ROOT, "src", "index.ts")],
-      bundle: true,
-      format: "esm",
-      platform: "browser",
-      target: "es2022",
-      write: false,
-    });
-    const script = bundled.outputFiles[0]?.text;
-    if (!script) throw new Error("esbuild produced empty bundle");
-    workerScript = script;
+    workerBundle = await bundleWorkerWithWasm(REPO_ROOT);
 
     mock = defaultMockState();
     mf = new Miniflare({
-      modules: true,
-      script: workerScript,
+      modules: workerBundle.modules,
+      modulesRoot: workerBundle.modulesRoot,
       compatibilityDate: "2026-07-08",
       bindings: {
         HUB_ENV: "test",
@@ -937,8 +927,8 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
 
     // Spin up staging-configured Miniflare instance
     const stagingMf = new Miniflare({
-      modules: true,
-      script: workerScript,
+      modules: workerBundle.modules,
+      modulesRoot: workerBundle.modulesRoot,
       compatibilityDate: "2026-07-08",
       bindings: {
         HUB_ENV: "staging",
