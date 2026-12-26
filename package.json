@@ -1,0 +1,35 @@
+{
+  "name": "swarmcns-hub",
+  "version": "0.1.0",
+  "private": true,
+  "description": "SwarmCNS Hub (hub.swarmcns.ai) — Open community registry of live joinable SwarmCNS swarms and Swarm Duels (Cloudflare Workers + D1 + R2, Apache-2.0).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "types": "wrangler types",
+    "typecheck": "tsc --noEmit",
+    "lint:invariants": "node scripts/lint-invariants.mjs",
+    "test": "vitest run",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:staging": "wrangler d1 migrations apply DB --env staging",
+    "db:migrate:preview": "wrangler d1 migrations apply DB --env preview",
+    "check": "npm run lint:invariants && npm run typecheck && npm test",
+    "dry-run": "wrangler deploy --dry-run",
+    "dry-run:staging": "wrangler deploy --dry-run --env staging",
+    "dry-run:preview": "wrangler deploy --dry-run --env preview"
+  },
+  "dependencies": {
+    "@cf-wasm/resvg": "^0.3.2"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250601.0",
+    "miniflare": "^4.20250601.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.20.0"
+  }
+}
