@@ -87,9 +87,10 @@ async function makeSignedRequest(params: {
   query?: string;
   body?: unknown;
   scope: string;
+  nowMs?: number;
 }): Promise<Request> {
   const rawBody = params.body !== undefined ? JSON.stringify(params.body) : "";
-  const ts = String(Math.floor(Date.now() / 1000));
+  const ts = String(Math.floor((params.nowMs ?? Date.now()) / 1000));
   const nonce = `nonce-${crypto.randomUUID()}`;
   const sig = await computeAdminHmacSignature({
     secret: HMAC_KEY,
@@ -498,6 +499,7 @@ describe("S3-04 Broadcast Engine, Syndication Routes & Biweekly Hero Rotation", 
       pathname: "/api/v1/broadcasts",
       query: "?channel=x_grokbot",
       scope: "ops:read",
+      nowMs,
     });
     const listRes = await handleBroadcastsRoute(listReq, env, "/api/v1/broadcasts", nowMs);
     expect(listRes?.status).toBe(200);
@@ -509,6 +511,7 @@ describe("S3-04 Broadcast Engine, Syndication Routes & Biweekly Hero Rotation", 
       pathname: "/api/v1/broadcasts/lease",
       body: { channel: "x_grokbot" },
       scope: "ops:read",
+      nowMs,
     });
     expect(
       (await handleBroadcastsRoute(denyLeaseReq, env, "/api/v1/broadcasts/lease", nowMs))?.status,
