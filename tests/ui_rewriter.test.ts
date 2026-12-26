@@ -291,9 +291,12 @@ describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
 
   it("enforces static asset CSP headers and zero lint-invariants violations across src/ and public/", () => {
     const headersText = fs.readFileSync(path.join(PUBLIC_DIR, "_headers"), "utf8");
-    expect(headersText).toContain("script-src 'self'");
+    expect(headersText).toContain("script-src 'self' https://challenges.cloudflare.com");
+    expect(headersText).toContain("frame-src https://challenges.cloudflare.com");
     expect(headersText).toContain("style-src 'self'");
     expect(headersText).toContain("frame-ancestors 'none'");
+    expect(headersText).not.toContain("'unsafe-inline'");
+    expect(headersText).not.toContain("'unsafe-eval'");
 
     const { filesScanned, violations } = scanRepository(REPO_ROOT);
     expect(filesScanned).toBeGreaterThan(10);
@@ -318,5 +321,19 @@ describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
     expect(appJsText).toMatch(/apiRequest\("POST",\s*"\/auth\/logout",\s*\{\}\)\.then\(function\s*\(res\)\s*\{\s*if\s*\(res\.ok\)/);
     expect(appJsText).toContain('id: "repro_failure", label: "Reproducibility Failure (Class A · Machine-Verifiable)"');
     expect(appJsText).not.toContain('id: "repro_failure", label: "Reproducibility Failure (Class B · Steward-Triaged)"');
+
+    // Zero fake demo replay or hardcoded Turnstile test-token UI literals.
+    const replayJsText = fs.readFileSync(path.join(PUBLIC_DIR, "replay.js"), "utf8");
+    expect(appJsText).not.toContain("buildDemoReplay");
+    expect(replayJsText).not.toContain("buildDemoReplay");
+    expect(appJsText).not.toContain("Demo Preview");
+    expect(replayJsText).not.toContain("Demo Preview");
+    expect(appJsText).not.toContain("1x00000000000000000000AA");
+    expect(replayJsText).not.toContain("1x00000000000000000000AA");
+    expect(appJsText).not.toContain("Turnstile Token (test mode:");
+    expect(appJsText).toContain("/api/v1/replays/");
+    expect(appJsText).toContain("No verified match replays recorded yet.");
+    expect(appJsText).toContain("mountTurnstileWidget");
+    expect(appJsText).toContain("getTurnstileSubmissionToken");
   });
 });

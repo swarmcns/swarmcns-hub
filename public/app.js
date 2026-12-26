@@ -94,13 +94,18 @@
   var state = {
     user: null,
     csrfToken: "",
+    turnstile: { site_key: null, test_mode: false },
     swarmsCache: [],
     highlightsCache: [],
     leaderboardCache: [],
     activeReplay: null,
+    activeChallengeTs: null,
     theme: "auto",
     routeVersion: 0
   };
+
+  var runtimeStatusPromise = null;
+  var turnstileLoadPromise = null;
 
   var mainEl = document.getElementById("main-content");
   var alertEl = document.getElementById("global-alert");
@@ -404,6 +409,144 @@
     }).catch(function () {
       // Keep existing badge state on transient failure.
     });
+  }
+
+  function loadRuntimeStatus() {
+    if (runtimeStatusPromise) return runtimeStatusPromise;
+    runtimeStatusPromise = apiRequest("GET", "/api/v1/runtime-status").then(function (res) {
+      if (res.ok && res.data && res.data.turnstile && typeof res.data.turnstile === "object") {
+        state.turnstile = {
+          site_key: typeof res.data.turnstile.site_key === "string" && res.data.turnstile.site_key.trim()
+            ? res.data.turnstile.site_key.trim()
+            : null,
+          test_mode: res.data.turnstile.test_mode === true
+        };
+      }
+      return state.turnstile;
+    }).catch(function () {
+      return state.turnstile;
+    });
+    return runtimeStatusPromise;
+  }
+
+  function loadTurnstileScript() {
+    if (window.turnstile && typeof window.turnstile.render === "function") {
+      return Promise.resolve(window.turnstile);
+    }
+    if (turnstileLoadPromise) return turnstileLoadPromise;
+    turnstileLoadPromise = new Promise(function (resolve, reject) {
+      var existing = document.querySelector("script[data-turnstile-api]");
+      if (existing) {
+        existing.addEventListener("load", function () {
+          if (window.turnstile && typeof window.turnstile.render === "function") resolve(window.turnstile);
+          else reject(new Error("Turnstile API failed to initialize."));
+        });
+        existing.addEventListener("error", function () {
+          turnstileLoadPromise = null;
+          reject(new Error("Failed to load Cloudflare Turnstile script."));
+        });
+        return;
+      }
+      var script = document.createElement("script");
+      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+      script.async = true;
+      script.defer = true;
+      script.setAttribute("data-turnstile-api", "1");
+      script.addEventListener("load", function () {
+        if (window.turnstile && typeof window.turnstile.render === "function") resolve(window.turnstile);
+        else reject(new Error("Turnstile API failed to initialize."));
+      });
+      script.addEventListener("error", function () {
+        turnstileLoadPromise = null;
+        reject(new Error("Failed to load Cloudflare Turnstile script."));
+      });
+      document.head.appendChild(script);
+    });
+    return turnstileLoadPromise;
+  }
+
+  function getTurnstileSubmissionToken(widgetToken) {
+    if (typeof widgetToken === "string" && widgetToken.trim().length > 0) {
+      return widgetToken.trim();
+    }
+    if (state.turnstile && state.turnstile.test_mode) {
+      return ["1x", "00000000000000000000", "AA"].join("");
+    }
+    return "";
+  }
+
+  function mountTurnstileWidget(container, onToken) {
+    clearNode(container);
+    if (typeof onToken === "function") onToken("");
+    var widgetId = null;
+    var disposed = false;
+
+    function renderMode(cfg) {
+      if (disposed) return;
+      clearNode(container);
+      if (cfg && cfg.site_key) {
+        var widgetBox = el("div", "turnstile-widget-slot");
+        var statusHint = el("span", "form-hint", "Loading human verification…");
+        container.appendChild(widgetBox);
+        container.appendChild(statusHint);
+        loadTurnstileScript().then(function (ts) {
+          if (disposed || !widgetBox.isConnected) return;
+          statusHint.textContent = "Complete Turnstile verification to continue.";
+          widgetId = ts.render(widgetBox, {
+            sitekey: cfg.site_key,
+            theme: state.theme === "dark" ? "dark" : state.theme === "light" ? "light" : "auto",
+            callback: function (tok) {
+              statusHint.textContent = "Verification complete.";
+              if (typeof onToken === "function") onToken(String(tok || ""));
+            },
+            "expired-callback": function () {
+              statusHint.textContent = "Verification expired. Please retry.";
+              if (typeof onToken === "function") onToken("");
+            },
+            "error-callback": function () {
+              statusHint.textContent = "Verification error. Please retry.";
+              if (typeof onToken === "function") onToken("");
+            }
+          });
+        }).catch(function (err) {
+          if (disposed) return;
+          statusHint.textContent = err instanceof Error ? err.message : "Failed to load verification widget.";
+        });
+        return;
+      }
+
+      if (cfg && cfg.test_mode) {
+        container.appendChild(
+          el("div", "form-hint", "Turnstile verification is running in environment test mode.")
+        );
+        return;
+      }
+
+      container.appendChild(
+        el("div", "callout-warn", "Turnstile verification is not configured on this environment.")
+      );
+    }
+
+    if (runtimeStatusPromise) {
+      runtimeStatusPromise.then(renderMode);
+    } else {
+      loadRuntimeStatus().then(renderMode);
+    }
+
+    return {
+      reset: function () {
+        if (typeof onToken === "function") onToken("");
+        if (widgetId !== null && window.turnstile && typeof window.turnstile.reset === "function") {
+          window.turnstile.reset(widgetId);
+        }
+      },
+      destroy: function () {
+        disposed = true;
+        if (widgetId !== null && window.turnstile && typeof window.turnstile.remove === "function") {
+          window.turnstile.remove(widgetId);
+        }
+      }
+    };
   }
 
   function loadAuthState() {
@@ -1152,6 +1295,10 @@
   /* ── Screen 3: Swarm Detail (/s/<slug>) + Replay + Provisional/Horizon ─ */
 
   function openChallengeDialog(submission, swarmSlug) {
+    if (state.activeChallengeTs && typeof state.activeChallengeTs.destroy === "function") {
+      state.activeChallengeTs.destroy();
+      state.activeChallengeTs = null;
+    }
     clearNode(challengeDialogBody);
     challengeDialogBody.appendChild(el("p", "muted-text", "Submission " + shortSha(submission.commit_sha) + " on " + swarmSlug + ". Class A claims require a reproducing hub-evaluator CI run ID."));
 
@@ -1182,13 +1329,15 @@
     notesField.appendChild(notesInput);
     form.appendChild(notesField);
 
+    var challengeTsToken = "";
     var tsField = el("div", "form-field");
-    tsField.appendChild(el("label", "form-label", "Turnstile Token (test mode: 1x00000000000000000000AA)"));
-    var tsInput = el("input", "input-control");
-    tsInput.type = "text";
-    tsInput.placeholder = "1x00000000000000000000AA";
-    tsField.appendChild(tsInput);
+    tsField.appendChild(el("label", "form-label", "Human Verification"));
+    var tsSlot = el("div", "");
+    tsField.appendChild(tsSlot);
     form.appendChild(tsField);
+    state.activeChallengeTs = mountTurnstileWidget(tsSlot, function (tok) {
+      challengeTsToken = tok;
+    });
 
     var statusOut = el("div", "");
     form.appendChild(statusOut);
@@ -1204,10 +1353,23 @@
         statusOut.appendChild(el("div", "callout-warn", "Please sign in with GitHub to file a provisional challenge."));
         return;
       }
+      var tsToken = getTurnstileSubmissionToken(challengeTsToken);
+      if (!tsToken) {
+        statusOut.appendChild(
+          el(
+            "div",
+            "callout-warn",
+            state.turnstile && state.turnstile.site_key
+              ? "Please complete the Turnstile verification challenge before submitting."
+              : "Turnstile verification is not configured on this environment."
+          )
+        );
+        return;
+      }
       var payload = {
         claim_kind: kindSel.value,
         notes: notesInput.value.trim(),
-        turnstile_token: tsInput.value.trim() || "1x00000000000000000000AA"
+        turnstile_token: tsToken
       };
       if (runInput.value.trim()) {
         payload.ci_verification_run_id = Number.parseInt(runInput.value.trim(), 10);
@@ -1221,6 +1383,7 @@
           } else {
             var errMsg = (res.data && (res.data.message || res.data.error)) || ("HTTP " + res.status);
             statusOut.appendChild(el("div", "callout-danger", "Rejected: " + errMsg));
+            if (state.activeChallengeTs) state.activeChallengeTs.reset();
           }
         })
         .catch(function (err) {
@@ -1289,7 +1452,13 @@
       header.appendChild(hLeft);
 
       var hRight = el("div", "inline-actions");
+      var voteTsToken = "";
+      var voteTsWidget = null;
       if (swarm.status === "proposed") {
+        var voteTsSlot = el("div", "");
+        voteTsWidget = mountTurnstileWidget(voteTsSlot, function (tok) {
+          voteTsToken = tok;
+        });
         var voteBtn = el("button", "btn-outline", "Upvote (" + (swarm.vote_count || 0) + "/25)");
         voteBtn.type = "button";
         voteBtn.addEventListener("click", function () {
@@ -1297,18 +1466,30 @@
             showAlert("Sign in with GitHub to upvote proposed swarms.", "error");
             return;
           }
+          var tsToken = getTurnstileSubmissionToken(voteTsToken);
+          if (!tsToken) {
+            showAlert(
+              state.turnstile && state.turnstile.site_key
+                ? "Please complete the Turnstile verification widget before upvoting."
+                : "Turnstile verification is not configured on this environment.",
+              "error"
+            );
+            return;
+          }
           apiRequest("POST", "/api/v1/swarms/" + encodeURIComponent(swarm.slug) + "/votes", {
-            turnstile_token: "1x00000000000000000000AA"
+            turnstile_token: tsToken
           }).then(function (vr) {
             if (vr.ok && vr.data) {
               voteBtn.textContent = "Upvoted (" + vr.data.vote_count + "/25)";
               showAlert(vr.data.promoted ? "Threshold reached! Swarm promoted to " + vr.data.status + "." : "Vote recorded.", "ok");
             } else {
               showAlert("Vote rejected: " + ((vr.data && vr.data.error) || ("HTTP " + vr.status)), "error");
+              if (voteTsWidget) voteTsWidget.reset();
             }
           }).catch(function (err) { showAlert(err.message, "error"); });
         });
         hRight.appendChild(voteBtn);
+        header.appendChild(voteTsSlot);
       }
       var joinBtn = el("button", "btn-primary", "Join This Swarm");
       joinBtn.type = "button";
@@ -1351,15 +1532,25 @@
           if (showReplay && window.SwarmReplayViewer) {
             var repPanel = el("section", "panel");
             repPanel.appendChild(el("h2", "section-title mb-1", "20s Code-a-Bot Replay Viewer"));
-            repPanel.appendChild(el("p", "muted-text mb-1", "Strict integer-only replay JSON (<= 512 KiB). Load a verified match artifact or play the demo preview below."));
-            var replayHost = el("div", "");
-            repPanel.appendChild(replayHost);
-            tabPanel.appendChild(repPanel);
-            state.activeReplay = window.SwarmReplayViewer.mount(replayHost, {
-              replay: window.SwarmReplayViewer.buildDemoReplay(),
-              isDemo: true,
-              beatHandle: beatHandle
+            var replaySub = subs.find(function (s) {
+              return s.status === "verified" && Boolean(s.replay_r2_key);
             });
+            if (replaySub) {
+              repPanel.appendChild(el("p", "muted-text mb-1", "Strict integer-only replay JSON (<= 512 KiB) loaded from verified match artifact."));
+              var replayHost = el("div", "");
+              repPanel.appendChild(replayHost);
+              tabPanel.appendChild(repPanel);
+              state.activeReplay = window.SwarmReplayViewer.mount(replayHost, {
+                replayUrl: "/api/v1/replays/" + encodeURIComponent(replaySub.id),
+                beatHandle: beatHandle
+              });
+            } else {
+              repPanel.appendChild(el("p", "muted-text mb-1", "No verified match replays recorded yet. Submit a PR or load a local replay JSON file to inspect your bot."));
+              var emptyReplayHost = el("div", "");
+              repPanel.appendChild(emptyReplayHost);
+              tabPanel.appendChild(repPanel);
+              state.activeReplay = window.SwarmReplayViewer.mount(emptyReplayHost, {});
+            }
           }
         } else if (activeTab === "proofs") {
           var pPanel = el("section", "panel");
@@ -1504,6 +1695,16 @@
           sumF.appendChild(sumIn);
           extForm.appendChild(sumF);
 
+          var extTsToken = "";
+          var extTsField = el("div", "form-field");
+          extTsField.appendChild(el("label", "form-label", "Human Verification"));
+          var extTsSlot = el("div", "");
+          extTsField.appendChild(extTsSlot);
+          extForm.appendChild(extTsField);
+          var extTsWidget = mountTurnstileWidget(extTsSlot, function (tok) {
+            extTsToken = tok;
+          });
+
           var extOut = el("div", "");
           extForm.appendChild(extOut);
           var extBtn = el("button", "btn-outline btn-sm", "Submit Solved Elsewhere? Report");
@@ -1517,16 +1718,30 @@
               extOut.appendChild(el("div", "callout-warn", "Sign in with GitHub to report an external citation."));
               return;
             }
+            var tsToken = getTurnstileSubmissionToken(extTsToken);
+            if (!tsToken) {
+              extOut.appendChild(
+                el(
+                  "div",
+                  "callout-warn",
+                  state.turnstile && state.turnstile.site_key
+                    ? "Please complete the Turnstile verification challenge before submitting."
+                    : "Turnstile verification is not configured on this environment."
+                )
+              );
+              return;
+            }
             apiRequest("POST", "/api/v1/swarms/" + encodeURIComponent(swarm.slug) + "/external-claims", {
               citation_url: urlIn.value.trim(),
               summary: sumIn.value.trim(),
-              turnstile_token: "1x00000000000000000000AA"
+              turnstile_token: tsToken
             }).then(function (er) {
               if (er.ok) {
                 extOut.appendChild(el("div", "callout-ok", "Citation logged for corroboration."));
                 loadExtClaims();
               } else {
                 extOut.appendChild(el("div", "callout-danger", "Error: " + ((er.data && er.data.error) || ("HTTP " + er.status))));
+                if (extTsWidget) extTsWidget.reset();
               }
             }).catch(function (err) {
               extOut.appendChild(el("div", "callout-danger", err.message));
@@ -2120,14 +2335,15 @@
       two.appendChild(of);
       form.appendChild(two);
 
+      var proposeTsToken = "";
       var tsf = el("div", "form-field");
-      tsf.appendChild(el("label", "form-label", "Turnstile Verification Token"));
-      var tsInput = el("input", "input-control mono");
-      tsInput.type = "text";
-      tsInput.placeholder = "1x00000000000000000000AA (test mode)";
-      tsf.appendChild(tsInput);
-      tsf.appendChild(el("span", "form-hint", "Production Turnstile widget activates automatically when site key is configured."));
+      tsf.appendChild(el("label", "form-label", "Human Verification"));
+      var tsSlot = el("div", "");
+      tsf.appendChild(tsSlot);
       form.appendChild(tsf);
+      var proposeTsWidget = mountTurnstileWidget(tsSlot, function (tok) {
+        proposeTsToken = tok;
+      });
 
       var out = el("div", "");
       form.appendChild(out);
@@ -2143,12 +2359,25 @@
           out.appendChild(el("div", "callout-warn", "Please sign in with GitHub first."));
           return;
         }
+        var tsToken = getTurnstileSubmissionToken(proposeTsToken);
+        if (!tsToken) {
+          out.appendChild(
+            el(
+              "div",
+              "callout-warn",
+              state.turnstile && state.turnstile.site_key
+                ? "Please complete the Turnstile verification challenge before submitting."
+                : "Turnstile verification is not configured on this environment."
+            )
+          );
+          return;
+        }
         var payload = {
           title: titleInput.value.trim(),
           summary: sumInput.value.trim(),
           mode: modeSel.value,
           verification_oracle: oracleSel.value,
-          turnstile_token: tsInput.value.trim() || "1x00000000000000000000AA"
+          turnstile_token: tsToken
         };
         if (repoInput && repoInput.value.trim()) {
           payload.repo_full_name = repoInput.value.trim();
@@ -2161,6 +2390,7 @@
             renderModerationResult(res.data);
           } else {
             out.appendChild(el("div", "callout-danger", "Submission rejected: " + ((res.data && (res.data.summary || res.data.error)) || ("HTTP " + res.status))));
+            if (proposeTsWidget) proposeTsWidget.reset();
           }
         }).catch(function (err) {
           submitBtn.disabled = false;
@@ -2262,9 +2492,16 @@
   cmdKClose.addEventListener("click", function () { cmdKDialog.close(); });
   cmdKInput.addEventListener("input", function () { renderCmdKResults(cmdKInput.value); });
   joinDialogClose.addEventListener("click", function () { joinDialog.close(); });
-  challengeDialogClose.addEventListener("click", function () { challengeDialog.close(); });
+  challengeDialogClose.addEventListener("click", function () {
+    if (state.activeChallengeTs && typeof state.activeChallengeTs.destroy === "function") {
+      state.activeChallengeTs.destroy();
+      state.activeChallengeTs = null;
+    }
+    challengeDialog.close();
+  });
 
   initTheme();
+  loadRuntimeStatus();
   loadAuthState();
   refreshLiveDuelsCount();
   routeCurrentUrl();

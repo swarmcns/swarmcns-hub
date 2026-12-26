@@ -447,6 +447,106 @@ async function handleAtomFeed(
   });
 }
 
+const REPLAY_CACHE_CONTROL = "public, max-age=300";
+
+interface ReplayLookupRow {
+  replay_r2_key: string | null;
+}
+
+/**
+ * Serve a verified integer-only match replay JSON blob from R2 (`GET /api/v1/replays/:submissionId`).
+ * Strictly excludes refuted/disqualified submissions and paused/quarantined/removed swarms.
+ */
+export async function handleGetReplay(
+  request: Request,
+  env: Env,
+  rawSubmissionId: string,
+): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response(
+      JSON.stringify({ ok: false, error: "method_not_allowed" }),
+      {
+        status: 405,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      },
+    );
+  }
+
+  const submissionId = safeDecodeSegment(rawSubmissionId);
+  if (!submissionId) {
+    return new Response(
+      JSON.stringify({ ok: false, error: "replay_not_found" }),
+      {
+        status: 404,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      },
+    );
+  }
+
+  const row = await env.DB.prepare(
+    `SELECT sub.replay_r2_key
+     FROM submissions sub
+     INNER JOIN swarms sw ON sw.id = sub.swarm_id
+     WHERE sub.id = ?
+       AND sub.status NOT IN ('refuted', 'disqualified')
+       AND sw.status NOT IN ('paused', 'quarantined', 'removed')
+       AND sub.replay_r2_key IS NOT NULL
+     LIMIT 1`,
+  )
+    .bind(submissionId)
+    .first<ReplayLookupRow>();
+
+  if (!row || !row.replay_r2_key) {
+    return new Response(
+      JSON.stringify({ ok: false, error: "replay_not_found" }),
+      {
+        status: 404,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      },
+    );
+  }
+
+  const obj = await env.ARTIFACTS.get(row.replay_r2_key);
+  if (!obj) {
+    return new Response(
+      JSON.stringify({ ok: false, error: "replay_not_found" }),
+      {
+        status: 404,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      },
+    );
+  }
+
+  const headers = new Headers({
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": REPLAY_CACHE_CONTROL,
+    "X-Content-Type-Options": "nosniff",
+  });
+  if (obj.httpEtag) {
+    headers.set("ETag", obj.httpEtag);
+  }
+  return new Response(request.method === "HEAD" ? null : obj.body, {
+    status: 200,
+    headers,
+  });
+}
+
 /**
  * Route dispatcher for /og/default.png, /og/h/:id.png, /u/:handle/badge.svg,
  * /feed.atom, and /feed/weekly.atom.

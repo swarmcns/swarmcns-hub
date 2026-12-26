@@ -25,7 +25,7 @@ import { handlePostAttestation } from "./routes/attestations";
 import { handleBroadcastsRoute } from "./routes/broadcasts";
 import { handleChallengesRoute } from "./routes/challenges";
 import { handleLeaderboardRoute } from "./routes/leaderboards";
-import { handleMediaRequest, isMediaRoute } from "./routes/media";
+import { handleGetReplay, handleMediaRequest, isMediaRoute } from "./routes/media";
 import { handleSwarmsRoute } from "./routes/swarms";
 import { handleUsersRoute } from "./routes/users";
 import { configureResvgWasm, processRenderOgQueueJob } from "./lib/ogRenderer";
@@ -66,6 +66,11 @@ async function handleAuthRequest(request: Request, env: Env, pathname: string): 
 async function handleApiRequest(request: Request, env: Env, pathname: string): Promise<Response> {
   if (pathname === "/api/v1/attestations") {
     return handlePostAttestation(request, env);
+  }
+
+  if (pathname.startsWith("/api/v1/replays/")) {
+    const rawId = pathname.slice("/api/v1/replays/".length);
+    return handleGetReplay(request, env, rawId);
   }
 
   if (pathname.startsWith("/api/v1/admin/")) {

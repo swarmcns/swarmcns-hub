@@ -261,7 +261,7 @@ function buildRecomputeBalanceStatement(
  * so `actions/cns-hub-report/report.py` and web clients share one contract.
  */
 export async function buildPublicRuntimeStatus(
-  env: Pick<Env, "DB" | "HUB_ENV" | "HUB_ORIGIN">,
+  env: Pick<Env, "DB" | "HUB_ENV" | "HUB_ORIGIN" | "TURNSTILE_SITE_KEY" | "HUB_TURNSTILE_TEST_MODE">,
   nowMs: number = Date.now(),
 ): Promise<PublicRuntimeStatusResponse> {
   const status = await getRuntimeStatus(
@@ -281,6 +281,10 @@ export async function buildPublicRuntimeStatus(
     ai_moderation_paused: status.flags.ai_moderation_paused,
     auto_rotation_paused: status.flags.auto_rotation_paused,
     flags: { ...status.flags },
+    turnstile: {
+      site_key: env.TURNSTILE_SITE_KEY?.trim() || null,
+      test_mode: env.HUB_ENV !== "production" && env.HUB_TURNSTILE_TEST_MODE === "true",
+    },
   };
 }
 

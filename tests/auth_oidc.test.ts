@@ -293,8 +293,11 @@ describe("hubFetch SSRF allowlist, redirect blocking & response cap", () => {
     const n2 = generateCspNonce();
     expect(n1).not.toBe(n2);
     const csp = buildCspHeader(n1);
-    expect(csp).toContain(`script-src 'self' 'nonce-${n1}'`);
+    expect(csp).toContain(`script-src 'self' 'nonce-${n1}' https://challenges.cloudflare.com`);
+    expect(csp).toContain("frame-src https://challenges.cloudflare.com");
     expect(csp).toContain("img-src 'self' https://avatars.githubusercontent.com");
+    expect(csp).not.toContain("'unsafe-inline'");
+    expect(csp).not.toContain("'unsafe-eval'");
 
     expect(sanitizeReturnTo("/s/foo?tab=1")).toBe("/s/foo?tab=1");
     expect(sanitizeReturnTo("https://evil.example")).toBe("/");
@@ -1238,11 +1241,15 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
       const blocked = await stagingMf.dispatchFetch(`${HUB_ORIGIN}/api/v1/runtime-status`);
       expect(blocked.status).toBe(403);
 
-      // Allowed with matching X-Hub-Staging-Key
+      // Allowed with matching X-Hub-Staging-Key and exposes turnstile runtime config
       const withKey = await stagingMf.dispatchFetch(`${HUB_ORIGIN}/api/v1/runtime-status`, {
         headers: { "X-Hub-Staging-Key": STAGING_KEY },
       });
       expect(withKey.status).toBe(200);
+      const rtBody = (await withKey.json()) as {
+        turnstile?: { site_key: string | null; test_mode: boolean };
+      };
+      expect(rtBody.turnstile).toEqual({ site_key: null, test_mode: true });
 
       // Unverified Cf-Access-Jwt-Assertion MUST be rejected (bypass removed!)
       const spoofedAccess = await stagingMf.dispatchFetch(`${HUB_ORIGIN}/api/v1/runtime-status`, {
@@ -1293,5 +1300,108 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
     } finally {
       await stagingMf.dispose();
     }
+  });
+
+  it("ingests valid integer-only replay into R2, serves GET /api/v1/replays/:submissionId, and rejects non-integer or mismatched replays with 422", async () => {
+    const validReplay = {
+      grid: [11, 7],
+      walls: [[3, 2], [7, 2]],
+      bases: [[1, 3], [9, 3]],
+      bots: [-1, -2],
+      seed: 42,
+      max_turns: 2,
+      duration_ms: 20000,
+      winner: 0,
+      reason: 0,
+      stats: [[1, 0, 1], [0, 0, 0]],
+      frames: [
+        [0, 0, 0, 1, 3, -1, 9, 3, -1, 1, 3, 0, 2, 3, 0, 9, 3, 0, 8, 3, 0, [], []],
+        [1, 1, 0, 1, 3, -1, 9, 3, -1, 2, 3, 0, 2, 4, 0, 8, 3, 0, 8, 2, 0, [], [1]],
+      ],
+    };
+    const replayDigest = sha256Hex(JSON.stringify(validReplay));
+
+    // Reject non-integer leaf value (string or float) with 422 invalid_replay_payload
+    const nonIntRes = await postAttestation(
+      makeEnvelope({
+        replay: { ...validReplay, seed: "not-an-int" },
+      }),
+      signJwt(makeOidcClaims({ jti: "jti-rep-bad-str" })),
+    );
+    expect(nonIntRes.status).toBe(422);
+    expect(((await nonIntRes.json()) as { error: string }).error).toBe("invalid_replay_payload");
+
+    const floatRes = await postAttestation(
+      makeEnvelope({
+        replay: { ...validReplay, seed: 42.5 },
+      }),
+      signJwt(makeOidcClaims({ jti: "jti-rep-bad-float" })),
+    );
+    expect(floatRes.status).toBe(422);
+    expect(((await floatRes.json()) as { error: string }).error).toBe("invalid_replay_payload");
+
+    // Reject replay SHA-256 mismatch with 422 invalid_replay_payload
+    const badShaRes = await postAttestation(
+      makeEnvelope({
+        eval: {
+          verification_oracle: "deterministic_sandbox",
+          metric_value: 98.5,
+          weight_class: "bot_bracket",
+          replay_sha256: "0".repeat(64),
+        },
+        replay: validReplay,
+      }),
+      signJwt(makeOidcClaims({ jti: "jti-rep-bad-sha" })),
+    );
+    expect(badShaRes.status).toBe(422);
+    expect(((await badShaRes.json()) as { error: string }).error).toBe("invalid_replay_payload");
+
+    // Accept valid replay with matching eval.replay_sha256
+    const okRes = await postAttestation(
+      makeEnvelope({
+        eval: {
+          verification_oracle: "deterministic_sandbox",
+          metric_value: 98.5,
+          weight_class: "bot_bracket",
+          replay_sha256: replayDigest,
+        },
+        replay: validReplay,
+      }),
+      signJwt(makeOidcClaims({ jti: "jti-rep-ok" })),
+    );
+    expect(okRes.status).toBe(201);
+    const okBody = (await okRes.json()) as { submission_id: string; replay_r2_key: string | null };
+    expect(okBody.replay_r2_key).toBe(`replays/swarmcns-arena/swarm-wars-ctf/${okBody.submission_id}.json`);
+
+    // Serve replay back from GET /api/v1/replays/:submissionId
+    const getRes = await mf.dispatchFetch(`${HUB_ORIGIN}/api/v1/replays/${encodeURIComponent(okBody.submission_id)}`);
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers.get("Content-Type")).toBe("application/json; charset=utf-8");
+    expect(getRes.headers.get("Cache-Control")).toBe("public, max-age=300");
+    expect(getRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(await getRes.json()).toEqual(validReplay);
+
+    // Swarm detail includes replay_r2_key on recent_submissions
+    const detailRes = await mf.dispatchFetch(`${HUB_ORIGIN}/api/v1/swarms/swarmcns-arena%2Fswarm-wars-ctf`);
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as {
+      recent_submissions: Array<{ id: string; replay_r2_key: string | null }>;
+    };
+    const match = detail.recent_submissions.find((s) => s.id === okBody.submission_id);
+    expect(match?.replay_r2_key).toBe(okBody.replay_r2_key);
+
+    // Quarantined swarm hides replay with 404
+    await db.prepare("UPDATE swarms SET status = 'quarantined' WHERE id = 'sw-ctf'").run();
+    const hiddenRes = await mf.dispatchFetch(`${HUB_ORIGIN}/api/v1/replays/${encodeURIComponent(okBody.submission_id)}`);
+    expect(hiddenRes.status).toBe(404);
+  });
+
+  it("exposes turnstile config on /api/v1/runtime-status", async () => {
+    const rtRes = await mf.dispatchFetch(`${HUB_ORIGIN}/api/v1/runtime-status`);
+    expect(rtRes.status).toBe(200);
+    const rt = (await rtRes.json()) as {
+      turnstile?: { site_key: string | null; test_mode: boolean };
+    };
+    expect(rt.turnstile).toEqual({ site_key: null, test_mode: true });
   });
 });

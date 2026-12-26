@@ -69,6 +69,7 @@ export interface Env {
   GITHUB_APP_PRIVATE_KEY?: string;
   GITHUB_SYNC_TOKEN?: string;
   GITHUB_WEBHOOK_SECRET?: string;
+  TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
   SESSION_SIGNING_KEY?: string;
   OWNER_ADMIN_GITHUB_IDS?: string;
@@ -93,6 +94,10 @@ export interface RuntimeStatusResponse {
   flags: SystemFlags;
   cached_at_ms: number;
   cache_ttl_ms: number;
+  turnstile?: {
+    site_key: string | null;
+    test_mode: boolean;
+  };
 }
 
 export interface SystemFlagRow {

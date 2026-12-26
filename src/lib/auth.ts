@@ -53,11 +53,12 @@ export function buildCspHeader(nonce: string): string {
   }
   return [
     "default-src 'self'",
-    `script-src 'self' 'nonce-${nonce}'`,
+    `script-src 'self' 'nonce-${nonce}' https://challenges.cloudflare.com`,
     "style-src 'self'",
     "img-src 'self' https://avatars.githubusercontent.com",
     "connect-src 'self'",
     "font-src 'self'",
+    "frame-src https://challenges.cloudflare.com",
     "object-src 'none'",
     "base-uri 'self'",
     "frame-ancestors 'none'",

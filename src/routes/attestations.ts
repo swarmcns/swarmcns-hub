@@ -30,6 +30,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const HEX40_RE = /^[0-9a-f]{40}$/i;
 const HEX64_RE = /^[0-9a-f]{64}$/i;
 const MAX_PR_FILES_PAGES = 3;
+const MAX_REPLAY_BYTES = 512 * 1024;
+const MAX_REPLAY_DEPTH = 8;
 
 const DEFAULT_PROTECTED_PREFIXES = [
   ".github/",
@@ -116,7 +118,9 @@ interface AttestationEnvelope {
     lean_audit_json: string | null;
     oracle_audit_json: string | null;
     replay_r2_key: string | null;
+    replay_sha256: string | null;
   } | null;
+  replay_bytes: Uint8Array | null;
   rig_json: string;
   weight_class: string;
 }
@@ -236,6 +240,80 @@ function parseNonEmptyStr(value: unknown, field: string, maxLen: number): string
   return trimmed;
 }
 
+function validateReplayNumericLeaves(value: unknown, depth: number): boolean {
+  if (depth > MAX_REPLAY_DEPTH) return false;
+  if (typeof value === "number" && Number.isInteger(value) && Number.isSafeInteger(value)) {
+    return true;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      if (!validateReplayNumericLeaves(value[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  if (value && typeof value === "object") {
+    const keys = Object.keys(value);
+    for (let j = 0; j < keys.length; j += 1) {
+      const k = keys[j];
+      if (k === undefined) return false;
+      if (!validateReplayNumericLeaves((value as Record<string, unknown>)[k], depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function validateAndSerializeReplay(rawReplay: unknown): Uint8Array {
+  if (!rawReplay || typeof rawReplay !== "object" || Array.isArray(rawReplay)) {
+    throw new AttestationError(
+      422,
+      "invalid_replay_payload",
+      "Replay payload must be a JSON object",
+    );
+  }
+  if (!validateReplayNumericLeaves(rawReplay, 0)) {
+    throw new AttestationError(
+      422,
+      "invalid_replay_payload",
+      "Replay payload rejected: non-integer leaf value or excessive nesting",
+    );
+  }
+  const doc = rawReplay as Record<string, unknown>;
+  if (!Array.isArray(doc.grid) || doc.grid.length !== 2) {
+    throw new AttestationError(
+      422,
+      "invalid_replay_payload",
+      "Replay payload missing valid grid dimensions",
+    );
+  }
+  if (!Array.isArray(doc.frames) || doc.frames.length < 1) {
+    throw new AttestationError(
+      422,
+      "invalid_replay_payload",
+      "Replay payload must contain at least one frame",
+    );
+  }
+  if (!Array.isArray(doc.bases) || doc.bases.length !== 2) {
+    throw new AttestationError(
+      422,
+      "invalid_replay_payload",
+      "Replay payload missing valid base coordinates",
+    );
+  }
+  const serialized = JSON.stringify(rawReplay);
+  const bytes = encodeUtf8(serialized);
+  if (bytes.byteLength > MAX_REPLAY_BYTES) {
+    throw new AttestationError(
+      422,
+      "invalid_replay_payload",
+      `Replay payload exceeds ${MAX_REPLAY_BYTES} bytes limit`,
+    );
+  }
+  return bytes;
+}
+
 function parseEnvelope(rawBytes: Uint8Array): AttestationEnvelope {
   let parsed: unknown;
   try {
@@ -351,6 +429,17 @@ function parseEnvelope(rawBytes: Uint8Array): AttestationEnvelope {
       rawOracleAudit && typeof rawOracleAudit === "object" && !Array.isArray(rawOracleAudit)
         ? JSON.stringify(rawOracleAudit).slice(0, 8192)
         : leanAuditJson;
+    let replaySha256: string | null = null;
+    if (evalObj.replay_sha256 !== undefined && evalObj.replay_sha256 !== null) {
+      if (typeof evalObj.replay_sha256 !== "string" || !HEX64_RE.test(evalObj.replay_sha256.trim())) {
+        throw new AttestationError(
+          422,
+          "invalid_replay_payload",
+          "eval.replay_sha256 must be a 64-char hex SHA-256 digest",
+        );
+      }
+      replaySha256 = evalObj.replay_sha256.trim().toLowerCase();
+    }
     evalOut = {
       verification_oracle: verificationOracle,
       primary_metric_value: primaryMetricValue,
@@ -361,7 +450,13 @@ function parseEnvelope(rawBytes: Uint8Array): AttestationEnvelope {
       lean_audit_json: leanAuditJson,
       oracle_audit_json: oracleAuditJson,
       replay_r2_key: null,
+      replay_sha256: replaySha256,
     };
+  }
+
+  let replayBytes: Uint8Array | null = null;
+  if (obj.replay !== undefined && obj.replay !== null) {
+    replayBytes = validateAndSerializeReplay(obj.replay);
   }
 
   const subMeta =
@@ -404,6 +499,7 @@ function parseEnvelope(rawBytes: Uint8Array): AttestationEnvelope {
       acceptance_tampered: proofObj.acceptance_tampered === true,
     },
     eval: evalOut,
+    replay_bytes: replayBytes,
     rig_json: rigJson,
     weight_class: weightClass,
   };
@@ -779,7 +875,21 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
     const bodySha256 = await sha256Hex(rawBytes);
     const envelope = parseEnvelope(rawBytes);
 
-    // 3b. Reject tampered proofs or base policy weakening immediately.
+    // 3b. Verify optional replay SHA-256 digest matches eval.replay_sha256 when provided.
+    let replaySha256: string | null = null;
+    if (envelope.replay_bytes !== null) {
+      replaySha256 = await sha256Hex(envelope.replay_bytes);
+      const expectedReplaySha = envelope.eval?.replay_sha256 ?? null;
+      if (expectedReplaySha !== null && expectedReplaySha !== replaySha256.toLowerCase()) {
+        throw new AttestationError(
+          422,
+          "invalid_replay_payload",
+          "Replay payload SHA-256 does not match eval.replay_sha256",
+        );
+      }
+    }
+
+    // 3c. Reject tampered proofs or base policy weakening immediately.
     if (envelope.proof.base_policy_weakening_detected || envelope.proof.acceptance_tampered) {
       throw new AttestationError(
         422,
@@ -1161,7 +1271,7 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
       }
     }
 
-    // 10. Persist sanitized proof payload to R2 ARTIFACTS using deterministic key.
+    // 10. Persist sanitized proof payload (and optional validated replay) to R2 ARTIFACTS.
     const submissionId = crypto.randomUUID();
     const r2ProofKey = `submissions/${swarm.id}/${oidc.run_id}-${oidc.run_attempt}-${envelope.head_sha}/proof.json`;
     await env.ARTIFACTS.put(r2ProofKey, toArrayBuffer(rawBytes), {
@@ -1172,6 +1282,19 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
         oidc_jti: oidc.jti,
       },
     });
+
+    let replayR2Key: string | null = null;
+    if (envelope.replay_bytes !== null && replaySha256 !== null) {
+      replayR2Key = `replays/${swarm.slug}/${submissionId}.json`;
+      await env.ARTIFACTS.put(replayR2Key, toArrayBuffer(envelope.replay_bytes), {
+        httpMetadata: { contentType: "application/json" },
+        customMetadata: {
+          sha256: replaySha256,
+          swarm_id: swarm.id,
+          submission_id: submissionId,
+        },
+      });
+    }
 
     // 11. Atomic D1 batch: webhook_deliveries FIRST (replay defense) + submission + swarm counter.
     const telemetryTrust = envelope.eval?.telemetry_trust ?? "none";
@@ -1238,7 +1361,7 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
           envelope.weight_class,
           envelope.rig_json,
           envelope.eval?.lean_audit_json ?? null,
-          envelope.eval?.replay_r2_key ?? null,
+          replayR2Key,
           r2ProofKey,
           bodySha256,
           submissionStatus,
@@ -1333,6 +1456,7 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
         user_handle: contributor.user.handle,
         user_account_state: contributor.user.account_state,
         r2_proof_key: r2ProofKey,
+        replay_r2_key: replayR2Key,
         proof_sha256: bodySha256,
         cred_awarded: credAwarded,
       },

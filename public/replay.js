@@ -109,55 +109,23 @@
     context.closePath();
   }
 
-  /**
-   * Build a small strictly numeric preview replay (clearly badged in UI as Demo Preview).
-   */
-  function buildDemoReplay() {
-    var cols = 11;
-    var rows = 7;
-    var walls = [[3, 2], [7, 2], [5, 1], [5, 5], [3, 4], [7, 4]];
-    var bases = [[1, 3], [9, 3]];
-    var frames = [];
-    var totalTurns = 24;
-    for (var t = 0; t <= totalTurns; t += 1) {
-      var ax0 = t < 8 ? 1 + t : t < 16 ? 9 - (t - 8) : 1;
-      var ay0 = t < 4 ? 3 - Math.min(2, t) : t < 12 ? 1 + Math.min(2, t - 4) : 3;
-      var carryingA = t >= 8 && t < 16 ? 1 : 0;
-      var flagBX = carryingA ? ax0 : 9;
-      var flagBY = carryingA ? ay0 : 3;
-      var flagBCarrier = carryingA ? 0 : -1;
-      var scoreA = t >= 16 ? 6 : t >= 6 ? 1 : 0;
-      var scoreB = t >= 12 ? 1 : 0;
-      var pkts = t < 6 ? [5, 3, 2, 5, 8, 1] : t < 12 ? [2, 5, 8, 1] : [2, 5];
-      var evs = [];
-      if (t === 6) evs = [1];
-      if (t === 8) evs = [3];
-      if (t === 12) evs = [2];
-      if (t === 16) evs = [5];
-      frames.push([
-        t, scoreA, scoreB,
-        1, 3, -1,
-        flagBX, flagBY, flagBCarrier,
-        ax0, ay0, carryingA,
-        2, 3 + (t % 3) - 1, 0,
-        9 - Math.min(5, Math.floor(t / 3)), 3 + (t % 2), 0,
-        8, 1 + (t % 5), 0,
-        pkts, evs
-      ]);
-    }
-    return {
-      grid: [cols, rows],
-      walls: walls,
-      bases: bases,
-      bots: [-1, -3],
-      seed: 42,
-      max_turns: totalTurns,
-      duration_ms: DEFAULT_DURATION_MS,
-      winner: 0,
-      reason: 0,
-      stats: [[1, 0, 1], [0, 0, 1]],
-      frames: frames
-    };
+  function drawEmptyCanvasState() {
+    if (!ctx) return;
+    var colBg = cssVar("--surface", "#FFFFFF");
+    var colLine = cssVar("--grid-line", "#DCE4EE");
+    var colMuted = cssVar("--muted", "#64748B");
+    ctx.fillStyle = colBg;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = colLine;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(16, 16, canvas.width - 32, canvas.height - 32);
+    ctx.fillStyle = colMuted;
+    ctx.font = "600 14px ui-sans-serif, system-ui, -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("No verified replay loaded yet.", canvas.width / 2, canvas.height / 2 - 12);
+    ctx.font = "400 12px ui-sans-serif, system-ui, -apple-system, sans-serif";
+    ctx.fillText("Submit a PR or select a local replay JSON file to inspect your bot.", canvas.width / 2, canvas.height / 2 + 14);
   }
 
   function loadSameOriginReplayText(url, onOk, onErr) {
@@ -199,7 +167,7 @@
     root.appendChild(errorBanner);
 
     var headerRow = el("div", "inline-actions");
-    var sourceBadge = el("span", "badge badge-warn", opts.isDemo ? "Demo Preview (numeric format)" : "Verified Replay");
+    var sourceBadge = el("span", "badge", opts.replay || opts.replayUrl ? "Verified Replay" : "No Replay Loaded");
     var seedLabel = el("span", "badge", "Seed —");
     var sizeLabel = el("span", "badge", "0 KiB");
     headerRow.appendChild(sourceBadge);
@@ -383,7 +351,11 @@
     }
 
     function drawArena() {
-      if (!replay || !ctx) return;
+      if (!ctx) return;
+      if (!replay) {
+        drawEmptyCanvasState();
+        return;
+      }
       var cols = replay.grid[0];
       var rows = replay.grid[1];
       var pad = 16;
@@ -612,7 +584,7 @@
     if (opts.replay) {
       try {
         var byteLen = new TextEncoder().encode(JSON.stringify(opts.replay)).length;
-        loadReplayObject(opts.replay, byteLen, opts.isDemo ? "Demo Preview (numeric format)" : "Verified Replay");
+        loadReplayObject(opts.replay, byteLen, "Verified Replay");
       } catch (err) {
         showError(err instanceof Error ? err.message : "Invalid replay payload.");
       }
@@ -630,6 +602,8 @@
           showError(err.message);
         }
       );
+    } else {
+      drawEmptyCanvasState();
     }
 
     return {
@@ -641,7 +615,6 @@
 
   rootScope.SwarmReplayViewer = {
     mount: mount,
-    validateReplay: validateReplay,
-    buildDemoReplay: buildDemoReplay
+    validateReplay: validateReplay
   };
 })(typeof globalThis !== "undefined" ? globalThis : window);

@@ -630,6 +630,73 @@ describe("S3-02 Highlights OG PNG renderer, README SVG badges & Atom feeds", () 
     expect(weeklyXml).not.toContain("PROVISIONAL DO NOT PUBLISH");
   });
 
+  it("GET /api/v1/replays/:submissionId serves verified R2 replay JSON and 404s for missing/refuted/quarantined", async () => {
+    const sampleReplay = {
+      grid: [11, 7],
+      walls: [[3, 2]],
+      bases: [[1, 3], [9, 3]],
+      bots: [-1, -2],
+      seed: 7,
+      max_turns: 1,
+      duration_ms: 20000,
+      winner: 0,
+      reason: 0,
+      stats: [[1, 0, 1], [0, 0, 0]],
+      frames: [[0, 0, 0, 1, 3, -1, 9, 3, -1, 1, 3, 0, 2, 3, 0, 9, 3, 0, 8, 3, 0, [], []]],
+    };
+    const replayKey = "replays/swarm-wars-ctf/sub-verified-1.json";
+    await r2.put(replayKey, JSON.stringify(sampleReplay), {
+      httpMetadata: { contentType: "application/json" },
+    });
+    await db
+      .prepare("UPDATE submissions SET replay_r2_key = ? WHERE id = 'sub-verified-1'")
+      .bind(replayKey)
+      .run();
+
+    const okRes = await mf.dispatchFetch("https://hub.swarmcns.ai/api/v1/replays/sub-verified-1");
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("Content-Type")).toBe("application/json; charset=utf-8");
+    expect(okRes.headers.get("Cache-Control")).toBe("public, max-age=300");
+    expect(okRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    const body = (await okRes.json()) as { seed: number; frames: unknown[] };
+    expect(body.seed).toBe(7);
+    expect(body.frames.length).toBe(1);
+
+    // Missing replay returns 404.
+    const missRes = await mf.dispatchFetch("https://hub.swarmcns.ai/api/v1/replays/does-not-exist");
+    expect(missRes.status).toBe(404);
+
+    // Refuted submission with a replay key returns 404.
+    await r2.put("replays/swarm-wars-ctf/sub-refuted.json", JSON.stringify(sampleReplay), {
+      httpMetadata: { contentType: "application/json" },
+    });
+    await db
+      .prepare("UPDATE submissions SET replay_r2_key = ? WHERE id = 'sub-refuted'")
+      .bind("replays/swarm-wars-ctf/sub-refuted.json")
+      .run();
+    const refutedRes = await mf.dispatchFetch("https://hub.swarmcns.ai/api/v1/replays/sub-refuted");
+    expect(refutedRes.status).toBe(404);
+
+    // Submission belonging to a quarantined swarm returns 404.
+    await db
+      .prepare(
+        `INSERT INTO submissions (id, swarm_id, user_id, repo_full_name, github_repo_id,
+                                  pr_number, commit_sha, runner_environment, run_id,
+                                  run_attempt, eval_trust, verification_oracle, verdict,
+                                  passed, replay_r2_key, status, attested_at)
+         VALUES ('sub-quar-rep', 'sw-quar', 'u-alice', 'evil/quarantined', 888, 1, 'q1',
+                 'github-hosted', 9001, 1, 'ci_oidc_verified', 'deterministic_sandbox',
+                 'pass_verified', 1, 'replays/quarantined-arena/sub-quar-rep.json', 'verified', ?)`,
+      )
+      .bind(NOW_MS)
+      .run();
+    await r2.put("replays/quarantined-arena/sub-quar-rep.json", JSON.stringify(sampleReplay), {
+      httpMetadata: { contentType: "application/json" },
+    });
+    const quarRes = await mf.dispatchFetch("https://hub.swarmcns.ai/api/v1/replays/sub-quar-rep");
+    expect(quarRes.status).toBe(404);
+  });
+
   it("keeps zero lint-invariants violations across src/ and public/", () => {
     const { violations } = scanRepository(REPO_ROOT);
     expect(violations).toEqual([]);

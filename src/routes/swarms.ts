@@ -151,6 +151,7 @@ interface RecentSubmissionRow {
   primary_metric_value: number | null;
   weight_class: string;
   status: string;
+  replay_r2_key: string | null;
   attested_at: number;
   verified_at: number | null;
 }
@@ -456,7 +457,7 @@ async function handleGetSwarmDetail(env: Env, key: string): Promise<Response> {
   const subsRes = await env.DB.prepare(
     `SELECT sub.id, sub.user_id, u.handle, u.avatar_url, sub.pr_number, sub.commit_sha,
             sub.eval_trust, sub.telemetry_trust, sub.verdict, sub.passed,
-            sub.primary_metric_value, sub.weight_class, sub.status,
+            sub.primary_metric_value, sub.weight_class, sub.status, sub.replay_r2_key,
             sub.attested_at, sub.verified_at
      FROM submissions sub
      INNER JOIN users u ON u.id = sub.user_id
