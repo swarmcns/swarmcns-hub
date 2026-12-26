@@ -85,7 +85,7 @@
     { id: "vacuous_proof", label: "Vacuous Proof (Class A · Machine-Verifiable)" },
     { id: "data_leakage", label: "Data Leakage (Class B · Steward-Triaged)" },
     { id: "counterexample", label: "Counterexample (Class A · Machine-Verifiable)" },
-    { id: "repro_failure", label: "Reproducibility Failure (Class B · Steward-Triaged)" }
+    { id: "repro_failure", label: "Reproducibility Failure (Class A · Machine-Verifiable)" }
   ];
 
   var BOUNTY_DISCLAIMER =
@@ -364,16 +364,46 @@
     var logoutBtn = el("button", "btn-ghost btn-sm", "Sign out");
     logoutBtn.type = "button";
     logoutBtn.addEventListener("click", function () {
-      apiRequest("POST", "/auth/logout", {}).then(function () {
-        state.user = null;
-        state.csrfToken = "";
-        renderAuthSlot();
-        showAlert("Signed out.", "ok");
+      apiRequest("POST", "/auth/logout", {}).then(function (res) {
+        if (res.ok) {
+          state.user = null;
+          state.csrfToken = "";
+          renderAuthSlot();
+          showAlert("Signed out.", "ok");
+        } else {
+          var errCode = (res.data && (res.data.message || res.data.error)) || "";
+          showAlert(
+            "Sign out failed (HTTP " + res.status + (errCode ? ": " + errCode : "") + ").",
+            "error"
+          );
+        }
       }).catch(function (err) {
         showAlert(err.message, "error");
       });
     });
     authSlotEl.appendChild(logoutBtn);
+  }
+
+  function updateLiveDuelsBadge(count) {
+    if (!duelsCountEl) return;
+    var n = Math.max(0, Number(count) || 0);
+    if (n > 0) {
+      duelsCountEl.textContent = String(n);
+      duelsCountEl.hidden = false;
+    } else {
+      duelsCountEl.textContent = "0";
+      duelsCountEl.hidden = true;
+    }
+  }
+
+  function refreshLiveDuelsCount() {
+    return apiRequest("GET", "/api/v1/swarms?mode=duel&status=active&limit=50").then(function (res) {
+      if (!res.ok || !res.data || !res.data.ok) return;
+      var duels = Array.isArray(res.data.swarms) ? res.data.swarms : [];
+      updateLiveDuelsBadge(duels.length);
+    }).catch(function () {
+      // Keep existing badge state on transient failure.
+    });
   }
 
   function loadAuthState() {
@@ -899,10 +929,7 @@
       statRigs.textContent = String(Object.keys(rigSet).length);
       statMedian.textContent = medianCost !== null ? formatUsdMicros(medianCost) : "—";
 
-      if (activeDuels.length > 0) {
-        duelsCountEl.textContent = String(activeDuels.length);
-        duelsCountEl.hidden = false;
-      }
+      updateLiveDuelsBadge(activeDuels.length);
 
       clearNode(spotGrid);
       var duelSpot = activeDuels[0] || allSwarms.find(function (s) { return s.mode === "duel"; });
@@ -968,8 +995,19 @@
     head.appendChild(navLink("/propose?mode=duel", "Register a Duel", "btn-primary btn-sm"));
     mainEl.appendChild(head);
 
-    var activeWeight = params.get("weight_class") || "open";
+    var DUEL_BRACKET_TABS = ["all", "open", "efficiency", "local_open_weight", "bot_bracket"];
+    var DUEL_BRACKET_LABELS = {
+      all: "All Brackets",
+      open: WEIGHT_LABELS.open,
+      efficiency: WEIGHT_LABELS.efficiency,
+      local_open_weight: WEIGHT_LABELS.local_open_weight,
+      bot_bracket: WEIGHT_LABELS.bot_bracket
+    };
+
+    var requestedWeight = params.get("weight_class") || "all";
+    var activeWeight = DUEL_BRACKET_TABS.indexOf(requestedWeight) !== -1 ? requestedWeight : "all";
     var weightDesc = {
+      all: "All Brackets: combined verified Duelist standings across Open, Efficiency, Local / Open-Weight, and Bot Brackets.",
       open: "Open class: any frontier or local model rig. Ranked strictly on verified holdout score.",
       efficiency: "Efficiency ($/solve): standardized API-equiv pricing from FinOps logs. Badges Runner-Metered vs Self-Reported FinOps.",
       local_open_weight: "Local / Open-Weight: requires --no-net sandbox attestation, model ID/digest, and hardware tag.",
@@ -977,19 +1015,43 @@
     };
 
     var tabs = el("div", "tab-strip mb-2");
-    var infoBox = el("div", "callout-info mb-2", weightDesc[activeWeight] || weightDesc.open);
+    var infoBox = el("div", "callout-info mb-2", weightDesc[activeWeight] || weightDesc.all);
     var tableHost = el("div", "");
+    var loadedDuels = [];
+
+    var duelStrip = el("div", "swarm-grid mb-2");
+
+    function renderDuelStrip() {
+      clearNode(duelStrip);
+      if (loadedDuels.length === 0) {
+        duelStrip.appendChild(el("div", "empty-state", "No duels listed yet. Flagship Duels appear here as they launch."));
+        return;
+      }
+      var matching = activeWeight === "all"
+        ? loadedDuels
+        : loadedDuels.filter(function (d) {
+          var wcList = Array.isArray(d.weight_classes) && d.weight_classes.length > 0 ? d.weight_classes : ["open"];
+          return wcList.indexOf(activeWeight) !== -1;
+        });
+      if (matching.length === 0) {
+        duelStrip.appendChild(el("div", "empty-state", "No active duels listed in " + DUEL_BRACKET_LABELS[activeWeight] + " yet."));
+        return;
+      }
+      matching.forEach(function (d) { duelStrip.appendChild(buildSwarmCard(d)); });
+    }
 
     var tabBtns = [];
-    ["open", "efficiency", "local_open_weight", "bot_bracket"].forEach(function (wc) {
-      var b = el("button", "tab-btn", WEIGHT_LABELS[wc]);
+    DUEL_BRACKET_TABS.forEach(function (wc) {
+      var b = el("button", "tab-btn", DUEL_BRACKET_LABELS[wc]);
       b.type = "button";
       b.setAttribute("aria-pressed", String(activeWeight === wc));
       b.addEventListener("click", function () {
         activeWeight = wc;
         tabBtns.forEach(function (tb) { tb.el.setAttribute("aria-pressed", String(tb.id === wc)); });
         infoBox.textContent = weightDesc[wc];
-        window.history.replaceState({}, "", "/duels?weight_class=" + encodeURIComponent(wc));
+        var nextUrl = wc === "all" ? "/duels" : "/duels?weight_class=" + encodeURIComponent(wc);
+        window.history.replaceState({}, "", nextUrl);
+        renderDuelStrip();
         loadStandings();
       });
       tabBtns.push({ id: wc, el: b });
@@ -998,7 +1060,6 @@
     mainEl.appendChild(tabs);
     mainEl.appendChild(infoBox);
 
-    var duelStrip = el("div", "swarm-grid mb-2");
     mainEl.appendChild(duelStrip);
     mainEl.appendChild(el("h2", "section-title mb-1", "Bracket Standings"));
     mainEl.appendChild(tableHost);
@@ -1006,7 +1067,10 @@
     function loadStandings() {
       clearNode(tableHost);
       tableHost.appendChild(el("p", "muted-text", "Loading standings…"));
-      apiRequest("GET", "/api/v1/leaderboards?axis=duelist&weight_class=" + encodeURIComponent(activeWeight) + "&limit=50")
+      var standingsUrl = activeWeight === "all"
+        ? "/api/v1/leaderboards?axis=duelist&limit=50"
+        : "/api/v1/leaderboards?axis=duelist&weight_class=" + encodeURIComponent(activeWeight) + "&limit=50";
+      apiRequest("GET", standingsUrl)
         .then(function (res) {
           if (state.routeVersion !== version) return;
           clearNode(tableHost);
@@ -1017,8 +1081,8 @@
           var entries = Array.isArray(res.data.entries) ? res.data.entries : [];
           if (entries.length === 0) {
             var empty = el("div", "empty-state");
-            empty.appendChild(el("h3", "", "No verified entries in " + WEIGHT_LABELS[activeWeight] + " yet"));
-            empty.appendChild(el("p", "", "Pick a Duel below to race against the published Par Bot."));
+            empty.appendChild(el("h3", "", "No verified entries in " + DUEL_BRACKET_LABELS[activeWeight] + " yet"));
+            empty.appendChild(el("p", "", "Pick a Duel above to race against the published Par Bot."));
             tableHost.appendChild(empty);
             return;
           }
@@ -1075,13 +1139,8 @@
 
     apiRequest("GET", "/api/v1/swarms?mode=duel&limit=20").then(function (res) {
       if (state.routeVersion !== version) return;
-      clearNode(duelStrip);
-      var duels = res.ok && res.data && Array.isArray(res.data.swarms) ? res.data.swarms : [];
-      if (duels.length === 0) {
-        duelStrip.appendChild(el("div", "empty-state", "No duels listed yet. Flagship Duels appear here as they launch."));
-        return;
-      }
-      duels.forEach(function (d) { duelStrip.appendChild(buildSwarmCard(d)); });
+      loadedDuels = res.ok && res.data && Array.isArray(res.data.swarms) ? res.data.swarms : [];
+      renderDuelStrip();
     }).catch(function (err) {
       if (state.routeVersion !== version) return;
       showAlert(err.message, "error");
@@ -2207,5 +2266,6 @@
 
   initTheme();
   loadAuthState();
+  refreshLiveDuelsCount();
   routeCurrentUrl();
 })();

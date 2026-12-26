@@ -299,4 +299,24 @@ describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
     expect(filesScanned).toBeGreaterThan(10);
     expect(violations).toEqual([]);
   });
+
+  it("enforces mobile overflow guards, /duels All Brackets default, live duels badge, logout check, and Class A repro_failure label", () => {
+    const cssText = fs.readFileSync(path.join(PUBLIC_DIR, "styles.css"), "utf8");
+    expect(cssText).toContain("cns-progress-map");
+    expect(cssText).toContain("overflow-wrap: anywhere");
+    expect(cssText).toMatch(/@media\s*\(max-width:\s*640px\)/);
+    expect(cssText).toContain(".select-control");
+    expect(cssText).toContain("white-space: normal");
+
+    const appJsText = fs.readFileSync(path.join(PUBLIC_DIR, "app.js"), "utf8");
+    expect(appJsText).toContain('all: "All Brackets"');
+    expect(appJsText).toContain('var DUEL_BRACKET_TABS = ["all", "open", "efficiency", "local_open_weight", "bot_bracket"]');
+    expect(appJsText).toContain("/api/v1/leaderboards?axis=duelist&limit=50");
+    expect(appJsText).toContain("function refreshLiveDuelsCount()");
+    expect(appJsText).toContain("/api/v1/swarms?mode=duel&status=active&limit=50");
+    expect(appJsText).toMatch(/loadAuthState\(\);\s*refreshLiveDuelsCount\(\);/);
+    expect(appJsText).toMatch(/apiRequest\("POST",\s*"\/auth\/logout",\s*\{\}\)\.then\(function\s*\(res\)\s*\{\s*if\s*\(res\.ok\)/);
+    expect(appJsText).toContain('id: "repro_failure", label: "Reproducibility Failure (Class A · Machine-Verifiable)"');
+    expect(appJsText).not.toContain('id: "repro_failure", label: "Reproducibility Failure (Class B · Steward-Triaged)"');
+  });
 });

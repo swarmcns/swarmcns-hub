@@ -131,6 +131,7 @@ kbd,
   justify-content: space-between;
   gap: 0.75rem;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .brand-link {
@@ -159,6 +160,8 @@ kbd,
   align-items: center;
   gap: 0.25rem;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .nav-link {
@@ -206,12 +209,17 @@ kbd,
   align-items: center;
   gap: 0.45rem;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .auth-slot {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
 }
 
 .user-chip {
@@ -320,6 +328,7 @@ kbd {
   max-width: var(--max-w);
   margin: 0 auto;
   padding: 1.25rem 1rem 3rem;
+  min-width: 0;
 }
 
 .global-alert {
@@ -360,10 +369,13 @@ kbd {
   justify-content: space-between;
   gap: 1rem;
   margin-bottom: 1rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .hero-copy {
-  max-width: 44rem;
+  max-width: min(44rem, 100%);
+  min-width: 0;
 }
 
 .hero-eyebrow {
@@ -479,6 +491,8 @@ kbd {
   flex-direction: column;
   gap: 0.45rem;
   box-shadow: var(--shadow-sm);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .spotlight-card.tone-ok {
@@ -532,6 +546,8 @@ kbd {
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .filter-row {
@@ -539,6 +555,8 @@ kbd {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.45rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .tab-strip {
@@ -549,6 +567,8 @@ kbd {
   border-radius: var(--radius-sm);
   padding: 0.18rem;
   background: var(--surface);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .tab-btn {
@@ -605,6 +625,8 @@ kbd {
 
 .select-control {
   min-height: 32px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .input-control {
@@ -676,11 +698,20 @@ kbd {
   color: var(--danger);
 }
 
+cns-progress-map {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
 /* 4-Row Swarm Card Grid */
 .swarm-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.85rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .swarm-card {
@@ -693,6 +724,8 @@ kbd {
   gap: 0.65rem;
   box-shadow: var(--shadow-sm);
   transition: border-color 0.14s ease, transform 0.14s ease;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .swarm-card:hover {
@@ -731,6 +764,8 @@ kbd {
   border-radius: var(--radius-sm);
   background: var(--bg-subtle);
   border: 1px solid var(--border);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .telemetry-meta {
@@ -741,6 +776,8 @@ kbd {
   font-family: var(--font-mono);
   font-size: 0.73rem;
   color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .swarm-card-foot {
@@ -751,12 +788,15 @@ kbd {
   padding-top: 0.2rem;
   border-top: 1px solid var(--border);
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .repo-label {
   font-family: var(--font-mono);
   font-size: 0.76rem;
   color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* Panels & Cards */
@@ -767,6 +807,8 @@ kbd {
   padding: 1.1rem 1.2rem;
   box-shadow: var(--shadow-sm);
   margin-bottom: 1rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .bounty-banner {
@@ -781,6 +823,8 @@ kbd {
   justify-content: space-between;
   gap: 0.75rem;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .bounty-disclaimer {
@@ -844,6 +888,8 @@ kbd {
 /* Tables */
 .table-wrap {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   overflow-x: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -1007,6 +1053,8 @@ kbd {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1rem;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .highlight-card {
@@ -1017,6 +1065,8 @@ kbd {
   display: flex;
   flex-direction: column;
   box-shadow: var(--shadow-sm);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .highlight-card > a {
@@ -1339,18 +1389,33 @@ kbd {
   align-items: flex-start;
   gap: 1rem;
   margin-bottom: 1rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.detail-header > *,
+.section-head > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .detail-title {
   margin: 0.3rem 0 0.25rem;
   font-size: clamp(1.3rem, 2.4vw, 1.8rem);
   letter-spacing: -0.02em;
+  overflow-wrap: break-word;
 }
 
 .two-col {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.85rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.two-col > * {
+  min-width: 0;
 }
 
 .moderation-stage {
@@ -1431,9 +1496,64 @@ kbd {
 @media (max-width: 640px) {
   .topbar-inner {
     padding: 0.55rem 0.75rem;
+    gap: 0.45rem;
+  }
+  .brand-link {
+    font-size: 0.92rem;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .main-nav {
+    width: 100%;
+    gap: 0.2rem;
+  }
+  .nav-link {
+    padding: 0.32rem 0.5rem;
+    font-size: 0.82rem;
+    white-space: normal;
+  }
+  .topbar-actions {
+    width: 100%;
+    gap: 0.35rem;
+  }
+  .user-chip {
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .filter-bar {
     position: static;
+    padding: 0.6rem;
+  }
+  .filter-row {
+    width: 100%;
+  }
+  .tab-strip {
+    display: flex;
+    width: 100%;
+  }
+  .tab-btn {
+    white-space: normal;
+    text-align: left;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .pill-btn,
+  .badge,
+  .btn-primary,
+  .btn-outline,
+  .btn-ghost,
+  .btn-danger {
+    white-space: normal;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .select-control {
+    max-width: 100%;
+  }
+  .repo-label {
+    overflow-wrap: anywhere;
   }
   .hero-card {
     padding: 1rem;
@@ -1441,12 +1561,32 @@ kbd {
   .page-main {
     padding: 0.9rem 0.75rem 2.25rem;
   }
+  .global-alert {
+    margin: 0.75rem 0.75rem 0;
+  }
+  .replay-viewer {
+    min-width: 0;
+    max-width: 100%;
+  }
   .replay-hud {
     grid-template-columns: 1fr 1fr;
   }
   .replay-center {
     grid-column: 1 / -1;
     order: -1;
+  }
+  .replay-scrub {
+    min-width: 0;
+    flex: 1 1 100%;
+  }
+  .ticker-card,
+  .cred-card {
+    min-width: 0;
+  }
+  .footer-inner,
+  .footer-links {
+    min-width: 0;
+    max-width: 100%;
   }
   .drawer-dialog {
     width: 100vw;
