@@ -32,6 +32,7 @@ import { handleUsersRoute } from "./routes/users";
 import { configureResvgWasm, processRenderOgQueueJob } from "./lib/ogRenderer";
 import { handleSyncQueueMessage, runScheduledRepoSync } from "./lib/sync";
 import { handleOgRewriteRequest, isOgRewritePath } from "./lib/ogRewriter";
+import { HUB_VERSION } from "./version";
 import type { Env, HealthResponse, HubQueueMessage } from "./types";
 
 function logEvent(level: "info" | "error", event: string, detail: Record<string, unknown>): void {
@@ -138,6 +139,7 @@ async function handleApiRequest(request: Request, env: Env, pathname: string): P
       const body: HealthResponse = {
         ok: true,
         service: "swarmcns-hub",
+        version: HUB_VERSION,
         env: env.HUB_ENV,
         db: "ok",
         timestamp_ms: nowMs,
@@ -149,6 +151,7 @@ async function handleApiRequest(request: Request, env: Env, pathname: string): P
       const body: HealthResponse = {
         ok: false,
         service: "swarmcns-hub",
+        version: HUB_VERSION,
         env: env.HUB_ENV,
         db: "error",
         timestamp_ms: nowMs,

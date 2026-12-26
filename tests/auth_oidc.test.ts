@@ -110,6 +110,7 @@ interface MockState {
   stage2Event: string;
   stage2Branch: string;
   stage2RunnerEnv: string;
+  stage2HeadSha?: string;
   stage1Status: string;
   stage1Conclusion: string;
   stage1Event: string;
@@ -407,6 +408,7 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
               status: state.stage2Status,
               event: state.stage2Event,
               head_branch: state.stage2Branch,
+              head_sha: state.stage2HeadSha ?? HEAD_SHA,
               runner_environment: state.stage2RunnerEnv,
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
@@ -1470,5 +1472,27 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
         swarmEvaluatorKind: "bot_tournament",
       }),
     ).toBe("bot_bracket");
+  });
+
+  it("accepts real GitHub workflow_run SLSA provenance pinned to default-branch stage2.head_sha and rejects unrelated SHAs", async () => {
+    const MAIN_BRANCH_SHA = "4444444444444444444444444444444444444444";
+    mock.stage2HeadSha = MAIN_BRANCH_SHA;
+
+    // Unrelated gitCommit SHA matching neither stage2.head_sha nor PR head_sha still fails closed
+    mock.dsseOverrideHeadSha = WRONG_HEAD_SHA;
+    const badRes = await postAttestation(
+      makeEnvelope(),
+      signJwt(makeOidcClaims({ jti: "jti-slsa-stage2-sha-bad", sha: MAIN_BRANCH_SHA })),
+    );
+    expect(badRes.status).toBe(403);
+    expect(((await badRes.json()) as { error: string }).error).toBe("attestation_bundle_mismatch");
+
+    // Matching stage2.head_sha (default branch commit) succeeds with 201
+    mock.dsseOverrideHeadSha = MAIN_BRANCH_SHA;
+    const okRes = await postAttestation(
+      makeEnvelope(),
+      signJwt(makeOidcClaims({ jti: "jti-slsa-stage2-sha-ok", sha: MAIN_BRANCH_SHA })),
+    );
+    expect(okRes.status).toBe(201);
   });
 });

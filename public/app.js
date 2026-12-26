@@ -4088,7 +4088,7 @@
       var hVal = el("div", "ticker-value");
       hVal.appendChild(badge(operational ? "Operational" : "Degraded", operational ? "ok" : "warn"));
       healthCard.appendChild(hVal);
-      healthCard.appendChild(el("div", "status-health-meta mono", "env: " + (data.env || "unknown") + " · DB: " + (dbOk ? "ok" : "degraded")));
+      healthCard.appendChild(el("div", "status-health-meta mono", "env: " + (data.env || "unknown") + (data.version ? " · v" + data.version : "") + " · DB: " + (dbOk ? "ok" : "degraded")));
       kpiGrid.appendChild(healthCard);
 
       [

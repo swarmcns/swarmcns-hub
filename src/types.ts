@@ -81,6 +81,7 @@ export interface Env {
 export interface HealthResponse {
   ok: boolean;
   service: "swarmcns-hub";
+  version: string;
   env: HubEnvName;
   db: "ok" | "error";
   timestamp_ms: number;

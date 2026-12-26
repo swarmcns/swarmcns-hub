@@ -12,6 +12,7 @@
 import { checkDatabaseHealth } from "../db/client";
 import { buildPublicRuntimeStatus } from "../lib/adminControl";
 import { jsonWithHeaders } from "../lib/auth";
+import { HUB_VERSION } from "../version";
 import type { Env } from "../types";
 
 export interface StatusCountRow {
@@ -105,6 +106,7 @@ export async function handleGetStatus(
     return jsonWithHeaders(
       {
         ok: false,
+        version: HUB_VERSION,
         env: env.HUB_ENV,
         origin: env.HUB_ORIGIN,
         timestamp_ms: nowMs,
@@ -206,6 +208,7 @@ export async function handleGetStatus(
     return jsonWithHeaders(
       {
         ok: true,
+        version: HUB_VERSION,
         env: env.HUB_ENV,
         origin: env.HUB_ORIGIN,
         timestamp_ms: nowMs,
@@ -238,6 +241,7 @@ export async function handleGetStatus(
     return jsonWithHeaders(
       {
         ok: false,
+        version: HUB_VERSION,
         env: env.HUB_ENV,
         origin: env.HUB_ORIGIN,
         timestamp_ms: nowMs,

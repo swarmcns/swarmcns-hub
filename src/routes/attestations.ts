@@ -719,6 +719,7 @@ function verifyDsseProvenanceBundle(
     bodySha256: string;
     oidcRunId: number;
     headSha: string;
+    stage2Sha?: string;
     jobWorkflowSha: string;
   },
 ): void {
@@ -812,7 +813,8 @@ function verifyDsseProvenanceBundle(
       continue;
     }
 
-    // 3. Match head_sha.
+    // 3. Match Stage 2 default_branch commit SHA (real GitHub workflow_run SLSA provenance)
+    //    or evaluated PR head_sha (which is also cryptographically bound inside subject.digest.sha256).
     const candidateHeadShas = new Set<string>();
     if (typeof ghInternal.sha === "string" && HEX40_RE.test(ghInternal.sha)) {
       candidateHeadShas.add(ghInternal.sha.toLowerCase());
@@ -827,7 +829,12 @@ function verifyDsseProvenanceBundle(
         candidateHeadShas.add(dig.gitCommit.toLowerCase());
       }
     }
-    if (!candidateHeadShas.has(expected.headSha.toLowerCase())) {
+    const matchesPrHead = candidateHeadShas.has(expected.headSha.toLowerCase());
+    const matchesStage2Head =
+      typeof expected.stage2Sha === "string" &&
+      HEX40_RE.test(expected.stage2Sha) &&
+      candidateHeadShas.has(expected.stage2Sha.toLowerCase());
+    if (!matchesPrHead && !matchesStage2Head) {
       continue;
     }
 
@@ -1216,6 +1223,7 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
       bodySha256,
       oidcRunId: oidc.run_id,
       headSha: envelope.head_sha,
+      stage2Sha: (stage2.data.head_sha ?? oidc.sha ?? "").toLowerCase(),
       jobWorkflowSha: oidc.job_workflow_sha,
     });
 
