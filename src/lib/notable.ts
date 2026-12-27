@@ -339,7 +339,11 @@ export async function detectAndRecordNotableResults(
       let enqueuedOg = false;
       const ogQueue = env.HUB_OG_QUEUE ?? env.HUB_SYNC_QUEUE;
       if (ogQueue && typeof ogQueue.send === "function") {
-        const ogBudget = await checkOgRenderVolumeCap({ DB: env.DB }, nowMs);
+        const ogBudget = await checkOgRenderVolumeCap(
+          { DB: env.DB },
+          nowMs,
+          { excludeNotableResultId: id },
+        );
         if (ogBudget.allowed) {
           await ogQueue.send({
             kind: "render_og_png",

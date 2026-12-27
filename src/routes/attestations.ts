@@ -1981,23 +1981,7 @@ export async function handlePostBatchAttestation(
       );
     }
 
-    const volCheck = await checkAttestationVolumeCap(env, swarm.id, {
-      incrementCount: envelope.entries.length,
-      nowMs,
-    });
-    if (!volCheck.ok) {
-      return jsonWithHeaders(
-        {
-          ok: false,
-          error: volCheck.error,
-          tripped_read_only: volCheck.tripped_read_only,
-          cap: volCheck.cap,
-        },
-        429,
-      );
-    }
-
-    // 6. Fast replay/conflict pre-check before spending GitHub API quota.
+    // 6. Fast replay/conflict pre-check before spending GitHub API quota or volume cap.
     const deliveryKey = `oidc:${oidc.jti}`;
     const existingDelivery = await env.DB.prepare(
       "SELECT delivery_key FROM webhook_deliveries WHERE delivery_key = ?",
@@ -2035,6 +2019,23 @@ export async function handlePostBatchAttestation(
       return jsonWithHeaders(
         { ok: false, error: "batch_heat_conflict", heat_id: existingHeat.heat_id },
         409,
+      );
+    }
+
+    // 6b. Per-swarm & global 24h volume / spend circuit-breaker guardrail (after replay checks).
+    const volCheck = await checkAttestationVolumeCap(env, swarm.id, {
+      incrementCount: envelope.entries.length,
+      nowMs,
+    });
+    if (!volCheck.ok) {
+      return jsonWithHeaders(
+        {
+          ok: false,
+          error: volCheck.error,
+          tripped_read_only: volCheck.tripped_read_only,
+          cap: volCheck.cap,
+        },
+        429,
       );
     }
 

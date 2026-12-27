@@ -2728,7 +2728,7 @@ export async function getMaintenanceState(
 }
 
 export async function runManualMaintenance(
-  env: Pick<Env, "DB">,
+  env: Pick<Env, "DB" | "HUB_ORIGIN">,
   principal: AdminPrincipal,
   input: Record<string, unknown>,
   nowMs: number = Date.now(),
@@ -2795,6 +2795,8 @@ export async function runManualMaintenance(
     },
     nowMs: ts,
   }).run();
+
+  await purgeHubEdgeCache(env as Env);
 
   return {
     ok: true,

@@ -1389,18 +1389,6 @@ export async function handlePostFederatedAttestation(
   if (!swarm) {
     return jsonWithHeaders({ ok: false, error: "swarm_not_found" }, 404);
   }
-  const volCheck = await checkAttestationVolumeCap(env, swarm.id, { incrementCount: 1, nowMs });
-  if (!volCheck.ok) {
-    return jsonWithHeaders(
-      {
-        ok: false,
-        error: volCheck.error,
-        tripped_read_only: volCheck.tripped_read_only,
-        cap: volCheck.cap,
-      },
-      429,
-    );
-  }
   if (
     swarm.status === "moderating" ||
     swarm.status === "paused" ||
@@ -1465,6 +1453,20 @@ export async function handlePostFederatedAttestation(
     return jsonWithHeaders(
       { ok: false, error: "operator_vote_conflict", submission_digest: expectedDigest },
       409,
+    );
+  }
+
+  // Per-swarm & global 24h volume / spend circuit-breaker guardrail (after status & replay checks).
+  const volCheck = await checkAttestationVolumeCap(env, swarm.id, { incrementCount: 1, nowMs });
+  if (!volCheck.ok) {
+    return jsonWithHeaders(
+      {
+        ok: false,
+        error: volCheck.error,
+        tripped_read_only: volCheck.tripped_read_only,
+        cap: volCheck.cap,
+      },
+      429,
     );
   }
 

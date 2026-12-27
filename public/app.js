@@ -254,6 +254,13 @@
 
   function clearAdminState() {
     state.adminState = null;
+    if (adminConfirmDialog) {
+      if (adminConfirmDialog.open || adminConfirmDialog.hasAttribute("open")) {
+        if (typeof adminConfirmDialog.close === "function") adminConfirmDialog.close();
+        else adminConfirmDialog.removeAttribute("open");
+      }
+      if (adminConfirmBody) clearNode(adminConfirmBody);
+    }
   }
 
   function getAuthz() {
@@ -778,6 +785,9 @@
       state.csrfToken = "";
       clearAdminState();
       renderAuthSlot();
+      if (window.location.pathname === "/admin") {
+        routeCurrentUrl();
+      }
     });
   }
 
@@ -4732,9 +4742,23 @@
         return;
       }
       submitBtn.disabled = true;
+      var activeVersion = state.routeVersion;
       Promise.resolve(options.onConfirm({ reason_code: reasonCode, reason: reason })).then(function (result) {
         submitBtn.disabled = false;
         if (result && result.ok === false) {
+          if (result.status === 401 || result.status === 403) {
+            showAlert(
+              (options.title || "Action") + " failed (HTTP " + result.status + (result.message ? ": " + result.message : "") + "). Re-checking session permissions…",
+              "error"
+            );
+            handleAdminApiFailure(
+              { status: result.status, data: { error: result.message || "" } },
+              errHost,
+              options.title || "Action",
+              activeVersion
+            );
+            return;
+          }
           var statusNote = result.status === 409 ? " Refresh snapshot before retrying (state conflict)." : "";
           errHost.appendChild(el("div", "callout-danger", (result.message || "Action failed.") + statusNote));
           return;
@@ -5074,6 +5098,10 @@
       } else {
         var holdsRes = results[1];
         if (!holdsRes || !holdsRes.ok || !holdsRes.data || !holdsRes.data.ok) {
+          if (holdsRes && (holdsRes.status === 401 || holdsRes.status === 403)) {
+            handleAdminApiFailure(holdsRes, host, "Loading abuse steward holds", version);
+            return;
+          }
           holdsPanel.appendChild(el("div", "callout-danger", "Failed to load abuse steward holds (HTTP " + (holdsRes ? holdsRes.status : "network") + ")."));
         } else {
           var holds = Array.isArray(holdsRes.data.holds) ? holdsRes.data.holds : [];
@@ -5352,7 +5380,7 @@
               tone: isOn ? "warn" : "danger",
               summary: "Sets " + flagKey + " to " + String(!isOn) + ". Edge caches may take ~45s to reflect this toggle.",
               defaultReasonCode: "incident_response",
-              confirmTarget: (flagKey === "read_only_mode" || isOn) ? flagKey : "",
+              confirmTarget: ((!isOn && (flagKey === "read_only_mode" || flagKey === "auto_merge_paused")) || isOn) ? flagKey : "",
               confirmLabel: "Confirm " + (isOn ? "Off" : "On"),
               onConfirm: function (audit) {
                 return apiRequest("POST", "/api/v1/admin/flags/" + encodeURIComponent(flagKey), {
@@ -5757,6 +5785,10 @@
           }).then(function (rr) {
             regBtn.disabled = false;
             if (!rr.ok) {
+              if (rr.status === 401 || rr.status === 403) {
+                handleAdminApiFailure(rr, feedbackHost, "Register operator", version);
+                return;
+              }
               feedbackHost.appendChild(el("div", "callout-danger", "Register operator failed: " + ((rr.data && rr.data.error) || ("HTTP " + rr.status))));
               return;
             }
@@ -6150,6 +6182,10 @@
             apiRequest("GET", "/api/v1/admin/audit-log?" + mp.toString()).then(function (mr) {
               moreBtn.disabled = false;
               if (!mr.ok || !mr.data || !mr.data.ok) {
+                if (mr.status === 401 || mr.status === 403) {
+                  handleAdminApiFailure(mr, feedbackHost, "Loading more audit entries", version);
+                  return;
+                }
                 clearNode(feedbackHost);
                 feedbackHost.appendChild(el("div", "callout-danger", "Failed to load more audit entries (HTTP " + mr.status + ")."));
                 return;

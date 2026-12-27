@@ -397,7 +397,7 @@ export async function upsertOrClaimGitHubUser(
       }
       const claimedShadow = existing.account_state === "shadow_unclaimed";
       const nextClaimedAt = existing.claimed_at ?? nowMs;
-      const nextAdmin = isOwnerAdmin ? 1 : existing.is_admin;
+      const nextAdmin = isOwnerAdmin ? 1 : 0;
 
       await db
         .prepare(
@@ -627,7 +627,7 @@ interface SessionJoinRow extends UserRow {
 
 export async function getAuthenticatedSession(
   request: Request,
-  env: Pick<Env, "DB">,
+  env: Pick<Env, "DB" | "OWNER_ADMIN_GITHUB_IDS">,
   nowMs: number = Date.now(),
 ): Promise<{ session: AuthenticatedSession; sessionId: string } | null> {
   const cookies = parseCookies(request.headers.get("Cookie"));
@@ -659,13 +659,17 @@ export async function getAuthenticatedSession(
       .run();
   }
 
+  const ownerIds = getOwnerAdminIds(env.OWNER_ADMIN_GITHUB_IDS);
   return {
     sessionId,
     session: {
       tokenHash: row.token_hash,
       csrfSecretHash: row.csrf_secret_hash,
       expiresAt: row.expires_at,
-      user: toAuthenticatedUser(row),
+      user: {
+        ...toAuthenticatedUser(row),
+        is_admin: ownerIds.has(row.github_id),
+      },
     },
   };
 }
@@ -761,7 +765,7 @@ export async function verifyTurnstileToken(
 
 export async function verifyAuthenticatedCsrf(
   request: Request,
-  env: Pick<Env, "DB" | "HUB_ORIGIN">,
+  env: Pick<Env, "DB" | "HUB_ORIGIN" | "OWNER_ADMIN_GITHUB_IDS">,
 ): Promise<
   | { ok: true; session: AuthenticatedSession; sessionId: string }
   | { ok: false; response: Response }
@@ -825,7 +829,12 @@ export async function verifyHumanMutation(
   request: Request,
   env: Pick<
     Env,
-    "DB" | "HUB_ENV" | "HUB_ORIGIN" | "HUB_TURNSTILE_TEST_MODE" | "TURNSTILE_SECRET_KEY"
+    | "DB"
+    | "HUB_ENV"
+    | "HUB_ORIGIN"
+    | "HUB_TURNSTILE_TEST_MODE"
+    | "TURNSTILE_SECRET_KEY"
+    | "OWNER_ADMIN_GITHUB_IDS"
   >,
   turnstileToken?: string | null,
 ): Promise<

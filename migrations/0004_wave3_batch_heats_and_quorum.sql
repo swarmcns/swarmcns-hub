@@ -194,6 +194,12 @@ CREATE INDEX IF NOT EXISTS idx_sub_batch_heat
 CREATE INDEX IF NOT EXISTS idx_sub_swarm_pr_commit
   ON submissions(swarm_id, pr_number, commit_sha);
 
+CREATE INDEX IF NOT EXISTS idx_sub_attested_at
+  ON submissions(attested_at DESC, swarm_id);
+
+CREATE INDEX IF NOT EXISTS idx_sub_swarm_attested_at
+  ON submissions(swarm_id, attested_at DESC);
+
 -- ---------------------------------------------------------------------------
 -- 5. Restore the 7 FK-dependent tables, constraints, triggers, and indexes
 -- ---------------------------------------------------------------------------
@@ -276,6 +282,9 @@ FROM _w3_tmp_notable_results;
 
 CREATE INDEX IF NOT EXISTS idx_notable_featured
   ON notable_results(is_featured DESC, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_notable_created_at
+  ON notable_results(created_at DESC);
 
 CREATE TABLE pairwise_votes (
   id TEXT PRIMARY KEY,
@@ -479,3 +488,10 @@ CREATE INDEX IF NOT EXISTS idx_fed_quorum_operator_created
 
 CREATE INDEX IF NOT EXISTS idx_fed_quorum_attestation
   ON federated_quorum_votes(attestation_sha256);
+
+CREATE INDEX IF NOT EXISTS idx_fed_quorum_created_at
+  ON federated_quorum_votes(created_at DESC, swarm_id);
+
+CREATE INDEX IF NOT EXISTS idx_admin_audit_og_rerender
+  ON admin_audit_log(action, created_at DESC)
+  WHERE action = 'og_rerender';

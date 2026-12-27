@@ -172,12 +172,37 @@ async function countAttestations24h(
   return (subRow?.cnt ?? 0) + (voteRow?.cnt ?? 0);
 }
 
-async function countOgRenders24h(db: D1Database, sinceMs: number): Promise<number> {
-  const row = await db
-    .prepare("SELECT COUNT(*) AS cnt FROM notable_results WHERE created_at >= ?")
-    .bind(sinceMs)
-    .first<{ cnt: number }>();
-  return row?.cnt ?? 0;
+async function countOgRenders24h(
+  db: D1Database,
+  sinceMs: number,
+  excludeNotableResultId?: string,
+): Promise<number> {
+  const [notableRow, rerenderRow] = await Promise.all([
+    excludeNotableResultId
+      ? db
+          .prepare("SELECT COUNT(*) AS cnt FROM notable_results WHERE created_at >= ? AND id != ?")
+          .bind(sinceMs, excludeNotableResultId)
+          .first<{ cnt: number }>()
+      : db
+          .prepare("SELECT COUNT(*) AS cnt FROM notable_results WHERE created_at >= ?")
+          .bind(sinceMs)
+          .first<{ cnt: number }>(),
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(
+           CASE
+             WHEN json_valid(after_json) AND json_type(after_json, '$.enqueued') = 'integer'
+             THEN CAST(json_extract(after_json, '$.enqueued') AS INTEGER)
+             ELSE 0
+           END
+         ), 0) AS cnt
+         FROM admin_audit_log
+         WHERE action = 'og_rerender' AND created_at >= ?`,
+      )
+      .bind(sinceMs)
+      .first<{ cnt: number }>(),
+  ]);
+  return (notableRow?.cnt ?? 0) + Math.max(0, rerenderRow?.cnt ?? 0);
 }
 
 /**
@@ -199,6 +224,19 @@ export async function checkAttestationVolumeCap(
     countAttestations24h(env.DB, sinceMs),
     countAttestations24h(env.DB, sinceMs, swarmId),
   ]);
+
+  if (swarmCount + inc > config.max_daily_attestations_per_swarm) {
+    return {
+      ok: false,
+      status: 429,
+      error: "swarm_daily_volume_cap_exceeded",
+      tripped_read_only: false,
+      global_24h: globalCount,
+      swarm_24h: swarmCount,
+      cap: config.max_daily_attestations_per_swarm,
+      config,
+    };
+  }
 
   if (globalCount + inc > config.max_daily_attestations_global) {
     let trippedReadOnly = false;
@@ -251,19 +289,6 @@ export async function checkAttestationVolumeCap(
     };
   }
 
-  if (swarmCount + inc > config.max_daily_attestations_per_swarm) {
-    return {
-      ok: false,
-      status: 429,
-      error: "swarm_daily_volume_cap_exceeded",
-      tripped_read_only: false,
-      global_24h: globalCount,
-      swarm_24h: swarmCount,
-      cap: config.max_daily_attestations_per_swarm,
-      config,
-    };
-  }
-
   return {
     ok: true,
     global_24h: globalCount,
@@ -278,6 +303,7 @@ export async function checkAttestationVolumeCap(
 export async function checkOgRenderVolumeCap(
   env: Pick<Env, "DB">,
   nowMs: number = Date.now(),
+  options?: { excludeNotableResultId?: string },
 ): Promise<{
   allowed: boolean;
   used_24h: number;
@@ -287,7 +313,7 @@ export async function checkOgRenderVolumeCap(
   const sinceMs = Math.trunc(nowMs) - SPEND_GUARD_DAY_MS;
   const [config, used] = await Promise.all([
     loadSpendGuardConfig(env.DB),
-    countOgRenders24h(env.DB, sinceMs),
+    countOgRenders24h(env.DB, sinceMs, options?.excludeNotableResultId),
   ]);
   const cap = config.max_daily_og_renders_global;
   const remaining = Math.max(0, cap - used);
