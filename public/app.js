@@ -191,6 +191,18 @@
     { key: "max_daily_og_renders_global", label: "Max Daily OG Renders (Global)", desc: "24h cap on queued Resvg OG image renders (1 – 1,000,000).", min: 1, max: 1000000, step: 50, integer: true }
   ];
 
+  var ADMIN_BUDGET_FLAGS = [
+    { key: "monthly_budget_ceiling_usd", label: "Monthly Budget Ceiling (USD)", desc: "Rolling 30d Cloudflare budget ceiling (10 – 100,000).", min: 10, max: 100000, step: 10, integer: true },
+    { key: "budget_alert_tier1_usd", label: "Alert Tier 1 (USD)", desc: "Urgent Inbox + email alert (growth opportunity, zero disruption).", min: 1, max: 100000, step: 5, integer: true },
+    { key: "budget_alert_tier2_usd", label: "Alert Tier 2 (USD)", desc: "Urgent Inbox + email alert (Cloudflare plan check, zero disruption).", min: 1, max: 100000, step: 5, integer: true },
+    { key: "budget_alert_tier3_usd", label: "Alert Tier 3 — Soft Throttle (USD)", desc: "Critical alert + polite per-swarm 429 soft throttle on outlier swarms.", min: 1, max: 100000, step: 5, integer: true },
+    { key: "budget_alert_tier4_usd", label: "Alert Tier 4 — Ceiling Shed (USD)", desc: "Critical alert + graceful 429 write shedding (100% reads live).", min: 1, max: 100000, step: 5, integer: true },
+    { key: "budget_soft_throttle_outlier_share_pct", label: "Outlier Share Threshold (%)", desc: "Month-to-date write share % marking a swarm as an outlier at Tier 3 (5 – 100).", min: 5, max: 100, step: 1, integer: true },
+    { key: "budget_soft_throttle_daily_cap", label: "Outlier Daily Cap (Writes/24h)", desc: "24h write count marking a swarm as an outlier at Tier 3 (10 – 100,000).", min: 10, max: 100000, step: 10, integer: true },
+    { key: "budget_soft_throttle_retry_after_s", label: "Soft Throttle Retry-After (s)", desc: "Retry-After backoff header in seconds for outlier swarms at Tier 3 (10 – 86,400).", min: 10, max: 86400, step: 30, integer: true },
+    { key: "budget_ceiling_retry_after_s", label: "Ceiling Shed Retry-After (s)", desc: "Retry-After backoff header in seconds when Tier 4 ceiling sheds writes (60 – 86,400).", min: 60, max: 86400, step: 60, integer: true }
+  ];
+
   var ADMIN_REASON_CODES = [
     { code: "operator_action", label: "Operator Action" },
     { code: "incident_response", label: "Incident Response" },
@@ -5037,6 +5049,102 @@
           vgPanel.appendChild(tsWrap);
         }
         host.appendChild(vgPanel);
+
+        // Monthly Cloudflare Budget Meter & Top Swarms (30d)
+        var mb = vg.monthly_budget;
+        if (mb && mb.breakdown) {
+          var mbPanel = el("section", "panel mb-2");
+          var mbHead = el("div", "flag-card-top mb-1");
+          mbHead.appendChild(el("h2", "section-title", "Monthly Cloudflare Budget Meter (30d)"));
+          var tierTone =
+            mb.active_tier === "tier_200" || mb.active_tier === "tier_150"
+              ? "danger"
+              : mb.active_tier === "tier_100" || mb.active_tier === "tier_50"
+                ? "warn"
+                : "ok";
+          var tierLabel =
+            mb.active_tier === "none"
+              ? "WITHIN BUDGET"
+              : String(mb.active_tier).toUpperCase().replace("_", " ") + " · " + String(mb.severity || "").toUpperCase();
+          mbHead.appendChild(badge(tierLabel, tierTone));
+          mbPanel.appendChild(mbHead);
+
+          var estUsd = Number(mb.estimated_monthly_usd || 0);
+          var ceilUsd = Number(mb.monthly_budget_ceiling_usd || 200);
+          var meterPct = Math.max(0, Math.min(100, Number(mb.ceiling_pct || 0)));
+          var meterEl = el(
+            "progress",
+            "budget-meter-progress" + (tierTone === "danger" ? " danger" : tierTone === "warn" ? " warn" : "")
+          );
+          meterEl.setAttribute("max", "100");
+          meterEl.setAttribute("value", String(meterPct));
+          meterEl.setAttribute("aria-label", "Monthly Cloudflare budget utilization");
+          mbPanel.appendChild(meterEl);
+
+          if (mb.tier_thresholds_usd) {
+            var th = mb.tier_thresholds_usd;
+            mbPanel.appendChild(
+              el(
+                "div",
+                "form-hint mb-1",
+                "Billing Window: " + String(mb.billing_window || "—") +
+                  " · Alert Ladder: $" + String(th.tier_50) +
+                  " / $" + String(th.tier_100) +
+                  " / $" + String(th.tier_150) + " (soft throttle)" +
+                  " / $" + String(th.tier_200) + " (ceiling shed)" +
+                  " · Email Alerts: " + (vg.config.budget_alert_email_enabled ? "ON" : "OFF") +
+                  " (" + (mb.webhook_configured ? "webhook configured" : "no webhook URL") + ")" +
+                  " · Auto Read-Only: " + (vg.config.budget_auto_read_only_at_ceiling ? "ON" : "OFF")
+              )
+            );
+          }
+
+          if (mb.guidance) {
+            mbPanel.appendChild(el("div", tierTone === "danger" ? "callout-danger mb-1" : "callout-warn mb-1", mb.guidance));
+          }
+
+          var mbKv = el("div", "admin-kv-grid");
+          mbKv.appendChild(renderAdminKv("Est. 30d Spend / Ceiling", "$" + estUsd.toFixed(2) + " / $" + ceilUsd.toFixed(2) + " (" + String(mb.ceiling_pct || 0) + "%)", true));
+          mbKv.appendChild(renderAdminKv("Base Plan", "$" + Number(mb.breakdown.base_usd || 0).toFixed(2), true));
+          mbKv.appendChild(renderAdminKv("D1 / R2", "$" + Number(mb.breakdown.d1_usd || 0).toFixed(4) + " / $" + Number(mb.breakdown.r2_usd || 0).toFixed(4), true));
+          mbKv.appendChild(renderAdminKv("Queues / Workers / OG", "$" + Number(mb.breakdown.queues_usd || 0).toFixed(4) + " / $" + Number(mb.breakdown.workers_usd || 0).toFixed(4) + " / $" + Number(mb.breakdown.og_renders_usd || 0).toFixed(4), true));
+          mbPanel.appendChild(mbKv);
+
+          var top30 = Array.isArray(mb.top_swarms_30d) ? mb.top_swarms_30d : [];
+          if (top30.length > 0) {
+            mbPanel.appendChild(el("div", "form-label mt-1 mb-1", "Top Swarms by 30d Write Volume"));
+            var t30Wrap = el("div", "table-wrap");
+            var t30Tbl = el("table", "data-table");
+            var t30H = el("thead");
+            var t30Hr = el("tr");
+            ["Swarm", "30d Writes", "24h Writes", "Share", "Est. USD", "Status"].forEach(function (c) { t30Hr.appendChild(el("th", "", c)); });
+            t30H.appendChild(t30Hr);
+            t30Tbl.appendChild(t30H);
+            var t30B = el("tbody");
+            top30.forEach(function (sw) {
+              var tr = el("tr");
+              tr.appendChild(el("td", "mono", sw.slug || sw.swarm_id));
+              tr.appendChild(el("td", "num", String(sw.writes_30d || 0)));
+              tr.appendChild(el("td", "num", String(sw.writes_24h || 0)));
+              tr.appendChild(el("td", "num", String(sw.share_pct || 0) + "%"));
+              tr.appendChild(el("td", "num mono", "$" + Number(sw.estimated_usd || 0).toFixed(2)));
+              var stCell = el("td");
+              if (sw.soft_throttled) {
+                stCell.appendChild(badge("SOFT-THROTTLED", "danger"));
+              } else if (sw.is_outlier) {
+                stCell.appendChild(badge("OUTLIER", "warn"));
+              } else {
+                stCell.appendChild(badge("NORMAL", "ok"));
+              }
+              tr.appendChild(stCell);
+              t30B.appendChild(tr);
+            });
+            t30Tbl.appendChild(t30B);
+            t30Wrap.appendChild(t30Tbl);
+            mbPanel.appendChild(t30Wrap);
+          }
+          host.appendChild(mbPanel);
+        }
       }
 
       var cronList = Array.isArray(qEdge.crons) ? qEdge.crons : [];
@@ -5211,7 +5319,9 @@
         items.forEach(function (item) {
           var tr = el("tr");
           var kTd = el("td");
-          kTd.appendChild(badge(item.kind || "escalation", item.kind === "awaiting_broadcast_approval" ? "claimed" : item.kind === "abuse_steward_hold" ? "danger" : "warn"));
+          var isBudget = item.kind === "budget_threshold";
+          var isCriticalBudget = isBudget && item.metadata && item.metadata.severity === "critical";
+          kTd.appendChild(badge(item.kind || "escalation", item.kind === "awaiting_broadcast_approval" ? "claimed" : (item.kind === "abuse_steward_hold" || isCriticalBudget) ? "danger" : "warn"));
           tr.appendChild(kTd);
           tr.appendChild(el("td", "mono", (item.target_type || "") + ":" + (item.target_id || "")));
           tr.appendChild(el("td", "esc-summary-cell", item.summary || "—"));
@@ -5270,7 +5380,7 @@
             btnRow.appendChild(rejBtn);
             actTd.appendChild(btnRow);
           } else {
-            actTd.appendChild(el("span", "muted-text", item.kind === "abuse_steward_hold" ? "Resolve above" : "Triaged in Ops"));
+            actTd.appendChild(el("span", "muted-text", item.kind === "abuse_steward_hold" ? "Resolve above" : item.kind === "budget_threshold" ? "Inbox Alert" : "Triaged in Ops"));
           }
           tr.appendChild(actTd);
           eBody.appendChild(tr);
@@ -5555,6 +5665,139 @@
         spendGrid.appendChild(card);
       });
       host.appendChild(spendGrid);
+
+      // Monthly Cloudflare Budget Ceiling & Progressive Alert Ladder
+      host.appendChild(el("h2", "section-title mb-1", "Monthly Cloudflare Budget Ceiling & Alert Ladder"));
+      var emailAlertOn = flags.budget_alert_email_enabled === true;
+      var autoCeilOn = flags.budget_auto_read_only_at_ceiling === true;
+      var mbToggleGrid = el("section", "admin-numeric-grid mb-1");
+
+      var emailCard = el("div", "flag-card");
+      var emailTop = el("div", "flag-card-top");
+      emailTop.appendChild(el("span", "flag-card-name", "Budget Alert Email Webhook"));
+      emailTop.appendChild(badge(emailAlertOn ? "ON" : "OFF", emailAlertOn ? "ok" : "warn"));
+      emailCard.appendChild(emailTop);
+      emailCard.appendChild(el("div", "flag-card-key", "budget_alert_email_enabled"));
+      emailCard.appendChild(el("div", "form-hint", "Dispatches deduplicated webhook alert once per billing window & tier crossing."));
+      if (owner) {
+        var emailBtn = el("button", emailAlertOn ? "btn-outline btn-sm mt-1" : "btn-primary btn-sm mt-1", emailAlertOn ? "Disable Email Alerts" : "Enable Email Alerts");
+        emailBtn.type = "button";
+        emailBtn.addEventListener("click", function () {
+          openAdminConfirmDialog({
+            title: (emailAlertOn ? "Disable " : "Enable ") + "Budget Alert Email Webhook",
+            tone: "warn",
+            summary: "Sets budget_alert_email_enabled to " + String(!emailAlertOn) + ".",
+            defaultReasonCode: "policy_update",
+            confirmLabel: "Save Setting",
+            onConfirm: function (audit) {
+              return apiRequest("POST", "/api/v1/admin/flags/budget_alert_email_enabled", {
+                value: !emailAlertOn,
+                reason_code: audit.reason_code,
+                reason: audit.reason
+              }).then(function (fr) {
+                if (!fr.ok) return { ok: false, status: fr.status, message: (fr.data && (fr.data.detail || fr.data.error)) || ("HTTP " + fr.status) };
+                showAlert("Updated budget_alert_email_enabled to " + String(!emailAlertOn) + ".", "ok");
+                renderAdminScreen(version);
+                return { ok: true };
+              });
+            }
+          });
+        });
+        emailCard.appendChild(emailBtn);
+      }
+      mbToggleGrid.appendChild(emailCard);
+
+      var ceilCard = el("div", "flag-card");
+      var ceilTop = el("div", "flag-card-top");
+      ceilTop.appendChild(el("span", "flag-card-name", "Auto Read-Only at Ceiling"));
+      ceilTop.appendChild(badge(autoCeilOn ? "ON" : "OFF", autoCeilOn ? "ok" : "warn"));
+      ceilCard.appendChild(ceilTop);
+      ceilCard.appendChild(el("div", "flag-card-key", "budget_auto_read_only_at_ceiling"));
+      ceilCard.appendChild(el("div", "form-hint", "Atomically flips read_only_mode=true when rolling 30d spend hits tier 4 ceiling."));
+      if (owner) {
+        var ceilBtn = el("button", autoCeilOn ? "btn-outline btn-sm mt-1" : "btn-danger btn-sm mt-1", autoCeilOn ? "Disable Auto Read-Only" : "Enable Auto Read-Only");
+        ceilBtn.type = "button";
+        ceilBtn.addEventListener("click", function () {
+          openAdminConfirmDialog({
+            title: (autoCeilOn ? "Disable " : "Enable ") + "Auto Read-Only at Budget Ceiling",
+            tone: autoCeilOn ? "warn" : "danger",
+            summary: "Sets budget_auto_read_only_at_ceiling to " + String(!autoCeilOn) + ".",
+            defaultReasonCode: "policy_update",
+            confirmTarget: !autoCeilOn ? "budget_auto_read_only_at_ceiling" : "",
+            confirmLabel: "Save Setting",
+            onConfirm: function (audit) {
+              return apiRequest("POST", "/api/v1/admin/flags/budget_auto_read_only_at_ceiling", {
+                value: !autoCeilOn,
+                reason_code: audit.reason_code,
+                reason: audit.reason
+              }).then(function (fr) {
+                if (!fr.ok) return { ok: false, status: fr.status, message: (fr.data && (fr.data.detail || fr.data.error)) || ("HTTP " + fr.status) };
+                showAlert("Updated budget_auto_read_only_at_ceiling to " + String(!autoCeilOn) + ".", "ok");
+                renderAdminScreen(version);
+                return { ok: true };
+              });
+            }
+          });
+        });
+        ceilCard.appendChild(ceilBtn);
+      }
+      mbToggleGrid.appendChild(ceilCard);
+      host.appendChild(mbToggleGrid);
+
+      var budgetGrid = el("section", "admin-numeric-grid");
+      ADMIN_BUDGET_FLAGS.forEach(function (bf) {
+        var curVal = flags[bf.key];
+        var card = el("div", "flag-card");
+        var top = el("div", "flag-card-top");
+        top.appendChild(el("span", "flag-card-name", bf.label));
+        top.appendChild(badge(curVal !== undefined ? String(curVal) : "—", "claimed"));
+        card.appendChild(top);
+        card.appendChild(el("div", "flag-card-key", bf.key));
+        card.appendChild(el("div", "form-hint", bf.desc));
+        if (owner) {
+          var row = el("div", "inline-actions mt-1");
+          var input = el("input", "input-control mono");
+          input.type = "number";
+          input.min = String(bf.min);
+          input.max = String(bf.max);
+          input.step = String(bf.step || 1);
+          input.value = curVal !== undefined ? String(curVal) : "";
+          input.setAttribute("aria-label", bf.key);
+          var saveBtn = el("button", "btn-outline btn-sm", "Save");
+          saveBtn.type = "button";
+          saveBtn.addEventListener("click", function () {
+            clearNode(feedbackHost);
+            var parsed = Number.parseInt(input.value, 10);
+            if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < bf.min || parsed > bf.max) {
+              feedbackHost.appendChild(el("div", "callout-warn", bf.key + " must be an integer between " + bf.min + " and " + bf.max + "."));
+              return;
+            }
+            openAdminConfirmDialog({
+              title: "Update " + bf.label,
+              summary: "Sets " + bf.key + " from " + String(curVal) + " to " + String(parsed) + ".",
+              defaultReasonCode: "policy_update",
+              confirmLabel: "Save Threshold",
+              onConfirm: function (audit) {
+                return apiRequest("POST", "/api/v1/admin/flags/" + encodeURIComponent(bf.key), {
+                  value: parsed,
+                  reason_code: audit.reason_code,
+                  reason: audit.reason
+                }).then(function (fr) {
+                  if (!fr.ok) return { ok: false, status: fr.status, message: (fr.data && (fr.data.detail || fr.data.error)) || ("HTTP " + fr.status) };
+                  showAlert("Updated " + bf.key + " to " + String(parsed) + ".", "ok");
+                  renderAdminScreen(version);
+                  return { ok: true };
+                });
+              }
+            });
+          });
+          row.appendChild(input);
+          row.appendChild(saveBtn);
+          card.appendChild(row);
+        }
+        budgetGrid.appendChild(card);
+      });
+      host.appendChild(budgetGrid);
     }).catch(function (err) {
       if (state.routeVersion !== version) return;
       clearNode(host);

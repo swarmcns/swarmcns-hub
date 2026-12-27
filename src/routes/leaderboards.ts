@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { loadSystemFlags } from "../db/client";
+import { checkGlobalWriteBudgetGuard } from "../lib/spendGuard";
 import { jsonWithHeaders, verifyHumanMutation } from "../lib/auth";
 import { extractRigBadgesFromJson, submitPairwiseVote } from "../lib/cred";
 import type { PairwiseWinner } from "../lib/cred";
@@ -1427,6 +1428,24 @@ async function handlePostPairwiseVote(
   }
 
   const flags = await loadSystemFlags(env.DB);
+  const budgetCheck = await checkGlobalWriteBudgetGuard(env);
+  if (!budgetCheck.ok) {
+    return jsonWithHeaders(
+      {
+        ok: false,
+        error: budgetCheck.error,
+        tier: budgetCheck.tier,
+        tripped_read_only: budgetCheck.tripped_read_only,
+        retry_after_seconds: budgetCheck.retry_after_seconds,
+        guidance: budgetCheck.guidance,
+        estimated_monthly_usd: budgetCheck.estimated_monthly_usd,
+        monthly_budget_ceiling_usd: budgetCheck.monthly_budget_ceiling_usd,
+      },
+      429,
+      "no-store",
+      { "Retry-After": String(budgetCheck.retry_after_seconds) },
+    );
+  }
   if (flags.read_only_mode || flags.voting_paused) {
     return jsonWithHeaders({ ok: false, error: "voting_paused" }, 503);
   }

@@ -39,7 +39,10 @@ import {
 } from "./crypto";
 import { detectAndRecordNotableResults } from "./notable";
 import { enqueueRollupRefreshDebounced } from "./rollups";
-import { checkAttestationVolumeCap } from "./spendGuard";
+import {
+  checkAttestationVolumeCap,
+  getActiveBudgetCeilingBlock,
+} from "./spendGuard";
 
 export const FEDERATED_VOTE_SCHEMA_VERSION = 1;
 export const FEDERATED_SIGNING_PREFIX = "cns-hub-federated-vote:v1:";
@@ -1132,6 +1135,24 @@ export async function handlePostFederatedAttestation(
   const nowMs = Date.now();
   const runtimeStatus = await getRuntimeStatus(env.DB, env.HUB_ENV, env.HUB_ORIGIN, nowMs);
   if (runtimeStatus.flags.read_only_mode) {
+    const ceilingBlock = await getActiveBudgetCeilingBlock(env, nowMs);
+    if (ceilingBlock) {
+      return jsonWithHeaders(
+        {
+          ok: false,
+          error: ceilingBlock.error,
+          tier: ceilingBlock.tier,
+          tripped_read_only: ceilingBlock.tripped_read_only,
+          retry_after_seconds: ceilingBlock.retry_after_seconds,
+          guidance: ceilingBlock.guidance,
+          estimated_monthly_usd: ceilingBlock.estimated_monthly_usd,
+          monthly_budget_ceiling_usd: ceilingBlock.monthly_budget_ceiling_usd,
+        },
+        429,
+        "no-store",
+        { "Retry-After": String(ceilingBlock.retry_after_seconds) },
+      );
+    }
     return jsonWithHeaders(
       { ok: false, error: "read_only_mode", message: "Hub is temporarily in read-only mode" },
       503,
@@ -1456,17 +1477,34 @@ export async function handlePostFederatedAttestation(
     );
   }
 
-  // Per-swarm & global 24h volume / spend circuit-breaker guardrail (after status & replay checks).
+  // Per-swarm & global 24h volume + rolling 30d monthly budget guardrails (after status & replay checks).
   const volCheck = await checkAttestationVolumeCap(env, swarm.id, { incrementCount: 1, nowMs });
   if (!volCheck.ok) {
+    const retryHeaders =
+      volCheck.retry_after_seconds !== undefined
+        ? { "Retry-After": String(volCheck.retry_after_seconds) }
+        : undefined;
     return jsonWithHeaders(
       {
         ok: false,
         error: volCheck.error,
         tripped_read_only: volCheck.tripped_read_only,
         cap: volCheck.cap,
+        ...(volCheck.tier ? { tier: volCheck.tier } : {}),
+        ...(volCheck.retry_after_seconds !== undefined
+          ? { retry_after_seconds: volCheck.retry_after_seconds }
+          : {}),
+        ...(volCheck.guidance ? { guidance: volCheck.guidance } : {}),
+        ...(volCheck.estimated_monthly_usd !== undefined
+          ? { estimated_monthly_usd: volCheck.estimated_monthly_usd }
+          : {}),
+        ...(volCheck.monthly_budget_ceiling_usd !== undefined
+          ? { monthly_budget_ceiling_usd: volCheck.monthly_budget_ceiling_usd }
+          : {}),
       },
       429,
+      "no-store",
+      retryHeaders,
     );
   }
 

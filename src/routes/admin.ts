@@ -398,7 +398,10 @@ export async function handleAdminRoute(
 
     const res = await setSystemFlag(env, auth.principal, segments[1], json.data, nowMs);
     if (!res.ok) {
-      return jsonWithHeaders({ ok: false, error: res.error }, res.status);
+      return jsonWithHeaders(
+        { ok: false, error: res.error, ...(res.detail ? { detail: res.detail } : {}) },
+        res.status,
+      );
     }
     return jsonWithHeaders(res, 200, "no-store");
   }

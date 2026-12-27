@@ -18,6 +18,18 @@ export const ALLOWED_HUB_HOSTS: ReadonlySet<string> = Object.freeze(
   ]),
 );
 
+/**
+ * Dedicated SSRF allowlist strictly for optional budget alert email/webhook dispatch.
+ * Kept separate so `ALLOWED_HUB_HOSTS` remains frozen at 5 hosts.
+ */
+export const ALLOWED_BUDGET_ALERT_HOSTS: ReadonlySet<string> = Object.freeze(
+  new Set<string>([
+    "api.resend.com",
+    "api.postmarkapp.com",
+    "hooks.slack.com",
+  ]),
+);
+
 const GITHUB_OAUTH_TOKEN_URL = "https://github.com/login/oauth/access_token";
 
 export const HUB_FETCH_TIMEOUT_MS = 10_000;
@@ -74,7 +86,10 @@ function isIpLiteralHostname(hostname: string): boolean {
   return false;
 }
 
-export function validateHubFetchUrl(rawUrl: string | URL): URL {
+function validatePinnedHttpsUrl(
+  rawUrl: string | URL,
+  allowlist: ReadonlySet<string>,
+): URL {
   let parsed: URL;
   try {
     parsed = rawUrl instanceof URL ? new URL(rawUrl.toString()) : new URL(rawUrl);
@@ -99,13 +114,21 @@ export function validateHubFetchUrl(rawUrl: string | URL): URL {
   if (isIpLiteralHostname(host)) {
     throw new HubFetchError("ip_literal_blocked", "Outbound IP literal hosts are forbidden");
   }
-  if (!ALLOWED_HUB_HOSTS.has(host)) {
+  if (!allowlist.has(host)) {
     throw new HubFetchError("host_not_allowlisted", `Outbound host is not allowlisted: ${host}`);
   }
   return parsed;
 }
 
-function resolveTransport(env?: Pick<Env, "HUB_ENV">): TestHubFetchFn {
+export function validateHubFetchUrl(rawUrl: string | URL): URL {
+  return validatePinnedHttpsUrl(rawUrl, ALLOWED_HUB_HOSTS);
+}
+
+export function validateBudgetAlertWebhookUrl(rawUrl: string | URL): URL {
+  return validatePinnedHttpsUrl(rawUrl, ALLOWED_BUDGET_ALERT_HOSTS);
+}
+
+function resolveTransport(env?: { HUB_ENV?: Env["HUB_ENV"] | undefined }): TestHubFetchFn {
   if (env?.HUB_ENV === "test" && testHubFetchOverride !== null) {
     return testHubFetchOverride;
   }
@@ -190,7 +213,7 @@ function wrapBoundedResponse(response: Response, maxBytes: number): Response {
 async function executeBoundedFetch(
   url: URL,
   init: RequestInit | undefined,
-  env: Pick<Env, "HUB_ENV"> | undefined,
+  env: { HUB_ENV?: Env["HUB_ENV"] | undefined } | undefined,
   maxBytes: number,
   timeoutMs: number,
 ): Promise<Response> {
@@ -282,6 +305,42 @@ export async function exchangeGitHubOAuthCode(
         "Content-Type": "application/x-www-form-urlencoded",
       },
       body: body.toString(),
+    },
+    env,
+    OAUTH_TOKEN_MAX_RESPONSE_BYTES,
+    HUB_FETCH_TIMEOUT_MS,
+  );
+}
+
+/**
+ * Dedicated pinned dispatch for optional budget alert email/webhook notifications.
+ * Enforces `ALLOWED_BUDGET_ALERT_HOSTS`, HTTPS/443, no IP literals, no redirects,
+ * timeout, and bounded response while honoring `HUB_ENV === "test"` transport override.
+ */
+export async function sendBudgetAlertWebhook(
+  rawUrl: string | URL,
+  payload: Record<string, unknown>,
+  env?: Partial<Pick<Env, "HUB_ENV" | "BUDGET_ALERT_WEBHOOK_TOKEN">>,
+): Promise<Response> {
+  const url = validateBudgetAlertWebhookUrl(rawUrl);
+  const headers = new Headers({
+    Accept: "application/json",
+    "Content-Type": "application/json",
+  });
+  const token = env?.BUDGET_ALERT_WEBHOOK_TOKEN?.trim();
+  if (token) {
+    if (url.hostname.toLowerCase() === "api.postmarkapp.com") {
+      headers.set("X-Postmark-Server-Token", token);
+    } else {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+  }
+  return executeBoundedFetch(
+    url,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
     },
     env,
     OAUTH_TOKEN_MAX_RESPONSE_BYTES,

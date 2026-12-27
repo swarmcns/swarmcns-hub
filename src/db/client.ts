@@ -46,9 +46,17 @@ interface CachedStatus {
 }
 
 const runtimeStatusCache = new Map<string, CachedStatus>();
+const runtimeStatusCacheClearListeners = new Set<() => void>();
+
+export function registerRuntimeStatusCacheClearListener(listener: () => void): void {
+  runtimeStatusCacheClearListeners.add(listener);
+}
 
 export function clearRuntimeStatusCache(): void {
   runtimeStatusCache.clear();
+  for (const listener of runtimeStatusCacheClearListeners) {
+    listener();
+  }
 }
 
 export async function checkDatabaseHealth(db: D1Database): Promise<void> {

@@ -39,11 +39,17 @@ import { base64UrlDecode, base64UrlEncode, decodeUtf8Strict, encodeUtf8 } from "
 import { purgeHubEdgeCache } from "./edgeCache";
 import { invalidateRollupWatermarks, refreshAllRollups } from "./rollups";
 import {
+  BUDGET_ALERT_CLAIM_PREFIX,
   SPEND_GUARD_FLAG_KEYS,
   SPEND_GUARD_NUMERIC_BOUNDS,
+  type BudgetNumericFlagKey,
+  type SpendGuardEnv,
   type SpendVolumeSnapshot,
+  clearMonthlyBudgetCache,
+  getMonthlyBudgetSnapshot,
   getSpendVolumeSnapshot,
   loadSpendGuardConfig,
+  validateBudgetTierMonotonic,
 } from "./spendGuard";
 
 export const BACKLOG_CIRCUIT_BREAKER_THRESHOLD = 20;
@@ -92,6 +98,27 @@ const SPEND_NUMERIC_KEY_SET: ReadonlySet<string> = new Set([
   "max_daily_attestations_global",
   "max_daily_attestations_per_swarm",
   "max_daily_og_renders_global",
+  "monthly_budget_ceiling_usd",
+  "budget_alert_tier1_usd",
+  "budget_alert_tier2_usd",
+  "budget_alert_tier3_usd",
+  "budget_alert_tier4_usd",
+  "budget_soft_throttle_outlier_share_pct",
+  "budget_soft_throttle_daily_cap",
+  "budget_soft_throttle_retry_after_s",
+  "budget_ceiling_retry_after_s",
+]);
+const SPEND_BOOLEAN_KEY_SET: ReadonlySet<string> = new Set([
+  "auto_trip_read_only_on_volume_spike",
+  "budget_alert_email_enabled",
+  "budget_auto_read_only_at_ceiling",
+]);
+const BUDGET_TIER_KEY_SET: ReadonlySet<string> = new Set([
+  "monthly_budget_ceiling_usd",
+  "budget_alert_tier1_usd",
+  "budget_alert_tier2_usd",
+  "budget_alert_tier3_usd",
+  "budget_alert_tier4_usd",
 ]);
 const REASON_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{1,63}$/;
 
@@ -104,7 +131,8 @@ export type EscalationKind =
   | "open_provisional_challenge"
   | "held_cred_review"
   | "pending_external_solution"
-  | "awaiting_broadcast_approval";
+  | "awaiting_broadcast_approval"
+  | "budget_threshold";
 
 export interface EscalationItem {
   id: string;
@@ -416,10 +444,11 @@ async function countUnreviewedEscalationsByKind(
     held_cred_review: heldCred?.cnt ?? 0,
     pending_external_solution: pendingExt?.cnt ?? 0,
     awaiting_broadcast_approval: awaitingBc?.cnt ?? 0,
+    budget_threshold: 0,
   };
 }
 
-function sumEscalationCounts(counts: Record<EscalationKind, number>): number {
+function sumModerationEscalationCounts(counts: Record<EscalationKind, number>): number {
   return (
     counts.quarantined_swarm +
     counts.abuse_steward_hold +
@@ -429,6 +458,10 @@ function sumEscalationCounts(counts: Record<EscalationKind, number>): number {
     counts.pending_external_solution +
     counts.awaiting_broadcast_approval
   );
+}
+
+function sumEscalationCounts(counts: Record<EscalationKind, number>): number {
+  return sumModerationEscalationCounts(counts) + counts.budget_threshold;
 }
 
 /**
@@ -441,7 +474,7 @@ export async function checkAndTripBacklogCircuitBreaker(
   nowMs: number = Date.now(),
 ): Promise<CircuitBreakerResult> {
   const counts = await countUnreviewedEscalationsByKind(env.DB);
-  const total = sumEscalationCounts(counts);
+  const total = sumModerationEscalationCounts(counts);
 
   if (total <= BACKLOG_CIRCUIT_BREAKER_THRESHOLD) {
     return {
@@ -526,10 +559,10 @@ export async function checkAndTripBacklogCircuitBreaker(
  * other `ops:read` callers receive the redacted count in `counts_by_kind.abuse_steward_hold`.
  */
 export async function getAdminEscalations(
-  env: Pick<Env, "DB">,
+  env: SpendGuardEnv,
   sinceCursor?: string | null,
   limit: number = DEFAULT_ESCALATION_LIMIT,
-  _nowMs: number = Date.now(),
+  nowMs: number = Date.now(),
   principal?: AdminPrincipal,
 ): Promise<EscalationsFeedResponse | AdminMutationError> {
   const decoded = decodeEscalationCursor(sinceCursor);
@@ -540,16 +573,20 @@ export async function getAdminEscalations(
   const fetchCap = boundedLimit + 1;
   const includeHoldDetails = principal ? canViewAbuseHolds(principal) : true;
 
-  const [counts, currentFlags] = await Promise.all([
+  const [counts, currentFlags, budgetSnapshot] = await Promise.all([
     countUnreviewedEscalationsByKind(env.DB),
     loadSystemFlags(env.DB),
+    getMonthlyBudgetSnapshot(env, nowMs),
   ]);
+  const hasBudgetAlert = budgetSnapshot.active_tier !== "none";
+  counts.budget_threshold = hasBudgetAlert ? 1 : 0;
+  const modUnreviewed = sumModerationEscalationCounts(counts);
   const totalUnreviewed = sumEscalationCounts(counts);
   const alreadyPaused = currentFlags.registrations_paused && currentFlags.broadcast_paused;
   const circuitBreaker: CircuitBreakerResult = {
     tripped: false,
     already_paused: alreadyPaused,
-    unreviewed_count: totalUnreviewed,
+    unreviewed_count: modUnreviewed,
     threshold: BACKLOG_CIRCUIT_BREAKER_THRESHOLD,
   };
 
@@ -856,6 +893,31 @@ export async function getAdminEscalations(
       },
     });
   }
+  if (hasBudgetAlert) {
+    const budgetTargetId = `${budgetSnapshot.billing_window}:${budgetSnapshot.active_tier}`;
+    allItems.push({
+      id: `budget:${budgetTargetId}`,
+      kind: "budget_threshold",
+      target_type: "budget_guard",
+      target_id: budgetTargetId,
+      created_at: budgetSnapshot.tier_crossed_at_ms ?? Math.trunc(nowMs),
+      summary: `Cloudflare budget alert (${budgetSnapshot.active_tier}, ${budgetSnapshot.severity}): $${budgetSnapshot.estimated_monthly_usd.toFixed(2)} / $${budgetSnapshot.monthly_budget_ceiling_usd.toFixed(2)} (${budgetSnapshot.ceiling_pct}%)`,
+      metadata: {
+        hub_ops_inbox: true,
+        severity: budgetSnapshot.severity,
+        tier: budgetSnapshot.active_tier,
+        threshold_usd: budgetSnapshot.active_threshold_usd,
+        estimated_monthly_usd: budgetSnapshot.estimated_monthly_usd,
+        monthly_budget_ceiling_usd: budgetSnapshot.monthly_budget_ceiling_usd,
+        ceiling_pct: budgetSnapshot.ceiling_pct,
+        billing_window: budgetSnapshot.billing_window,
+        guidance: budgetSnapshot.guidance,
+        soft_throttle_active: budgetSnapshot.soft_throttle_active,
+        ceiling_shedding_active: budgetSnapshot.ceiling_shedding_active,
+        top_swarms_30d: budgetSnapshot.top_swarms_30d.slice(0, 5),
+      },
+    });
+  }
 
   allItems.sort((a, b) => {
     if (a.created_at !== b.created_at) return a.created_at - b.created_at;
@@ -883,7 +945,7 @@ export async function getAdminEscalations(
     total_unreviewed: totalUnreviewed,
     counts_by_kind: counts,
     backlog_threshold: BACKLOG_CIRCUIT_BREAKER_THRESHOLD,
-    backlog_warning: totalUnreviewed > BACKLOG_CIRCUIT_BREAKER_THRESHOLD,
+    backlog_warning: modUnreviewed > BACKLOG_CIRCUIT_BREAKER_THRESHOLD,
     circuit_breaker: circuitBreaker,
   };
 }
@@ -954,7 +1016,7 @@ function worstHealth(...statuses: PulseHealth[]): PulseHealth {
  * 10-second 4-quadrant GREEN/AMBER/RED health snapshot for `/api/v1/admin/pulse`.
  */
 export async function getAdminPulse(
-  env: Pick<Env, "DB">,
+  env: SpendGuardEnv,
   nowMs: number = Date.now(),
 ): Promise<AdminPulseResponse> {
   let dbOk = true;
@@ -1019,7 +1081,7 @@ export async function getAdminPulse(
     env.DB.prepare(
       "SELECT COUNT(*) AS cnt FROM rotation_schedule WHERE status IN ('active', 'veto_preview')",
     ).first<{ cnt: number }>(),
-    getSpendVolumeSnapshot(env.DB, nowMs),
+    getSpendVolumeSnapshot(env.DB, nowMs, { env }),
   ]);
 
   // Quadrant 1: Edge / DB / Crons
@@ -1038,23 +1100,31 @@ export async function getAdminPulse(
       stale: isStale,
     };
   });
+  const budgetTier = volumeGuardrails.monthly_budget.active_tier;
   const edgeStatus: PulseHealth =
-    !dbOk || flags.read_only_mode || cronErrorCount > 0
+    !dbOk || flags.read_only_mode || cronErrorCount > 0 || budgetTier === "tier_150" || budgetTier === "tier_200"
       ? "RED"
-      : cronStaleCount > 0 || flags.registrations_paused || flags.auto_merge_paused
+      : cronStaleCount > 0 ||
+          flags.registrations_paused ||
+          flags.auto_merge_paused ||
+          budgetTier === "tier_50" ||
+          budgetTier === "tier_100"
         ? "AMBER"
         : "GREEN";
 
   // Quadrant 2: Moderation & Escalations
+  counts.budget_threshold = budgetTier !== "none" ? 1 : 0;
+  const modUnreviewed = sumModerationEscalationCounts(counts);
   const totalUnreviewed = sumEscalationCounts(counts);
-  const backlogWarning = totalUnreviewed > BACKLOG_CIRCUIT_BREAKER_THRESHOLD;
+  const backlogWarning = modUnreviewed > BACKLOG_CIRCUIT_BREAKER_THRESHOLD;
   const circuitBreakerActive = flags.registrations_paused && flags.broadcast_paused && backlogWarning;
   const modStatus: PulseHealth = backlogWarning
     ? "RED"
-    : totalUnreviewed >= 10 ||
+    : modUnreviewed >= 10 ||
         counts.quarantined_swarm > 0 ||
         counts.abuse_steward_hold > 0 ||
-        counts.held_cred_review > 0
+        counts.held_cred_review > 0 ||
+        counts.budget_threshold > 0
       ? "AMBER"
       : "GREEN";
 
@@ -2285,7 +2355,9 @@ export async function listAdminFlags(env: Pick<Env, "DB">): Promise<{
     ...spendConfig,
   };
 
-  const rows = (rawRows.results ?? []).map((r) => {
+  const rows = (rawRows.results ?? [])
+    .filter((r) => !r.key.startsWith(BUDGET_ALERT_CLAIM_PREFIX))
+    .map((r) => {
     let parsed: boolean | number | BroadcastMode | string = r.value_json;
     try {
       const v: unknown = JSON.parse(r.value_json);
@@ -2375,10 +2447,7 @@ export async function setSystemFlag(
     }
     nextValue = rawValue;
   } else if (SPEND_NUMERIC_KEY_SET.has(flagKey)) {
-    const spendKey = flagKey as
-      | "max_daily_attestations_global"
-      | "max_daily_attestations_per_swarm"
-      | "max_daily_og_renders_global";
+    const spendKey = flagKey as BudgetNumericFlagKey;
     const bounds = SPEND_GUARD_NUMERIC_BOUNDS[spendKey];
     if (
       typeof rawValue !== "number" ||
@@ -2390,14 +2459,30 @@ export async function setSystemFlag(
       return { ok: false, status: 400, error: "invalid_flag_value" };
     }
     const curCfg = await loadSpendGuardConfig(env.DB);
+    if (BUDGET_TIER_KEY_SET.has(flagKey)) {
+      const candidate = { ...curCfg, [spendKey]: rawValue };
+      if (!validateBudgetTierMonotonic(candidate)) {
+        return {
+          ok: false,
+          status: 400,
+          error: "invalid_budget_tier_order",
+          detail:
+            "Budget alert tiers must satisfy tier1 <= tier2 <= tier3 <= tier4 <= monthly_budget_ceiling_usd",
+        };
+      }
+    }
     previousValue = curCfg[spendKey];
     nextValue = rawValue;
-  } else if (flagKey === "auto_trip_read_only_on_volume_spike") {
+  } else if (SPEND_BOOLEAN_KEY_SET.has(flagKey)) {
     if (typeof rawValue !== "boolean") {
       return { ok: false, status: 400, error: "invalid_flag_value" };
     }
+    const boolKey = flagKey as
+      | "auto_trip_read_only_on_volume_spike"
+      | "budget_alert_email_enabled"
+      | "budget_auto_read_only_at_ceiling";
     const curCfg = await loadSpendGuardConfig(env.DB);
-    previousValue = curCfg.auto_trip_read_only_on_volume_spike;
+    previousValue = curCfg[boolKey];
     nextValue = rawValue;
   } else {
     if (typeof rawValue !== "boolean") {
@@ -2433,8 +2518,9 @@ export async function setSystemFlag(
     }),
   ]);
 
-  // Immediately invalidate the 15s isolate cache so GET /api/v1/runtime-status reflects the toggle.
+  // Immediately invalidate isolate caches so runtime status and budget thresholds update.
   clearRuntimeStatusCache();
+  clearMonthlyBudgetCache();
 
   return {
     ok: true,
@@ -2625,7 +2711,7 @@ export async function resolveAbuseStewardHold(
 }
 
 export async function getMaintenanceState(
-  env: Pick<Env, "DB">,
+  env: SpendGuardEnv,
   nowMs: number = Date.now(),
 ): Promise<{
   ok: true;
@@ -2693,7 +2779,7 @@ export async function getMaintenanceState(
       shard_count: number;
       net_delta: number;
     }>(),
-    getSpendVolumeSnapshot(env.DB, nowMs),
+    getSpendVolumeSnapshot(env.DB, nowMs, { env }),
   ]);
 
   let lastManualAt: number | null = null;

@@ -46,6 +46,7 @@ import { handleGitHubWebhook } from "./routes/webhooks";
 import { configureResvgWasm, processRenderOgQueueJob } from "./lib/ogRenderer";
 import { handleSyncQueueMessage, runPagedRepoSyncFanout } from "./lib/sync";
 import { handleOgRewriteRequest, isOgRewritePath } from "./lib/ogRewriter";
+import { evaluateAndDispatchBudgetAlerts } from "./lib/spendGuard";
 import { HUB_VERSION } from "./version";
 import type { Env, HealthResponse, HubQueueMessage } from "./types";
 
@@ -365,6 +366,7 @@ export default {
           await reclaimExpiredBroadcastLeases(env);
           await runHeroHealthGuard(env);
           await checkAndTripBacklogCircuitBreaker(env);
+          await evaluateAndDispatchBudgetAlerts(env, startedAtMs);
         } else if (controller.cron === "0 3 * * *") {
           purgeSummary = await purgeExpiredOperationalRows(env.DB, startedAtMs, {
             batchLimit: DAILY_PURGE_BATCH_LIMIT,

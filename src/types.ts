@@ -23,7 +23,18 @@ export type SpendGuardFlagKey =
   | "max_daily_attestations_global"
   | "max_daily_attestations_per_swarm"
   | "max_daily_og_renders_global"
-  | "auto_trip_read_only_on_volume_spike";
+  | "auto_trip_read_only_on_volume_spike"
+  | "monthly_budget_ceiling_usd"
+  | "budget_alert_tier1_usd"
+  | "budget_alert_tier2_usd"
+  | "budget_alert_tier3_usd"
+  | "budget_alert_tier4_usd"
+  | "budget_soft_throttle_outlier_share_pct"
+  | "budget_soft_throttle_daily_cap"
+  | "budget_soft_throttle_retry_after_s"
+  | "budget_ceiling_retry_after_s"
+  | "budget_alert_email_enabled"
+  | "budget_auto_read_only_at_ceiling";
 
 export type AdminFlagKey = SystemFlagKey | AbuseTuningFlagKey | SpendGuardFlagKey;
 
@@ -104,6 +115,10 @@ export interface Env {
   GROKBOT_BROADCAST_TOKEN?: string;
   HUB_OPS_ADMIN_HMAC_KEY?: string;
   STAGING_GATE_KEY?: string;
+  BUDGET_ALERT_WEBHOOK_URL?: string;
+  BUDGET_ALERT_WEBHOOK_TOKEN?: string;
+  BUDGET_ALERT_EMAIL_TO?: string;
+  BUDGET_ALERT_EMAIL_FROM?: string;
 }
 
 export interface HealthResponse {

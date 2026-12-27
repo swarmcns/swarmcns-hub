@@ -51,6 +51,10 @@ import {
   STEWARD_ESCALATION_WINDOW_MS,
   verifyRepoManifest,
 } from "../lib/moderation";
+import {
+  checkGlobalWriteBudgetGuard,
+  getActiveBudgetCeilingBlock,
+} from "../lib/spendGuard";
 import type { Env } from "../types";
 
 export const PROMOTION_VOTE_THRESHOLD = 25;
@@ -884,6 +888,24 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
   if (!guard.ok) return guard.response;
 
   const flags = await loadSystemFlags(env.DB);
+  const budgetCheck = await checkGlobalWriteBudgetGuard(env);
+  if (!budgetCheck.ok) {
+    return jsonWithHeaders(
+      {
+        ok: false,
+        error: budgetCheck.error,
+        tier: budgetCheck.tier,
+        tripped_read_only: budgetCheck.tripped_read_only,
+        retry_after_seconds: budgetCheck.retry_after_seconds,
+        guidance: budgetCheck.guidance,
+        estimated_monthly_usd: budgetCheck.estimated_monthly_usd,
+        monthly_budget_ceiling_usd: budgetCheck.monthly_budget_ceiling_usd,
+      },
+      429,
+      "no-store",
+      { "Retry-After": String(budgetCheck.retry_after_seconds) },
+    );
+  }
   if (flags.read_only_mode) {
     return jsonWithHeaders({ ok: false, error: "read_only_mode" }, 503);
   }
@@ -1346,6 +1368,24 @@ async function handleVoteSwarm(request: Request, env: Env, swarmKey: string): Pr
 
   const flags = await loadSystemFlags(env.DB);
   if (flags.read_only_mode) {
+    const ceilingBlock = await getActiveBudgetCeilingBlock(env);
+    if (ceilingBlock) {
+      return jsonWithHeaders(
+        {
+          ok: false,
+          error: ceilingBlock.error,
+          tier: ceilingBlock.tier,
+          tripped_read_only: ceilingBlock.tripped_read_only,
+          retry_after_seconds: ceilingBlock.retry_after_seconds,
+          guidance: ceilingBlock.guidance,
+          estimated_monthly_usd: ceilingBlock.estimated_monthly_usd,
+          monthly_budget_ceiling_usd: ceilingBlock.monthly_budget_ceiling_usd,
+        },
+        429,
+        "no-store",
+        { "Retry-After": String(ceilingBlock.retry_after_seconds) },
+      );
+    }
     return jsonWithHeaders({ ok: false, error: "read_only_mode" }, 503);
   }
   if (flags.voting_paused) {
@@ -1384,6 +1424,25 @@ async function handleVoteSwarm(request: Request, env: Env, swarmKey: string): Pr
   }
 
   const nowMs = Date.now();
+  const budgetCheck = await checkGlobalWriteBudgetGuard(env, { nowMs });
+  if (!budgetCheck.ok) {
+    return jsonWithHeaders(
+      {
+        ok: false,
+        error: budgetCheck.error,
+        tier: budgetCheck.tier,
+        tripped_read_only: budgetCheck.tripped_read_only,
+        retry_after_seconds: budgetCheck.retry_after_seconds,
+        guidance: budgetCheck.guidance,
+        estimated_monthly_usd: budgetCheck.estimated_monthly_usd,
+        monthly_budget_ceiling_usd: budgetCheck.monthly_budget_ceiling_usd,
+      },
+      429,
+      "no-store",
+      { "Retry-After": String(budgetCheck.retry_after_seconds) },
+    );
+  }
+
   const dailyRow = await env.DB.prepare(
     "SELECT COUNT(*) AS cnt FROM swarm_votes WHERE user_id = ? AND created_at >= ?",
   )
@@ -1489,6 +1548,7 @@ async function handleReportSwarm(request: Request, env: Env, swarmKey: string): 
   const guard = await verifyHumanMutation(request, env, turnstileToken);
   if (!guard.ok) return guard.response;
 
+  // Safety-critical exempt: abuse reports are NEVER shed by monthly budget guardrails.
   const flags = await loadSystemFlags(env.DB);
   if (flags.read_only_mode) {
     return jsonWithHeaders({ ok: false, error: "read_only_mode" }, 503);
@@ -1565,6 +1625,24 @@ async function handleCreateBounty(request: Request, env: Env, swarmKey: string):
   if (!guard.ok) return guard.response;
 
   const flags = await loadSystemFlags(env.DB);
+  const budgetCheck = await checkGlobalWriteBudgetGuard(env);
+  if (!budgetCheck.ok) {
+    return jsonWithHeaders(
+      {
+        ok: false,
+        error: budgetCheck.error,
+        tier: budgetCheck.tier,
+        tripped_read_only: budgetCheck.tripped_read_only,
+        retry_after_seconds: budgetCheck.retry_after_seconds,
+        guidance: budgetCheck.guidance,
+        estimated_monthly_usd: budgetCheck.estimated_monthly_usd,
+        monthly_budget_ceiling_usd: budgetCheck.monthly_budget_ceiling_usd,
+      },
+      429,
+      "no-store",
+      { "Retry-After": String(budgetCheck.retry_after_seconds) },
+    );
+  }
   if (flags.read_only_mode) {
     return jsonWithHeaders({ ok: false, error: "read_only_mode" }, 503);
   }
