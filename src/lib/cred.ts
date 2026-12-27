@@ -1304,6 +1304,7 @@ export async function revokeCredEntry(
     reason?: string;
     idempotencyKey?: string;
     nowMs?: number;
+    extraAtomicStatements?: (compId: string) => D1PreparedStatement[];
   },
 ): Promise<RevokeCredResult> {
   const nowMs = params.nowMs ?? Date.now();
@@ -1416,6 +1417,13 @@ export async function revokeCredEntry(
       compId,
     ),
   ];
+
+  if (typeof params.extraAtomicStatements === "function") {
+    const extra = params.extraAtomicStatements(compId);
+    for (const stmt of extra) {
+      statements.push(stmt);
+    }
+  }
 
   const batchResults = await env.DB.batch(statements);
   const inserted = (batchResults[0]?.meta?.changes ?? 0) === 1;

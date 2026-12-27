@@ -179,12 +179,38 @@
     "auto_rotation_paused"
   ];
 
+  var ADMIN_NUMERIC_FLAGS = [
+    { key: "abuse_quarantine_k", label: "Abuse Quarantine k", desc: "Log-scale quarantine threshold multiplier (0.5 – 100).", min: 0.5, max: 100, step: 0.5, integer: false },
+    { key: "abuse_hard_pause_multiplier", label: "Hard Pause Multiplier", desc: "Multiplier over steward-hold threshold for hard quarantine (1 – 50).", min: 1, max: 50, step: 0.5, integer: false },
+    { key: "abuse_steward_hold_min_watchers", label: "Steward Hold Min Watchers", desc: "Minimum active watchers before steward hold precedes hard quarantine (0 – 1,000,000).", min: 0, max: 1000000, step: 1, integer: true }
+  ];
+
+  var ADMIN_SPEND_FLAGS = [
+    { key: "max_daily_attestations_global", label: "Max Daily Attestations (Global)", desc: "24h global attestation ceiling across all swarms (1 – 10,000,000).", min: 1, max: 10000000, step: 100, integer: true },
+    { key: "max_daily_attestations_per_swarm", label: "Max Daily Attestations (Per Swarm)", desc: "Isolates a single noisy swarm at 429 without tripping global read-only (1 – 1,000,000).", min: 1, max: 1000000, step: 50, integer: true },
+    { key: "max_daily_og_renders_global", label: "Max Daily OG Renders (Global)", desc: "24h cap on queued Resvg OG image renders (1 – 1,000,000).", min: 1, max: 1000000, step: 50, integer: true }
+  ];
+
+  var ADMIN_REASON_CODES = [
+    { code: "operator_action", label: "Operator Action" },
+    { code: "incident_response", label: "Incident Response" },
+    { code: "abuse_review", label: "Abuse / Moderation Review" },
+    { code: "policy_update", label: "Policy / Threshold Update" },
+    { code: "maintenance_run", label: "Manual Maintenance" },
+    { code: "key_rotation", label: "Operator Key Rotation / Revoke" },
+    { code: "quorum_triage", label: "Federated Quorum Triage" },
+    { code: "steward_role_change", label: "Steward Role Change" }
+  ];
+
   var BOUNTY_DISCLAIMER =
     "Non-custodial sponsorship: SwarmCNS™ Hub never holds funds, escrow, crypto keys, or tax/KYC data. Payouts occur directly on the sponsor's external rail.";
 
   var state = {
     user: null,
+    authz: null,
     csrfToken: "",
+    adminTab: "pulse",
+    adminState: null,
     turnstile: { site_key: null, test_mode: false },
     swarmsCache: [],
     highlightsCache: [],
@@ -220,6 +246,55 @@
   var shareDialogBadge = document.getElementById("share-dialog-badge");
   var shareDialogTitle = document.getElementById("share-dialog-title");
   var shareDialogBody = document.getElementById("share-dialog-body");
+  var adminConfirmDialog = document.getElementById("admin-confirm-dialog");
+  var adminConfirmClose = document.getElementById("admin-confirm-close");
+  var adminConfirmBadge = document.getElementById("admin-confirm-badge");
+  var adminConfirmTitle = document.getElementById("admin-confirm-title");
+  var adminConfirmBody = document.getElementById("admin-confirm-body");
+
+  function clearAdminState() {
+    state.adminState = null;
+  }
+
+  function getAuthz() {
+    if (state.authz && typeof state.authz === "object") {
+      return state.authz;
+    }
+    if (state.user && state.user.authz && typeof state.user.authz === "object") {
+      return state.user.authz;
+    }
+    return { is_owner_admin: false, admin_scopes: [], steward_scopes: [] };
+  }
+
+  function isOwnerAdmin() {
+    return Boolean(state.user && getAuthz().is_owner_admin === true);
+  }
+
+  function hasAdminAccess() {
+    if (!state.user) return false;
+    var a = getAuthz();
+    return Boolean(
+      a.is_owner_admin === true ||
+      (Array.isArray(a.admin_scopes) && a.admin_scopes.length > 0) ||
+      (Array.isArray(a.steward_scopes) && a.steward_scopes.length > 0)
+    );
+  }
+
+  function hasStewardScope(scope) {
+    if (isOwnerAdmin()) return true;
+    var scopes = getAuthz().steward_scopes;
+    return Array.isArray(scopes) && scopes.indexOf(scope) !== -1;
+  }
+
+  function adminScopeLabel() {
+    var a = getAuthz();
+    if (a.is_owner_admin === true) return "admin:full (Owner)";
+    var stewardList = Array.isArray(a.steward_scopes) ? a.steward_scopes : [];
+    if (stewardList.length > 0) return "steward:moderate (" + stewardList.join(", ") + ")";
+    var adminList = Array.isArray(a.admin_scopes) ? a.admin_scopes : [];
+    if (adminList.length > 0) return adminList.join(", ");
+    return "no admin scope";
+  }
 
   /* ── DOM helpers (100% XSS-safe) ─────────────────────────────────────── */
 
@@ -483,7 +558,7 @@
     chip.appendChild(el("span", "", "@" + state.user.handle));
     authSlotEl.appendChild(chip);
 
-    if (state.user.is_admin === true) {
+    if (hasAdminAccess()) {
       var adminLink = navLink("/admin", "Admin", "btn-outline btn-sm inline-admin-link");
       authSlotEl.appendChild(adminLink);
     }
@@ -494,7 +569,9 @@
       apiRequest("POST", "/auth/logout", {}).then(function (res) {
         if (res.ok) {
           state.user = null;
+          state.authz = null;
           state.csrfToken = "";
+          clearAdminState();
           renderAuthSlot();
           if (window.location.pathname === "/admin") routeCurrentUrl();
           showAlert("Signed out.", "ok");
@@ -673,23 +750,33 @@
   }
 
   function loadAuthState() {
-    var prevAdmin = Boolean(state.user && state.user.is_admin === true);
+    var prevSignature = hasAdminAccess() + ":" + adminScopeLabel();
     return apiRequest("GET", "/auth/me").then(function (res) {
       if (res.ok && res.data && res.data.authenticated && res.data.user) {
         state.user = res.data.user;
+        state.authz = res.data.authz || res.data.user.authz || {
+          is_owner_admin: res.data.user.is_admin === true,
+          admin_scopes: res.data.user.is_admin === true ? ["ops:read", "steward:moderate", "admin:full"] : [],
+          steward_scopes: []
+        };
         state.csrfToken = res.data.csrf_token || "";
       } else {
         state.user = null;
+        state.authz = null;
         state.csrfToken = "";
+        clearAdminState();
       }
       renderAuthSlot();
-      var nowAdmin = Boolean(state.user && state.user.is_admin === true);
-      if (window.location.pathname === "/admin" && prevAdmin !== nowAdmin) {
+      var nextSignature = hasAdminAccess() + ":" + adminScopeLabel();
+      if (window.location.pathname === "/admin" && prevSignature !== nextSignature) {
+        clearAdminState();
         routeCurrentUrl();
       }
     }).catch(function () {
       state.user = null;
+      state.authz = null;
       state.csrfToken = "";
+      clearAdminState();
       renderAuthSlot();
     });
   }
@@ -4552,10 +4639,145 @@
     return "ok";
   }
 
+  function openAdminConfirmDialog(opts) {
+    var options = opts || {};
+    var requireTypedTarget = typeof options.confirmTarget === "string" && options.confirmTarget.length > 0;
+    var defaultCode = options.defaultReasonCode || "operator_action";
+    var isDanger = options.tone === "danger";
+
+    if (adminConfirmBadge) {
+      adminConfirmBadge.textContent = options.badgeLabel || (isDanger ? "Destructive Action" : "Operator Confirmation");
+      adminConfirmBadge.className = "badge " + (isDanger ? "badge-danger" : "badge-warn");
+    }
+    if (adminConfirmTitle) {
+      adminConfirmTitle.textContent = options.title || "Confirm Operator Action";
+    }
+    clearNode(adminConfirmBody);
+
+    if (options.summary) {
+      var sumBox = el("div", "admin-confirm-summary", options.summary);
+      adminConfirmBody.appendChild(sumBox);
+    }
+
+    var form = el("form", "form-grid mt-1");
+
+    var codeField = el("div", "form-field");
+    codeField.appendChild(el("label", "form-label", "Reason Code"));
+    var codeSelect = el("select", "select-control");
+    ADMIN_REASON_CODES.forEach(function (item) {
+      var o = el("option", "", item.label + " (" + item.code + ")");
+      o.value = item.code;
+      if (item.code === defaultCode) o.selected = true;
+      codeSelect.appendChild(o);
+    });
+    codeField.appendChild(codeSelect);
+    form.appendChild(codeField);
+
+    var reasonField = el("div", "form-field");
+    reasonField.appendChild(el("label", "form-label", "Audit Reason (3–500 chars)"));
+    var reasonInput = el("textarea", "textarea-control");
+    reasonInput.required = true;
+    reasonInput.minLength = 3;
+    reasonInput.maxLength = 500;
+    reasonInput.placeholder = options.reasonPlaceholder || "Document why this action is being taken (stored in append-only admin_audit_log).";
+    reasonField.appendChild(reasonInput);
+    form.appendChild(reasonField);
+
+    var confirmInput = null;
+    if (requireTypedTarget) {
+      var targetField = el("div", "form-field");
+      var targetLabel = el("label", "form-label", "");
+      targetLabel.appendChild(document.createTextNode("Type exact target ID to confirm: "));
+      targetLabel.appendChild(el("span", "admin-confirm-target", options.confirmTarget));
+      targetField.appendChild(targetLabel);
+      confirmInput = el("input", "input-control mono");
+      confirmInput.type = "text";
+      confirmInput.required = true;
+      confirmInput.autocomplete = "off";
+      confirmInput.placeholder = options.confirmTarget;
+      targetField.appendChild(confirmInput);
+      form.appendChild(targetField);
+    }
+
+    var errHost = el("div", "");
+    form.appendChild(errHost);
+
+    var actions = el("div", "inline-actions mt-1");
+    var submitBtn = el("button", isDanger ? "btn-danger btn-sm" : "btn-primary btn-sm", options.confirmLabel || "Confirm");
+    submitBtn.type = "submit";
+    var cancelBtn = el("button", "btn-ghost btn-sm", "Cancel");
+    cancelBtn.type = "button";
+    actions.appendChild(submitBtn);
+    actions.appendChild(cancelBtn);
+    form.appendChild(actions);
+
+    function closeDialog() {
+      if (typeof adminConfirmDialog.close === "function") adminConfirmDialog.close();
+      else adminConfirmDialog.removeAttribute("open");
+    }
+
+    cancelBtn.addEventListener("click", closeDialog);
+
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      clearNode(errHost);
+      var reason = reasonInput.value.trim();
+      var reasonCode = codeSelect.value;
+      if (reason.length < 3 || reason.length > 500) {
+        errHost.appendChild(el("div", "callout-warn", "Reason must be between 3 and 500 characters."));
+        return;
+      }
+      if (requireTypedTarget && confirmInput && confirmInput.value.trim() !== options.confirmTarget) {
+        errHost.appendChild(el("div", "callout-warn", "Typed confirmation does not match \"" + options.confirmTarget + "\"."));
+        return;
+      }
+      submitBtn.disabled = true;
+      Promise.resolve(options.onConfirm({ reason_code: reasonCode, reason: reason })).then(function (result) {
+        submitBtn.disabled = false;
+        if (result && result.ok === false) {
+          var statusNote = result.status === 409 ? " Refresh snapshot before retrying (state conflict)." : "";
+          errHost.appendChild(el("div", "callout-danger", (result.message || "Action failed.") + statusNote));
+          return;
+        }
+        closeDialog();
+      }).catch(function (err) {
+        submitBtn.disabled = false;
+        errHost.appendChild(el("div", "callout-danger", err && err.message ? err.message : "Action failed."));
+      });
+    });
+
+    adminConfirmBody.appendChild(form);
+    if (typeof adminConfirmDialog.showModal === "function") adminConfirmDialog.showModal();
+    else adminConfirmDialog.setAttribute("open", "");
+    reasonInput.focus();
+  }
+
+  function handleAdminApiFailure(res, container, label, version) {
+    if (state.routeVersion !== version) return;
+    clearNode(container);
+    var errCode = (res.data && (res.data.error || res.data.message)) || "";
+    var msg = label + " failed (HTTP " + res.status + (errCode ? ": " + errCode : "") + ").";
+    if (res.status === 401 || res.status === 403) {
+      clearAdminState();
+      container.appendChild(el("div", "callout-danger", msg + " Re-checking session permissions…"));
+      loadAuthState();
+      return;
+    }
+    container.appendChild(el("div", "callout-danger", msg));
+  }
+
+  function renderAdminKv(label, value, mono) {
+    var box = el("div", "admin-kv-item");
+    box.appendChild(el("div", "admin-kv-label", label));
+    box.appendChild(el("div", mono ? "admin-kv-value mono" : "admin-kv-value", value));
+    return box;
+  }
+
   function renderAdminScreen(version) {
     clearNode(mainEl);
 
-    if (!state.user || state.user.is_admin !== true) {
+    if (!hasAdminAccess()) {
+      clearAdminState();
       var denied = el("section", "panel empty-state");
       denied.appendChild(el("h1", "detail-title", "Owner / Steward Access Required"));
       denied.appendChild(
@@ -4564,7 +4786,7 @@
           "muted-text",
           state.user
             ? "Your signed-in account does not have Owner or Steward permissions for the Hub control plane."
-            : "Sign in with an authorized Owner GitHub account to access live pulse diagnostics, kill-switches, and escalations."
+            : "Sign in with an authorized Owner or Steward GitHub account to access live pulse diagnostics, holds, and escalations."
         )
       );
       var actions = el("div", "inline-actions mt-2");
@@ -4580,44 +4802,96 @@
       return;
     }
 
+    var owner = isOwnerAdmin();
+    var canModHolds = hasStewardScope("moderation");
+
+    var tabs = [
+      { id: "pulse", label: "Pulse" },
+      { id: "escalations", label: "Escalations & Holds" },
+      { id: "flags", label: "Flags & Kill-Switches" },
+      { id: "heats", label: "Batch Heats" },
+      { id: "quorum", label: "Federated Quorum" },
+      { id: "maintenance", label: "Maintenance" }
+    ];
+    if (owner) {
+      tabs.push({ id: "audit", label: "Audit Log & Stewards" });
+    }
+    if (!tabs.some(function (t) { return t.id === state.adminTab; })) {
+      state.adminTab = "pulse";
+    }
+
     var head = el("div", "section-head");
     var left = el("div", "");
     left.appendChild(el("h1", "detail-title", "Admin Control Plane"));
-    left.appendChild(el("p", "section-sub", "4-quadrant operational pulse, runtime kill-switches, and pending escalation triage."));
+    var scopeBar = el("div", "admin-scope-bar");
+    scopeBar.appendChild(badge(adminScopeLabel(), owner ? "coral" : "claimed"));
+    var docsLink = extLink("https://github.com/swarmcns/swarmcns#readme", "Core CLI Docs ↗", "muted-text");
+    scopeBar.appendChild(docsLink);
+    left.appendChild(scopeBar);
     head.appendChild(left);
+
+    var headRight = el("div", "inline-actions");
     var refreshBtn = el("button", "btn-outline btn-sm", "Refresh");
     refreshBtn.type = "button";
     refreshBtn.addEventListener("click", function () { renderAdminScreen(version); });
-    head.appendChild(refreshBtn);
+    headRight.appendChild(refreshBtn);
+    head.appendChild(headRight);
     mainEl.appendChild(head);
 
     var feedbackHost = el("div", "mb-1");
     mainEl.appendChild(feedbackHost);
 
+    var tabStrip = el("div", "tab-strip admin-tabs");
+    tabStrip.setAttribute("role", "tablist");
+    tabs.forEach(function (t) {
+      var btn = el("button", "tab-btn", t.label);
+      btn.type = "button";
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", String(state.adminTab === t.id));
+      btn.setAttribute("aria-pressed", String(state.adminTab === t.id));
+      btn.addEventListener("click", function () {
+        state.adminTab = t.id;
+        renderAdminScreen(version);
+      });
+      tabStrip.appendChild(btn);
+    });
+    mainEl.appendChild(tabStrip);
+
     var host = el("div", "");
-    host.appendChild(el("p", "muted-text", "Loading admin pulse and escalations…"));
+    host.appendChild(el("p", "muted-text", "Loading " + state.adminTab + "…"));
     mainEl.appendChild(host);
 
+    if (state.adminTab === "pulse") {
+      renderAdminPulseTab(host, version);
+    } else if (state.adminTab === "escalations") {
+      renderAdminEscalationsTab(host, feedbackHost, version, canModHolds);
+    } else if (state.adminTab === "flags") {
+      renderAdminFlagsTab(host, feedbackHost, version, owner);
+    } else if (state.adminTab === "heats") {
+      renderAdminBatchHeatsTab(host, version);
+    } else if (state.adminTab === "quorum") {
+      renderAdminQuorumTab(host, feedbackHost, version, owner);
+    } else if (state.adminTab === "maintenance") {
+      renderAdminMaintenanceTab(host, feedbackHost, version, owner);
+    } else if (state.adminTab === "audit" && owner) {
+      renderAdminAuditTab(host, feedbackHost, version);
+    }
+  }
+
+  function renderAdminPulseTab(host, version) {
     Promise.all([
       apiRequest("GET", "/api/v1/admin/pulse"),
-      apiRequest("GET", "/api/v1/admin/escalations?limit=25"),
       apiRequest("GET", "/api/v1/status")
     ]).then(function (results) {
       if (state.routeVersion !== version) return;
       var pulseRes = results[0];
-      var escRes = results[1];
-      var statusRes = results[2];
+      var statusRes = results[1];
+      if (!pulseRes.ok || !pulseRes.data || !pulseRes.data.ok) {
+        handleAdminApiFailure(pulseRes, host, "Loading admin pulse", version);
+        return;
+      }
 
       clearNode(host);
-      if (!pulseRes.ok || !pulseRes.data || !pulseRes.data.ok) {
-        host.appendChild(el("div", "callout-danger", "Failed to load admin pulse (HTTP " + pulseRes.status + ")."));
-        return;
-      }
-      if (!escRes.ok || !escRes.data || !escRes.data.ok) {
-        host.appendChild(el("div", "callout-danger", "Failed to load escalations queue (HTTP " + escRes.status + ")."));
-        return;
-      }
-
       var pulse = pulseRes.data;
       var quads = pulse.quadrants || {};
       var qEdge = quads.edge_db_crons || {};
@@ -4625,19 +4899,15 @@
       var qCred = quads.cred_integrity || {};
       var qBc = quads.broadcasts_rotation || {};
       var flags = qEdge.flags || {};
-      var esc = escRes.data;
       var pubTotals = statusRes.ok && statusRes.data && statusRes.data.totals ? statusRes.data.totals : null;
 
-      // Overall Pulse Banner
       var overallRow = el("div", "inline-actions mb-2");
       overallRow.appendChild(badge("Overall Pulse: " + (pulse.overall || "GREEN"), pulseBadgeTone(pulse.overall)));
       overallRow.appendChild(el("span", "muted-text mono", "Generated: " + formatTimestamp(pulse.generated_at_ms)));
       host.appendChild(overallRow);
 
-      // 4-Quadrant Pulse Summary
       var quadGrid = el("section", "admin-quad-grid");
 
-      // Q1: Escalation Queue Backlogs
       var c1 = el("article", pulseToneClass(qMod.status));
       var c1Top = el("div", "flag-card-top");
       c1Top.appendChild(el("h2", "section-title", "Escalation Queue Backlogs"));
@@ -4654,10 +4924,9 @@
       c1.appendChild(c1List);
       quadGrid.appendChild(c1);
 
-      // Q2: Platform Totals
       var c2 = el("article", pulseToneClass(qCred.status));
       var c2Top = el("div", "flag-card-top");
-      c2Top.appendChild(el("h2", "section-title", "Platform Totals"));
+      c2Top.appendChild(el("h2", "section-title", "Cred Integrity & Totals"));
       c2Top.appendChild(badge(qCred.status || "GREEN", pulseBadgeTone(qCred.status)));
       c2.appendChild(c2Top);
       var c2List = el("div", "admin-quad-list");
@@ -4670,114 +4939,228 @@
       c2.appendChild(c2List);
       quadGrid.appendChild(c2);
 
-      // Q3: Cron Health
       var c3 = el("article", pulseToneClass(qEdge.status));
       var c3Top = el("div", "flag-card-top");
-      c3Top.appendChild(el("h2", "section-title", "Cron Health"));
+      c3Top.appendChild(el("h2", "section-title", "Edge / DB / Crons"));
       c3Top.appendChild(badge(qEdge.status || "GREEN", pulseBadgeTone(qEdge.status)));
       c3.appendChild(c3Top);
       var c3List = el("div", "admin-quad-list");
       c3List.appendChild(el("div", "", "DB Health: " + (qEdge.db_ok ? "OK" : "ERROR")));
       c3List.appendChild(el("div", "", "Cron Errors: " + String(qEdge.cron_error_count || 0) + " · Stale: " + String(qEdge.cron_stale_count || 0)));
-      c3List.appendChild(el("div", "", "Active Rotations: " + String(qBc.active_rotations || 0)));
-      c3List.appendChild(el("div", "", "Broadcasts Awaiting Approval: " + String(qBc.awaiting_approval_count || 0)));
+      c3List.appendChild(el("div", "", "Read-Only Mode: " + (flags.read_only_mode ? "ON" : "off")));
       c3.appendChild(c3List);
       quadGrid.appendChild(c3);
 
-      // Q4: Backlog Circuit-Breaker Indicator
-      var breakerActive = qMod.circuit_breaker_active === true || (esc.circuit_breaker && esc.circuit_breaker.tripped === true);
+      var breakerActive = qMod.circuit_breaker_active === true;
       var c4Status = breakerActive ? "RED" : qMod.backlog_warning ? "AMBER" : "GREEN";
       var c4 = el("article", pulseToneClass(c4Status));
       var c4Top = el("div", "flag-card-top");
-      c4Top.appendChild(el("h2", "section-title", "Backlog Circuit-Breaker"));
-      c4Top.appendChild(badge(breakerActive ? "TRIPPED" : "ARMED / NORMAL", breakerActive ? "danger" : "ok"));
+      c4Top.appendChild(el("h2", "section-title", "Broadcasts & Breaker"));
+      c4Top.appendChild(badge(breakerActive ? "TRIPPED" : qBc.status || "GREEN", breakerActive ? "danger" : pulseBadgeTone(qBc.status)));
       c4.appendChild(c4Top);
       var c4List = el("div", "admin-quad-list");
-      c4List.appendChild(el("div", "", "Threshold: " + String(esc.backlog_threshold || qMod.threshold || 20) + " unreviewed escalations"));
       c4List.appendChild(el("div", "", "Broadcast Mode: " + String(qBc.broadcast_mode || flags.broadcast_mode || "approval_required")));
-      c4List.appendChild(el("div", "", "Broadcast Queue Failed: " + String(qBc.failed_count || 0) + " · Stale Leases: " + String(qBc.stale_lease_count || 0)));
+      c4List.appendChild(el("div", "", "Awaiting Approval: " + String(qBc.awaiting_approval_count || 0) + " · Failed: " + String(qBc.failed_count || 0)));
+      c4List.appendChild(el("div", "", "Active Rotations: " + String(qBc.active_rotations || 0)));
       c4.appendChild(c4List);
       quadGrid.appendChild(c4);
 
       host.appendChild(quadGrid);
 
-      // Interactive Runtime Kill-Switch Controls (7 boolean flags)
-      host.appendChild(el("h2", "section-title mb-1", "Runtime Kill-Switch Controls"));
-      var ksGrid = el("section", "flag-grid mb-2");
-      ADMIN_BOOL_FLAGS.forEach(function (flagKey) {
-        var meta = SYSTEM_FLAG_META.find(function (m) { return m.key === flagKey; }) || { key: flagKey, label: flagKey, desc: "" };
-        var isOn = flags[flagKey] === true;
-        var card = el("div", "flag-card");
-        var top = el("div", "flag-card-top");
-        top.appendChild(el("span", "flag-card-name", meta.label));
-        top.appendChild(badge(isOn ? "PAUSED / ON" : "Normal", isOn ? "warn" : "ok"));
-        card.appendChild(top);
-        card.appendChild(el("div", "flag-card-key", flagKey));
-        card.appendChild(el("div", "form-hint", meta.desc));
+      // 24h Volume & Spend Circuit-Breaker Guardrails Panel
+      var vg = pulse.volume_guardrails;
+      if (vg && vg.config) {
+        var vgPanel = el("section", "panel mb-2");
+        var vgHead = el("div", "flag-card-top mb-1");
+        vgHead.appendChild(el("h2", "section-title", "24h Volume & Spend Guardrails"));
+        vgHead.appendChild(
+          badge(
+            vg.read_only_breaker_tripped ? "BREAKER TRIPPED" : vg.config.auto_trip_read_only_on_volume_spike ? "AUTO-TRIP ARMED" : "MANUAL ONLY",
+            vg.read_only_breaker_tripped ? "danger" : vg.config.auto_trip_read_only_on_volume_spike ? "ok" : "warn"
+          )
+        );
+        vgPanel.appendChild(vgHead);
 
-        var toggleRow = el("div", "inline-actions mt-1");
-        var toggleBtn = el("button", isOn ? "btn-outline btn-sm" : "btn-danger btn-sm", isOn ? "Toggle Off" : "Toggle On");
-        toggleBtn.type = "button";
-        toggleRow.appendChild(toggleBtn);
-        card.appendChild(toggleRow);
+        var vgKv = el("div", "admin-kv-grid");
+        vgKv.appendChild(renderAdminKv("Global Attestations (24h)", String(vg.global_attestations_24h || 0) + " / " + String(vg.config.max_daily_attestations_global || 0) + " (" + String(vg.global_attestations_pct || 0) + "%)", true));
+        vgKv.appendChild(renderAdminKv("OG Renders (24h)", String(vg.og_renders_24h || 0) + " / " + String(vg.config.max_daily_og_renders_global || 0) + " (" + String(vg.og_renders_pct || 0) + "%)", true));
+        vgKv.appendChild(renderAdminKv("Per-Swarm Cap (24h)", String(vg.config.max_daily_attestations_per_swarm || 0), true));
+        vgKv.appendChild(renderAdminKv("Auto-Trip Read-Only", vg.config.auto_trip_read_only_on_volume_spike ? "ON" : "OFF", true));
+        vgPanel.appendChild(vgKv);
 
-        var confirmBox = el("div", "admin-inline-confirm");
-        confirmBox.hidden = true;
-        var reasonIn = el("input", "input-control");
-        reasonIn.type = "text";
-        reasonIn.placeholder = "Audit reason (3–500 chars)";
-        reasonIn.setAttribute("aria-label", "Reason for toggling " + flagKey);
-        var confirmActions = el("div", "inline-actions");
-        var confirmBtn = el("button", "btn-primary btn-sm", "Confirm " + (isOn ? "Off" : "On"));
-        confirmBtn.type = "button";
-        var cancelBtn = el("button", "btn-ghost btn-sm", "Cancel");
-        cancelBtn.type = "button";
-        confirmActions.appendChild(confirmBtn);
-        confirmActions.appendChild(cancelBtn);
-        confirmBox.appendChild(reasonIn);
-        confirmBox.appendChild(confirmActions);
-        card.appendChild(confirmBox);
-
-        toggleBtn.addEventListener("click", function () {
-          confirmBox.hidden = !confirmBox.hidden;
-          if (!confirmBox.hidden) reasonIn.focus();
-        });
-        cancelBtn.addEventListener("click", function () {
-          confirmBox.hidden = true;
-          reasonIn.value = "";
-        });
-        confirmBtn.addEventListener("click", function () {
-          var reason = reasonIn.value.trim();
-          clearNode(feedbackHost);
-          if (reason.length < 3) {
-            feedbackHost.appendChild(el("div", "callout-warn", "Please enter a short reason (at least 3 characters) before toggling " + flagKey + "."));
-            return;
-          }
-          confirmBtn.disabled = true;
-          apiRequest("POST", "/api/v1/admin/flags/" + encodeURIComponent(flagKey), {
-            value: !isOn,
-            reason_code: "admin_ui_toggle",
-            reason: reason
-          }).then(function (fr) {
-            confirmBtn.disabled = false;
-            if (fr.ok) {
-              runtimeStatusPromise = null;
-              loadRuntimeStatus();
-              showAlert("Updated " + flagKey + " to " + String(!isOn) + ".", "ok");
-              renderAdminScreen(version);
-            } else {
-              var errMsg = (fr.data && (fr.data.error || fr.data.message)) || ("HTTP " + fr.status);
-              feedbackHost.appendChild(el("div", "callout-danger", "Failed to update " + flagKey + ": " + errMsg));
-            }
-          }).catch(function (err) {
-            confirmBtn.disabled = false;
-            feedbackHost.appendChild(el("div", "callout-danger", err.message));
+        var topSwarms = Array.isArray(vg.top_swarms_24h) ? vg.top_swarms_24h : [];
+        if (topSwarms.length > 0) {
+          vgPanel.appendChild(el("div", "form-label mt-1 mb-1", "Top Swarms by 24h Attestation Volume"));
+          var tsWrap = el("div", "table-wrap");
+          var tsTbl = el("table", "data-table");
+          var tsH = el("thead");
+          var tsHr = el("tr");
+          ["Swarm", "24h Attestations", "% of Per-Swarm Cap"].forEach(function (c) { tsHr.appendChild(el("th", "", c)); });
+          tsH.appendChild(tsHr);
+          tsTbl.appendChild(tsH);
+          var tsB = el("tbody");
+          topSwarms.forEach(function (sw) {
+            var tr = el("tr");
+            tr.appendChild(el("td", "mono", sw.slug || sw.swarm_id));
+            tr.appendChild(el("td", "num", String(sw.attestations_24h || 0)));
+            var pctTd = el("td", "num");
+            pctTd.appendChild(badge(String(sw.pct_of_cap || 0) + "%", sw.pct_of_cap >= 100 ? "danger" : sw.pct_of_cap >= 75 ? "warn" : "ok"));
+            tr.appendChild(pctTd);
+            tsB.appendChild(tr);
           });
-        });
+          tsTbl.appendChild(tsB);
+          tsWrap.appendChild(tsTbl);
+          vgPanel.appendChild(tsWrap);
+        }
+        host.appendChild(vgPanel);
+      }
 
-        ksGrid.appendChild(card);
-      });
-      host.appendChild(ksGrid);
+      var cronList = Array.isArray(qEdge.crons) ? qEdge.crons : [];
+      if (cronList.length > 0) {
+        var cronPanel = el("section", "panel");
+        cronPanel.appendChild(el("h2", "section-title mb-1", "Scheduled Cron Liveness"));
+        var cw = el("div", "table-wrap");
+        var ct = el("table", "data-table");
+        var ch = el("thead");
+        var chr = el("tr");
+        ["Job", "Status", "Last OK", "Last Error"].forEach(function (lbl) { chr.appendChild(el("th", "", lbl)); });
+        ch.appendChild(chr);
+        ct.appendChild(ch);
+        var cb = el("tbody");
+        cronList.forEach(function (cr) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "mono", cr.job_name || "—"));
+          var stTd = el("td");
+          stTd.appendChild(badge(cr.stale ? "STALE" : (cr.last_status || "unknown"), cr.last_status === "error" ? "danger" : cr.stale ? "warn" : "ok"));
+          tr.appendChild(stTd);
+          tr.appendChild(el("td", "muted-text", formatTimestamp(cr.last_ok_at)));
+          tr.appendChild(el("td", "muted-text mono", cr.last_error || "—"));
+          cb.appendChild(tr);
+        });
+        ct.appendChild(cb);
+        cw.appendChild(ct);
+        cronPanel.appendChild(cw);
+        host.appendChild(cronPanel);
+      }
+    }).catch(function (err) {
+      if (state.routeVersion !== version) return;
+      clearNode(host);
+      host.appendChild(el("div", "callout-danger", err.message));
+    });
+  }
+
+  function renderAdminEscalationsTab(host, feedbackHost, version, canModHolds) {
+    var reqs = [apiRequest("GET", "/api/v1/admin/escalations?limit=25")];
+    if (canModHolds) {
+      reqs.push(apiRequest("GET", "/api/v1/admin/abuse-steward-holds"));
+    }
+
+    Promise.all(reqs).then(function (results) {
+      if (state.routeVersion !== version) return;
+      var escRes = results[0];
+      if (!escRes.ok || !escRes.data || !escRes.data.ok) {
+        handleAdminApiFailure(escRes, host, "Loading escalations queue", version);
+        return;
+      }
+      var esc = escRes.data;
+      clearNode(host);
+
+      // Abuse Steward Holds section
+      var holdsPanel = el("section", "panel mb-2");
+      var holdCount = (esc.counts_by_kind && esc.counts_by_kind.abuse_steward_hold) || 0;
+      holdsPanel.appendChild(el("h2", "section-title mb-1", "Active Abuse Steward Holds (" + String(holdCount) + ")"));
+      if (!canModHolds) {
+        holdsPanel.appendChild(el("p", "muted-text", "Hold details require moderation steward or Owner scope. Redacted count shown above."));
+      } else {
+        var holdsRes = results[1];
+        if (!holdsRes || !holdsRes.ok || !holdsRes.data || !holdsRes.data.ok) {
+          holdsPanel.appendChild(el("div", "callout-danger", "Failed to load abuse steward holds (HTTP " + (holdsRes ? holdsRes.status : "network") + ")."));
+        } else {
+          var holds = Array.isArray(holdsRes.data.holds) ? holdsRes.data.holds : [];
+          if (holds.length === 0) {
+            holdsPanel.appendChild(el("div", "empty-state", "No active abuse steward holds."));
+          } else {
+            var hw = el("div", "table-wrap");
+            var ht = el("table", "data-table");
+            var hh = el("thead");
+            var hhr = el("tr");
+            ["Swarm", "Reports / Threshold", "Hard Pause", "Watchers", "Held At", "Actions"].forEach(function (c) { hhr.appendChild(el("th", "", c)); });
+            hh.appendChild(hhr);
+            ht.appendChild(hh);
+            var hb = el("tbody");
+            holds.forEach(function (h) {
+              var tr = el("tr");
+              tr.appendChild(el("td", "mono", (h.slug || h.swarm_id) + " (" + h.swarm_status + ")"));
+              tr.appendChild(el("td", "num", String(h.distinct_eligible_reports) + " / " + String(h.threshold)));
+              tr.appendChild(el("td", "num", String(h.hard_pause_threshold)));
+              tr.appendChild(el("td", "num", String(h.active_watchers)));
+              tr.appendChild(el("td", "muted-text", formatTimestamp(h.held_at)));
+              var actTd = el("td");
+              var row = el("div", "inline-actions");
+              var dismissBtn = el("button", "btn-outline btn-sm", "Dismiss Hold");
+              dismissBtn.type = "button";
+              dismissBtn.addEventListener("click", function () {
+                openAdminConfirmDialog({
+                  title: "Dismiss Abuse Steward Hold",
+                  badgeLabel: "Moderation Review",
+                  summary: "Clears provisional steward hold on " + h.slug + " without quarantining.",
+                  defaultReasonCode: "abuse_review",
+                  confirmLabel: "Dismiss Hold",
+                  onConfirm: function (audit) {
+                    return apiRequest("POST", "/api/v1/admin/abuse-steward-holds/" + encodeURIComponent(h.swarm_id) + "/resolve", {
+                      action: "dismiss_hold",
+                      reason_code: audit.reason_code,
+                      reason: audit.reason
+                    }).then(function (rr) {
+                      if (!rr.ok) {
+                        return { ok: false, status: rr.status, message: (rr.data && rr.data.error) || ("HTTP " + rr.status) };
+                      }
+                      showAlert("Dismissed hold on " + h.slug + ".", "ok");
+                      renderAdminScreen(version);
+                      return { ok: true };
+                    });
+                  }
+                });
+              });
+              var quarBtn = el("button", "btn-danger btn-sm", "Quarantine");
+              quarBtn.type = "button";
+              quarBtn.addEventListener("click", function () {
+                openAdminConfirmDialog({
+                  title: "Quarantine Swarm",
+                  tone: "danger",
+                  summary: "Removes " + h.slug + " from public catalog and clears the steward hold.",
+                  defaultReasonCode: "abuse_review",
+                  confirmTarget: h.swarm_id,
+                  confirmLabel: "Confirm Quarantine",
+                  onConfirm: function (audit) {
+                    return apiRequest("POST", "/api/v1/admin/abuse-steward-holds/" + encodeURIComponent(h.swarm_id) + "/resolve", {
+                      action: "quarantine",
+                      reason_code: audit.reason_code,
+                      reason: audit.reason
+                    }).then(function (rr) {
+                      if (!rr.ok) {
+                        return { ok: false, status: rr.status, message: (rr.data && rr.data.error) || ("HTTP " + rr.status) };
+                      }
+                      showAlert("Quarantined " + h.slug + ".", "ok");
+                      renderAdminScreen(version);
+                      return { ok: true };
+                    });
+                  }
+                });
+              });
+              row.appendChild(dismissBtn);
+              row.appendChild(quarBtn);
+              actTd.appendChild(row);
+              tr.appendChild(actTd);
+              hb.appendChild(tr);
+            });
+            ht.appendChild(hb);
+            hw.appendChild(ht);
+            holdsPanel.appendChild(hw);
+          }
+        }
+      }
+      host.appendChild(holdsPanel);
 
       // Pending Escalations Table
       var escPanel = el("section", "panel");
@@ -4800,7 +5183,7 @@
         items.forEach(function (item) {
           var tr = el("tr");
           var kTd = el("td");
-          kTd.appendChild(badge(item.kind || "escalation", item.kind === "awaiting_broadcast_approval" || item.kind === "broadcast_approval" ? "claimed" : "warn"));
+          kTd.appendChild(badge(item.kind || "escalation", item.kind === "awaiting_broadcast_approval" ? "claimed" : item.kind === "abuse_steward_hold" ? "danger" : "warn"));
           tr.appendChild(kTd);
           tr.appendChild(el("td", "mono", (item.target_type || "") + ":" + (item.target_id || "")));
           tr.appendChild(el("td", "esc-summary-cell", item.summary || "—"));
@@ -4808,78 +5191,58 @@
 
           var actTd = el("td");
           var isBroadcast = item.kind === "awaiting_broadcast_approval" || item.kind === "broadcast_approval";
-          if (isBroadcast && item.target_id) {
+          if (isBroadcast && item.target_id && (hasStewardScope("editorial") || hasStewardScope("moderation"))) {
             var btnRow = el("div", "inline-actions");
             var appBtn = el("button", "btn-primary btn-sm", "Approve");
             appBtn.type = "button";
+            appBtn.addEventListener("click", function () {
+              openAdminConfirmDialog({
+                title: "Approve Broadcast",
+                summary: "Approves broadcast " + item.target_id + " for syndication leasing.",
+                defaultReasonCode: "operator_action",
+                confirmLabel: "Approve Broadcast",
+                onConfirm: function (audit) {
+                  return apiRequest("POST", "/api/v1/admin/broadcasts/" + encodeURIComponent(item.target_id) + "/decision", {
+                    decision: "approved",
+                    reason_code: audit.reason_code,
+                    reason: audit.reason
+                  }).then(function (dr) {
+                    if (!dr.ok) return { ok: false, status: dr.status, message: (dr.data && dr.data.error) || ("HTTP " + dr.status) };
+                    showAlert("Broadcast " + item.target_id + " approved.", "ok");
+                    renderAdminScreen(version);
+                    return { ok: true };
+                  });
+                }
+              });
+            });
             var rejBtn = el("button", "btn-danger btn-sm", "Reject");
             rejBtn.type = "button";
+            rejBtn.addEventListener("click", function () {
+              openAdminConfirmDialog({
+                title: "Reject Broadcast",
+                tone: "danger",
+                summary: "Rejects broadcast " + item.target_id + ".",
+                defaultReasonCode: "policy_update",
+                confirmLabel: "Reject Broadcast",
+                onConfirm: function (audit) {
+                  return apiRequest("POST", "/api/v1/admin/broadcasts/" + encodeURIComponent(item.target_id) + "/decision", {
+                    decision: "rejected",
+                    reason_code: audit.reason_code,
+                    reason: audit.reason
+                  }).then(function (dr) {
+                    if (!dr.ok) return { ok: false, status: dr.status, message: (dr.data && dr.data.error) || ("HTTP " + dr.status) };
+                    showAlert("Broadcast " + item.target_id + " rejected.", "ok");
+                    renderAdminScreen(version);
+                    return { ok: true };
+                  });
+                }
+              });
+            });
             btnRow.appendChild(appBtn);
             btnRow.appendChild(rejBtn);
             actTd.appendChild(btnRow);
-
-            var bcConfirm = el("div", "admin-inline-confirm");
-            bcConfirm.hidden = true;
-            var bcReason = el("input", "input-control");
-            bcReason.type = "text";
-            bcReason.placeholder = "Decision reason (3–500 chars)";
-            var bcActions = el("div", "inline-actions");
-            var bcSubmit = el("button", "btn-primary btn-sm", "Confirm");
-            bcSubmit.type = "button";
-            var bcCancel = el("button", "btn-ghost btn-sm", "Cancel");
-            bcCancel.type = "button";
-            bcActions.appendChild(bcSubmit);
-            bcActions.appendChild(bcCancel);
-            bcConfirm.appendChild(bcReason);
-            bcConfirm.appendChild(bcActions);
-            actTd.appendChild(bcConfirm);
-
-            var pendingDecision = "";
-            appBtn.addEventListener("click", function () {
-              pendingDecision = "approved";
-              bcSubmit.textContent = "Confirm Approve";
-              bcConfirm.hidden = false;
-              bcReason.focus();
-            });
-            rejBtn.addEventListener("click", function () {
-              pendingDecision = "rejected";
-              bcSubmit.textContent = "Confirm Reject";
-              bcConfirm.hidden = false;
-              bcReason.focus();
-            });
-            bcCancel.addEventListener("click", function () {
-              bcConfirm.hidden = true;
-              bcReason.value = "";
-              pendingDecision = "";
-            });
-            bcSubmit.addEventListener("click", function () {
-              var reason = bcReason.value.trim();
-              clearNode(feedbackHost);
-              if (reason.length < 3) {
-                feedbackHost.appendChild(el("div", "callout-warn", "Please enter a decision reason (at least 3 characters)."));
-                return;
-              }
-              bcSubmit.disabled = true;
-              apiRequest("POST", "/api/v1/admin/broadcasts/" + encodeURIComponent(item.target_id) + "/decision", {
-                decision: pendingDecision,
-                reason_code: "admin_ui_broadcast_decision",
-                reason: reason
-              }).then(function (dr) {
-                bcSubmit.disabled = false;
-                if (dr.ok) {
-                  showAlert("Broadcast " + item.target_id + " marked " + pendingDecision + ".", "ok");
-                  renderAdminScreen(version);
-                } else {
-                  var errMsg = (dr.data && (dr.data.error || dr.data.message)) || ("HTTP " + dr.status);
-                  feedbackHost.appendChild(el("div", "callout-danger", "Broadcast decision failed: " + errMsg));
-                }
-              }).catch(function (err) {
-                bcSubmit.disabled = false;
-                feedbackHost.appendChild(el("div", "callout-danger", err.message));
-              });
-            });
           } else {
-            actTd.appendChild(el("span", "muted-text", "Triaged in Ops"));
+            actTd.appendChild(el("span", "muted-text", item.kind === "abuse_steward_hold" ? "Resolve above" : "Triaged in Ops"));
           }
           tr.appendChild(actTd);
           eBody.appendChild(tr);
@@ -4889,6 +5252,917 @@
         escPanel.appendChild(eWrap);
       }
       host.appendChild(escPanel);
+    }).catch(function (err) {
+      if (state.routeVersion !== version) return;
+      clearNode(host);
+      host.appendChild(el("div", "callout-danger", err.message));
+      void feedbackHost;
+    });
+  }
+
+  function renderAdminFlagsTab(host, feedbackHost, version, owner) {
+    apiRequest("GET", "/api/v1/admin/flags").then(function (res) {
+      if (state.routeVersion !== version) return;
+      if (!res.ok || !res.data || !res.data.ok) {
+        handleAdminApiFailure(res, host, "Loading system flags", version);
+        return;
+      }
+      clearNode(host);
+      var flags = res.data.flags || {};
+
+      host.appendChild(
+        el(
+          "div",
+          "admin-prop-hint",
+          "Cache propagation note: toggling any runtime kill-switch clears this isolate cache immediately, while public edge caches (/api/v1/runtime-status SWR) may take up to ~45 seconds to propagate globally."
+        )
+      );
+
+      // Broadcast Mode selector
+      var modePanel = el("section", "panel mb-2");
+      var modeTop = el("div", "flag-card-top");
+      modeTop.appendChild(el("h2", "section-title", "Broadcast Mode"));
+      var curMode = flags.broadcast_mode || "approval_required";
+      modeTop.appendChild(badge(curMode, curMode === "auto_publish" ? "warn" : "ok"));
+      modePanel.appendChild(modeTop);
+      modePanel.appendChild(el("div", "form-hint mt-1", "Controls whether outbound highlights require steward approval before Grokbot can lease them."));
+      if (owner) {
+        var modeRow = el("div", "inline-actions mt-1");
+        var modeSel = el("select", "select-control");
+        ["approval_required", "auto_publish"].forEach(function (m) {
+          var o = el("option", "", m);
+          o.value = m;
+          if (m === curMode) o.selected = true;
+          modeSel.appendChild(o);
+        });
+        var modeSave = el("button", "btn-outline btn-sm", "Update Broadcast Mode");
+        modeSave.type = "button";
+        modeSave.addEventListener("click", function () {
+          var nextMode = modeSel.value;
+          openAdminConfirmDialog({
+            title: "Change Broadcast Mode",
+            tone: nextMode === "auto_publish" ? "danger" : "warn",
+            summary: "Switch broadcast_mode from " + curMode + " to " + nextMode + ".",
+            defaultReasonCode: "policy_update",
+            confirmTarget: nextMode === "auto_publish" ? "auto_publish" : "",
+            confirmLabel: "Save Mode",
+            onConfirm: function (audit) {
+              return apiRequest("POST", "/api/v1/admin/flags/broadcast_mode", {
+                value: nextMode,
+                reason_code: audit.reason_code,
+                reason: audit.reason
+              }).then(function (fr) {
+                if (!fr.ok) return { ok: false, status: fr.status, message: (fr.data && fr.data.error) || ("HTTP " + fr.status) };
+                runtimeStatusPromise = null;
+                loadRuntimeStatus();
+                showAlert("Updated broadcast_mode to " + nextMode + ".", "ok");
+                renderAdminScreen(version);
+                return { ok: true };
+              });
+            }
+          });
+        });
+        modeRow.appendChild(modeSel);
+        modeRow.appendChild(modeSave);
+        modePanel.appendChild(modeRow);
+      }
+      host.appendChild(modePanel);
+
+      // Boolean kill-switches
+      host.appendChild(el("h2", "section-title mb-1", "Runtime Kill-Switch Controls"));
+      var ksGrid = el("section", "flag-grid mb-2");
+      ADMIN_BOOL_FLAGS.forEach(function (flagKey) {
+        var meta = SYSTEM_FLAG_META.find(function (m) { return m.key === flagKey; }) || { key: flagKey, label: flagKey, desc: "" };
+        var isOn = flags[flagKey] === true;
+        var card = el("div", "flag-card");
+        var top = el("div", "flag-card-top");
+        top.appendChild(el("span", "flag-card-name", meta.label));
+        top.appendChild(badge(isOn ? "PAUSED / ON" : "Normal", isOn ? "warn" : "ok"));
+        card.appendChild(top);
+        card.appendChild(el("div", "flag-card-key", flagKey));
+        card.appendChild(el("div", "form-hint", meta.desc));
+
+        if (owner) {
+          var toggleRow = el("div", "inline-actions mt-1");
+          var toggleBtn = el("button", isOn ? "btn-outline btn-sm" : "btn-danger btn-sm", isOn ? "Toggle Off" : "Toggle On");
+          toggleBtn.type = "button";
+          toggleBtn.addEventListener("click", function () {
+            openAdminConfirmDialog({
+              title: (isOn ? "Disable " : "Enable ") + meta.label,
+              tone: isOn ? "warn" : "danger",
+              summary: "Sets " + flagKey + " to " + String(!isOn) + ". Edge caches may take ~45s to reflect this toggle.",
+              defaultReasonCode: "incident_response",
+              confirmTarget: (flagKey === "read_only_mode" || isOn) ? flagKey : "",
+              confirmLabel: "Confirm " + (isOn ? "Off" : "On"),
+              onConfirm: function (audit) {
+                return apiRequest("POST", "/api/v1/admin/flags/" + encodeURIComponent(flagKey), {
+                  value: !isOn,
+                  reason_code: audit.reason_code,
+                  reason: audit.reason
+                }).then(function (fr) {
+                  if (!fr.ok) return { ok: false, status: fr.status, message: (fr.data && fr.data.error) || ("HTTP " + fr.status) };
+                  runtimeStatusPromise = null;
+                  loadRuntimeStatus();
+                  showAlert("Updated " + flagKey + " to " + String(!isOn) + ".", "ok");
+                  renderAdminScreen(version);
+                  return { ok: true };
+                });
+              }
+            });
+          });
+          toggleRow.appendChild(toggleBtn);
+          card.appendChild(toggleRow);
+        }
+        ksGrid.appendChild(card);
+      });
+      host.appendChild(ksGrid);
+
+      // Wave 2 Abuse Threshold Tuning Flags
+      host.appendChild(el("h2", "section-title mb-1", "Wave 2 Abuse Threshold Tuning (Private / Admin Only)"));
+      var numGrid = el("section", "admin-numeric-grid");
+      ADMIN_NUMERIC_FLAGS.forEach(function (nf) {
+        var curVal = flags[nf.key];
+        var card = el("div", "flag-card");
+        var top = el("div", "flag-card-top");
+        top.appendChild(el("span", "flag-card-name", nf.label));
+        top.appendChild(badge(curVal !== undefined ? String(curVal) : "—", "claimed"));
+        card.appendChild(top);
+        card.appendChild(el("div", "flag-card-key", nf.key));
+        card.appendChild(el("div", "form-hint", nf.desc));
+        if (owner) {
+          var row = el("div", "inline-actions mt-1");
+          var input = el("input", "input-control mono");
+          input.type = "number";
+          input.min = String(nf.min);
+          input.max = String(nf.max);
+          input.step = String(nf.step);
+          input.value = curVal !== undefined ? String(curVal) : "";
+          input.setAttribute("aria-label", nf.key);
+          var saveBtn = el("button", "btn-outline btn-sm", "Save");
+          saveBtn.type = "button";
+          saveBtn.addEventListener("click", function () {
+            clearNode(feedbackHost);
+            var parsed = nf.integer ? Number.parseInt(input.value, 10) : Number.parseFloat(input.value);
+            if (!Number.isFinite(parsed) || parsed < nf.min || parsed > nf.max || (nf.integer && !Number.isInteger(parsed))) {
+              feedbackHost.appendChild(el("div", "callout-warn", nf.key + " must be between " + nf.min + " and " + nf.max + "."));
+              return;
+            }
+            openAdminConfirmDialog({
+              title: "Update " + nf.label,
+              summary: "Sets " + nf.key + " from " + String(curVal) + " to " + String(parsed) + ".",
+              defaultReasonCode: "policy_update",
+              confirmLabel: "Save Threshold",
+              onConfirm: function (audit) {
+                return apiRequest("POST", "/api/v1/admin/flags/" + encodeURIComponent(nf.key), {
+                  value: parsed,
+                  reason_code: audit.reason_code,
+                  reason: audit.reason
+                }).then(function (fr) {
+                  if (!fr.ok) return { ok: false, status: fr.status, message: (fr.data && fr.data.error) || ("HTTP " + fr.status) };
+                  showAlert("Updated " + nf.key + " to " + String(parsed) + ".", "ok");
+                  renderAdminScreen(version);
+                  return { ok: true };
+                });
+              }
+            });
+          });
+          row.appendChild(input);
+          row.appendChild(saveBtn);
+          card.appendChild(row);
+        }
+        numGrid.appendChild(card);
+      });
+      host.appendChild(numGrid);
+
+      // Spend & Volume Circuit-Breaker Caps
+      host.appendChild(el("h2", "section-title mb-1", "Cloudflare Spend & Volume Circuit-Breaker Caps"));
+      var autoTripOn = flags.auto_trip_read_only_on_volume_spike !== false;
+      var autoCard = el("section", "panel mb-1");
+      var autoTop = el("div", "flag-card-top");
+      autoTop.appendChild(el("span", "flag-card-name", "Auto-Trip Read-Only on Global Volume Spike"));
+      autoTop.appendChild(badge(autoTripOn ? "ON" : "OFF", autoTripOn ? "ok" : "warn"));
+      autoCard.appendChild(autoTop);
+      autoCard.appendChild(el("div", "flag-card-key", "auto_trip_read_only_on_volume_spike"));
+      autoCard.appendChild(el("div", "form-hint", "Automatically enables read_only_mode when global 24h attestations exceed max_daily_attestations_global."));
+      if (owner) {
+        var autoBtn = el("button", autoTripOn ? "btn-outline btn-sm mt-1" : "btn-primary btn-sm mt-1", autoTripOn ? "Disable Auto-Trip" : "Enable Auto-Trip");
+        autoBtn.type = "button";
+        autoBtn.addEventListener("click", function () {
+          openAdminConfirmDialog({
+            title: (autoTripOn ? "Disable " : "Enable ") + "Spend Auto-Trip",
+            tone: autoTripOn ? "danger" : "warn",
+            summary: "Sets auto_trip_read_only_on_volume_spike to " + String(!autoTripOn) + ".",
+            defaultReasonCode: "policy_update",
+            confirmTarget: autoTripOn ? "auto_trip_read_only_on_volume_spike" : "",
+            confirmLabel: "Save Setting",
+            onConfirm: function (audit) {
+              return apiRequest("POST", "/api/v1/admin/flags/auto_trip_read_only_on_volume_spike", {
+                value: !autoTripOn,
+                reason_code: audit.reason_code,
+                reason: audit.reason
+              }).then(function (fr) {
+                if (!fr.ok) return { ok: false, status: fr.status, message: (fr.data && fr.data.error) || ("HTTP " + fr.status) };
+                showAlert("Updated auto_trip_read_only_on_volume_spike to " + String(!autoTripOn) + ".", "ok");
+                renderAdminScreen(version);
+                return { ok: true };
+              });
+            }
+          });
+        });
+        autoCard.appendChild(autoBtn);
+      }
+      host.appendChild(autoCard);
+
+      var spendGrid = el("section", "admin-numeric-grid");
+      ADMIN_SPEND_FLAGS.forEach(function (sf) {
+        var curVal = flags[sf.key];
+        var card = el("div", "flag-card");
+        var top = el("div", "flag-card-top");
+        top.appendChild(el("span", "flag-card-name", sf.label));
+        top.appendChild(badge(curVal !== undefined ? String(curVal) : "—", "claimed"));
+        card.appendChild(top);
+        card.appendChild(el("div", "flag-card-key", sf.key));
+        card.appendChild(el("div", "form-hint", sf.desc));
+        if (owner) {
+          var row = el("div", "inline-actions mt-1");
+          var input = el("input", "input-control mono");
+          input.type = "number";
+          input.min = String(sf.min);
+          input.max = String(sf.max);
+          input.step = "1";
+          input.value = curVal !== undefined ? String(curVal) : "";
+          input.setAttribute("aria-label", sf.key);
+          var saveBtn = el("button", "btn-outline btn-sm", "Save");
+          saveBtn.type = "button";
+          saveBtn.addEventListener("click", function () {
+            clearNode(feedbackHost);
+            var parsed = Number.parseInt(input.value, 10);
+            if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < sf.min || parsed > sf.max) {
+              feedbackHost.appendChild(el("div", "callout-warn", sf.key + " must be an integer between " + sf.min + " and " + sf.max + "."));
+              return;
+            }
+            openAdminConfirmDialog({
+              title: "Update " + sf.label,
+              summary: "Sets " + sf.key + " from " + String(curVal) + " to " + String(parsed) + ".",
+              defaultReasonCode: "policy_update",
+              confirmLabel: "Save Cap",
+              onConfirm: function (audit) {
+                return apiRequest("POST", "/api/v1/admin/flags/" + encodeURIComponent(sf.key), {
+                  value: parsed,
+                  reason_code: audit.reason_code,
+                  reason: audit.reason
+                }).then(function (fr) {
+                  if (!fr.ok) return { ok: false, status: fr.status, message: (fr.data && fr.data.error) || ("HTTP " + fr.status) };
+                  showAlert("Updated " + sf.key + " to " + String(parsed) + ".", "ok");
+                  renderAdminScreen(version);
+                  return { ok: true };
+                });
+              }
+            });
+          });
+          row.appendChild(input);
+          row.appendChild(saveBtn);
+          card.appendChild(row);
+        }
+        spendGrid.appendChild(card);
+      });
+      host.appendChild(spendGrid);
+    }).catch(function (err) {
+      if (state.routeVersion !== version) return;
+      clearNode(host);
+      host.appendChild(el("div", "callout-danger", err.message));
+    });
+  }
+
+  function renderAdminBatchHeatsTab(host, version) {
+    apiRequest("GET", "/api/v1/admin/batch-heats?limit=50").then(function (res) {
+      if (state.routeVersion !== version) return;
+      if (!res.ok || !res.data || !res.data.ok) {
+        handleAdminApiFailure(res, host, "Loading batch heats", version);
+        return;
+      }
+      clearNode(host);
+      var heats = Array.isArray(res.data.heats) ? res.data.heats : [];
+      var panel = el("section", "panel");
+      panel.appendChild(el("h2", "section-title mb-1", "Merkle-Batched PR Heats (" + String(heats.length) + ")"));
+      var detailHost = el("div", "");
+
+      if (heats.length === 0) {
+        panel.appendChild(el("div", "empty-state", "No batch heats recorded yet."));
+      } else {
+        var wrap = el("div", "table-wrap");
+        var tbl = el("table", "data-table");
+        var th = el("thead");
+        var hr = el("tr");
+        ["Heat ID", "Swarm", "Epoch", "Entries", "Runner", "Attested", ""].forEach(function (c) { hr.appendChild(el("th", "", c)); });
+        th.appendChild(hr);
+        tbl.appendChild(th);
+        var tb = el("tbody");
+        heats.forEach(function (h) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "mono", h.heat_id));
+          tr.appendChild(el("td", "mono", h.swarm_slug || h.swarm_id));
+          tr.appendChild(el("td", "mono", h.epoch_pack_id));
+          tr.appendChild(el("td", "num", String(h.linked_submission_count || 0) + " / " + String(h.entry_count || 0)));
+          tr.appendChild(el("td", "", h.runner_environment));
+          tr.appendChild(el("td", "muted-text", formatTimestamp(h.attested_at)));
+          var actTd = el("td");
+          var inspBtn = el("button", "btn-outline btn-sm", "Inspect");
+          inspBtn.type = "button";
+          inspBtn.addEventListener("click", function () {
+            clearNode(detailHost);
+            detailHost.appendChild(el("p", "muted-text mt-1", "Loading heat " + h.heat_id + "…"));
+            apiRequest("GET", "/api/v1/admin/batch-heats/" + encodeURIComponent(h.heat_id)).then(function (dr) {
+              if (state.routeVersion !== version) return;
+              if (!dr.ok || !dr.data || !dr.data.ok) {
+                handleAdminApiFailure(dr, detailHost, "Loading batch heat detail", version);
+                return;
+              }
+              clearNode(detailHost);
+              var drawer = el("div", "admin-detail-drawer");
+              drawer.appendChild(el("h3", "section-title mb-1", "Heat Detail: " + h.heat_id));
+              var kv = el("div", "admin-kv-grid");
+              var r2 = dr.data.r2_manifest || {};
+              kv.appendChild(renderAdminKv("Merkle Root", h.merkle_root, true));
+              kv.appendChild(renderAdminKv("Manifest SHA-256", h.manifest_sha256, true));
+              kv.appendChild(renderAdminKv("R2 Key", r2.key || h.r2_manifest_key, true));
+              kv.appendChild(renderAdminKv("R2 Exists / Size", (r2.exists ? "YES" : "NO") + (r2.size !== null && r2.size !== undefined ? " · " + String(r2.size) + " B" : ""), true));
+              drawer.appendChild(kv);
+
+              var subs = Array.isArray(dr.data.submissions) ? dr.data.submissions : [];
+              if (subs.length === 0) {
+                drawer.appendChild(el("p", "muted-text", "No linked submissions found."));
+              } else {
+                var sw = el("div", "table-wrap");
+                var st = el("table", "data-table");
+                var sh = el("thead");
+                var shr = el("tr");
+                ["PR", "Author", "Verdict", "Metric", "Status"].forEach(function (c) { shr.appendChild(el("th", "", c)); });
+                sh.appendChild(shr);
+                st.appendChild(sh);
+                var sb = el("tbody");
+                subs.forEach(function (s) {
+                  var str = el("tr");
+                  str.appendChild(el("td", "mono", "#" + String(s.pr_number) + " · " + shortSha(s.commit_sha)));
+                  str.appendChild(el("td", "", s.handle ? "@" + s.handle : s.user_id));
+                  str.appendChild(el("td", "", s.verdict));
+                  str.appendChild(el("td", "num", s.primary_metric_value !== null && s.primary_metric_value !== undefined ? String(s.primary_metric_value) : "—"));
+                  str.appendChild(el("td", "", s.status));
+                  sb.appendChild(str);
+                });
+                st.appendChild(sb);
+                sw.appendChild(st);
+                drawer.appendChild(sw);
+              }
+              detailHost.appendChild(drawer);
+            });
+          });
+          actTd.appendChild(inspBtn);
+          tr.appendChild(actTd);
+          tb.appendChild(tr);
+        });
+        tbl.appendChild(tb);
+        wrap.appendChild(tbl);
+        panel.appendChild(wrap);
+      }
+      panel.appendChild(detailHost);
+      host.appendChild(panel);
+    }).catch(function (err) {
+      if (state.routeVersion !== version) return;
+      clearNode(host);
+      host.appendChild(el("div", "callout-danger", err.message));
+    });
+  }
+
+  function renderAdminQuorumTab(host, feedbackHost, version, owner) {
+    var filterState = (state.adminState && state.adminState.quorumFilter) || "";
+    var qUrl = "/api/v1/admin/federated-quorum?limit=50" + (filterState ? "&state=" + encodeURIComponent(filterState) : "");
+
+    Promise.all([
+      apiRequest("GET", "/api/v1/admin/federated-operators"),
+      apiRequest("GET", qUrl)
+    ]).then(function (results) {
+      if (state.routeVersion !== version) return;
+      var opsRes = results[0];
+      var qRes = results[1];
+      if (!opsRes.ok || !opsRes.data || !opsRes.data.ok) {
+        handleAdminApiFailure(opsRes, host, "Loading federated operators", version);
+        return;
+      }
+      if (!qRes.ok || !qRes.data || !qRes.data.ok) {
+        handleAdminApiFailure(qRes, host, "Loading federated quorum ledger", version);
+        return;
+      }
+      clearNode(host);
+
+      var ops = Array.isArray(opsRes.data.operators) ? opsRes.data.operators : [];
+      var opPanel = el("section", "panel mb-2");
+      var opHead = el("div", "flag-card-top mb-1");
+      opHead.appendChild(el("h2", "section-title", "Federated Operators (" + String(ops.length) + ")"));
+      if (opsRes.data.masked) {
+        opHead.appendChild(badge("Masked below admin:full", "warn"));
+      }
+      opPanel.appendChild(opHead);
+
+      if (ops.length === 0) {
+        opPanel.appendChild(el("div", "empty-state", "No federated operators registered."));
+      } else {
+        var ow = el("div", "table-wrap");
+        var ot = el("table", "data-table");
+        var oh = el("thead");
+        var ohr = el("tr");
+        ["Operator ID", "Display Name", "Alg / Pool", "Key FP", "Status", "Actions"].forEach(function (c) { ohr.appendChild(el("th", "", c)); });
+        oh.appendChild(ohr);
+        ot.appendChild(oh);
+        var ob = el("tbody");
+        ops.forEach(function (op) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "mono", op.operator_id));
+          tr.appendChild(el("td", "", op.display_name));
+          tr.appendChild(el("td", "mono", op.key_alg + " · " + op.runner_pool_kind));
+          tr.appendChild(el("td", "mono", shortSha(op.key_fingerprint_sha256)));
+          var stTd = el("td");
+          stTd.appendChild(badge(op.status, op.status === "active" ? "ok" : "danger"));
+          tr.appendChild(stTd);
+          var actTd = el("td");
+          if (owner && op.status !== "revoked") {
+            var revBtn = el("button", "btn-danger btn-sm", "Revoke");
+            revBtn.type = "button";
+            revBtn.addEventListener("click", function () {
+              openAdminConfirmDialog({
+                title: "Revoke Federated Operator",
+                tone: "danger",
+                summary: "Permanently revokes signing operator " + op.operator_id + ". Existing quorum records remain visible in diagnostics.",
+                defaultReasonCode: "key_rotation",
+                confirmTarget: op.operator_id,
+                confirmLabel: "Revoke Operator",
+                onConfirm: function (audit) {
+                  return apiRequest("POST", "/api/v1/admin/federated-operators/" + encodeURIComponent(op.operator_id) + "/revoke", {
+                    reason_code: audit.reason_code,
+                    reason: audit.reason
+                  }).then(function (rr) {
+                    if (!rr.ok) return { ok: false, status: rr.status, message: (rr.data && rr.data.error) || ("HTTP " + rr.status) };
+                    showAlert("Revoked operator " + op.operator_id + ".", "ok");
+                    renderAdminScreen(version);
+                    return { ok: true };
+                  });
+                }
+              });
+            });
+            actTd.appendChild(revBtn);
+          } else {
+            actTd.appendChild(el("span", "muted-text", op.status === "revoked" ? "Revoked" : "Owner only"));
+          }
+          tr.appendChild(actTd);
+          ob.appendChild(tr);
+        });
+        ot.appendChild(ob);
+        ow.appendChild(ot);
+        opPanel.appendChild(ow);
+      }
+
+      if (owner) {
+        var regDetails = el("details", "panel mt-1");
+        regDetails.appendChild(el("summary", "form-label", "Register New Federated Operator"));
+        var regForm = el("form", "form-grid mt-1");
+        var opIdIn = el("input", "input-control mono"); opIdIn.type = "text"; opIdIn.required = true; opIdIn.placeholder = "op-prod-1";
+        var dispIn = el("input", "input-control"); dispIn.type = "text"; dispIn.required = true; dispIn.placeholder = "Primary Lab Pool";
+        var poolIn = el("input", "input-control mono"); poolIn.type = "text"; poolIn.required = true; poolIn.placeholder = "cloud_sandbox";
+        var algSel = el("select", "select-control");
+        ["Ed25519", "ES256", "RS256"].forEach(function (a) { var o = el("option", "", a); o.value = a; algSel.appendChild(o); });
+        var jwkIn = el("textarea", "textarea-control mono"); jwkIn.required = true; jwkIn.placeholder = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"...\"}";
+        var reasonIn = el("input", "input-control"); reasonIn.type = "text"; reasonIn.required = true; reasonIn.minLength = 3; reasonIn.placeholder = "Audit reason (3–500 chars)";
+
+        [["Operator ID", opIdIn], ["Display Name", dispIn], ["Runner Pool Kind", poolIn], ["Key Algorithm", algSel], ["Public Key JWK (JSON, zero private fields)", jwkIn], ["Audit Reason", reasonIn]].forEach(function (pair) {
+          var f = el("div", "form-field");
+          f.appendChild(el("label", "form-label", pair[0]));
+          f.appendChild(pair[1]);
+          regForm.appendChild(f);
+        });
+        var regBtn = el("button", "btn-primary btn-sm", "Register Operator");
+        regBtn.type = "submit";
+        regForm.appendChild(regBtn);
+        regForm.addEventListener("submit", function (ev) {
+          ev.preventDefault();
+          clearNode(feedbackHost);
+          regBtn.disabled = true;
+          apiRequest("POST", "/api/v1/admin/federated-operators", {
+            operator_id: opIdIn.value.trim(),
+            display_name: dispIn.value.trim(),
+            runner_pool_kind: poolIn.value.trim(),
+            key_alg: algSel.value,
+            public_key_jwk_json: jwkIn.value.trim(),
+            reason_code: "key_rotation",
+            reason: reasonIn.value.trim()
+          }).then(function (rr) {
+            regBtn.disabled = false;
+            if (!rr.ok) {
+              feedbackHost.appendChild(el("div", "callout-danger", "Register operator failed: " + ((rr.data && rr.data.error) || ("HTTP " + rr.status))));
+              return;
+            }
+            showAlert("Registered operator " + opIdIn.value.trim() + ".", "ok");
+            renderAdminScreen(version);
+          }).catch(function (err) {
+            regBtn.disabled = false;
+            feedbackHost.appendChild(el("div", "callout-danger", err.message));
+          });
+        });
+        regDetails.appendChild(regForm);
+        opPanel.appendChild(regDetails);
+      }
+      host.appendChild(opPanel);
+
+      // Quorum Votes & Conflicts
+      var quorums = Array.isArray(qRes.data.quorums) ? qRes.data.quorums : [];
+      var qPanel = el("section", "panel");
+      var qHead = el("div", "flag-card-top mb-1");
+      qHead.appendChild(el("h2", "section-title", "Quorum Votes & Conflicts (" + String(quorums.length) + ")"));
+      var stSel = el("select", "select-control");
+      [["", "All States"], ["pending", "pending"], ["quorum_conflict", "quorum_conflict"], ["rejected", "rejected"], ["quorum_promoted", "quorum_promoted"]].forEach(function (pair) {
+        var o = el("option", "", pair[1]);
+        o.value = pair[0];
+        if (pair[0] === filterState) o.selected = true;
+        stSel.appendChild(o);
+      });
+      stSel.addEventListener("change", function () {
+        state.adminState = Object.assign({}, state.adminState || {}, { quorumFilter: stSel.value });
+        renderAdminScreen(version);
+      });
+      qHead.appendChild(stSel);
+      qPanel.appendChild(qHead);
+      qPanel.appendChild(el("p", "form-hint mb-1", "Includes votes from suspended/revoked operators for conflict diagnostics. Manual resolution supports ack_conflict and reject only (never bypasses 2-of-3 quorum promotion)."));
+
+      if (quorums.length === 0) {
+        qPanel.appendChild(el("div", "empty-state", "No federated quorum records match this filter."));
+      } else {
+        var qw = el("div", "table-wrap");
+        var qt = el("table", "data-table");
+        var qh = el("thead");
+        var qhr = el("tr");
+        ["Digest", "Swarm / PR", "State", "Votes (Pass/Fail)", "Actions"].forEach(function (c) { qhr.appendChild(el("th", "", c)); });
+        qh.appendChild(qhr);
+        qt.appendChild(qh);
+        var qb = el("tbody");
+        quorums.forEach(function (q) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "mono", shortSha(q.submission_digest) + "…"));
+          tr.appendChild(el("td", "mono", (q.swarm_slug || q.swarm_id) + " #" + String(q.pr_number)));
+          var sTd = el("td");
+          sTd.appendChild(badge(q.quorum_state, q.quorum_state === "quorum_promoted" ? "ok" : q.quorum_state === "quorum_conflict" ? "danger" : q.quorum_state === "rejected" ? "warn" : "claimed"));
+          tr.appendChild(sTd);
+          var vTd = el("td");
+          vTd.appendChild(el("div", "mono", String(q.vote_count) + " (" + String(q.pass_count) + "P / " + String(q.fail_count) + "F)"));
+          if (q.inactive_operator_vote_count > 0) {
+            vTd.appendChild(badge(String(q.inactive_operator_vote_count) + " inactive op vote(s)", "warn"));
+          }
+          tr.appendChild(vTd);
+          var aTd = el("td");
+          if (owner && q.quorum_state !== "quorum_promoted") {
+            var row = el("div", "inline-actions");
+            if (q.quorum_state === "quorum_conflict") {
+              var ackBtn = el("button", "btn-outline btn-sm", "Ack Conflict");
+              ackBtn.type = "button";
+              ackBtn.addEventListener("click", function () {
+                openAdminConfirmDialog({
+                  title: "Acknowledge Quorum Conflict",
+                  summary: "Records operator acknowledgement for " + shortSha(q.submission_digest) + " (state=" + q.quorum_state + ", votes=" + q.vote_count + ").",
+                  defaultReasonCode: "quorum_triage",
+                  confirmLabel: "Ack Conflict",
+                  onConfirm: function (audit) {
+                    return apiRequest("POST", "/api/v1/admin/federated-quorum/" + encodeURIComponent(q.submission_digest) + "/resolve", {
+                      action: "ack_conflict",
+                      expected_state: q.quorum_state,
+                      expected_vote_count: q.vote_count,
+                      reason_code: audit.reason_code,
+                      reason: audit.reason
+                    }).then(function (rr) {
+                      if (!rr.ok) return { ok: false, status: rr.status, message: (rr.data && rr.data.error) || ("HTTP " + rr.status) };
+                      showAlert("Acknowledged conflict for " + shortSha(q.submission_digest) + ".", "ok");
+                      renderAdminScreen(version);
+                      return { ok: true };
+                    });
+                  }
+                });
+              });
+              row.appendChild(ackBtn);
+            }
+            if (q.quorum_state === "pending" || q.quorum_state === "quorum_conflict") {
+              var rejBtn = el("button", "btn-danger btn-sm", "Reject");
+              rejBtn.type = "button";
+              rejBtn.addEventListener("click", function () {
+                openAdminConfirmDialog({
+                  title: "Reject Federated Quorum",
+                  tone: "danger",
+                  summary: "Marks digest " + q.submission_digest + " as rejected using CAS (state=" + q.quorum_state + ", votes=" + q.vote_count + ").",
+                  defaultReasonCode: "quorum_triage",
+                  confirmTarget: q.submission_digest.slice(0, 12),
+                  confirmLabel: "Reject Quorum",
+                  onConfirm: function (audit) {
+                    return apiRequest("POST", "/api/v1/admin/federated-quorum/" + encodeURIComponent(q.submission_digest) + "/resolve", {
+                      action: "reject",
+                      expected_state: q.quorum_state,
+                      expected_vote_count: q.vote_count,
+                      reason_code: audit.reason_code,
+                      reason: audit.reason
+                    }).then(function (rr) {
+                      if (!rr.ok) return { ok: false, status: rr.status, message: (rr.data && rr.data.error) || ("HTTP " + rr.status) };
+                      showAlert("Rejected quorum " + shortSha(q.submission_digest) + ".", "ok");
+                      renderAdminScreen(version);
+                      return { ok: true };
+                    });
+                  }
+                });
+              });
+              row.appendChild(rejBtn);
+            }
+            aTd.appendChild(row);
+          } else {
+            aTd.appendChild(el("span", "muted-text", q.quorum_state === "quorum_promoted" ? "Terminal (promoted)" : "—"));
+          }
+          tr.appendChild(aTd);
+          qb.appendChild(tr);
+        });
+        qt.appendChild(qb);
+        qw.appendChild(qt);
+        qPanel.appendChild(qw);
+      }
+      host.appendChild(qPanel);
+    }).catch(function (err) {
+      if (state.routeVersion !== version) return;
+      clearNode(host);
+      host.appendChild(el("div", "callout-danger", err.message));
+    });
+  }
+
+  function renderAdminMaintenanceTab(host, feedbackHost, version, owner) {
+    apiRequest("GET", "/api/v1/admin/maintenance/state").then(function (res) {
+      if (state.routeVersion !== version) return;
+      if (!res.ok || !res.data || !res.data.ok) {
+        handleAdminApiFailure(res, host, "Loading maintenance state", version);
+        return;
+      }
+      clearNode(host);
+      var m = res.data;
+      var shards = m.counter_shards || {};
+      var wms = Array.isArray(m.watermarks) ? m.watermarks : [];
+
+      var kv = el("div", "admin-kv-grid mb-2");
+      kv.appendChild(renderAdminKv("Nonzero Shard Entities", String(shards.entity_count || 0), true));
+      kv.appendChild(renderAdminKv("Nonzero Shard Rows", String(shards.shard_count || 0), true));
+      kv.appendChild(renderAdminKv("Net / Abs Delta", String(shards.net_delta || 0) + " / " + String(shards.abs_delta || 0), true));
+      kv.appendChild(renderAdminKv("Cooldown Remaining", m.cooldown_remaining_ms > 0 ? Math.ceil(m.cooldown_remaining_ms / 1000) + "s" : "Ready", true));
+      host.appendChild(kv);
+
+      if (owner) {
+        var actPanel = el("section", "panel mb-2");
+        actPanel.appendChild(el("h2", "section-title mb-1", "Manual Maintenance Actions"));
+        actPanel.appendChild(el("p", "form-hint mb-1", "Coalesce/refresh enforces a 30s D1 cooldown mutex to prevent accidental write spikes."));
+        var row = el("div", "inline-actions");
+        var runBtn = el("button", "btn-primary btn-sm", "Coalesce Counters & Refresh Rollups");
+        runBtn.type = "button";
+        runBtn.disabled = m.cooldown_remaining_ms > 0;
+        runBtn.addEventListener("click", function () {
+          openAdminConfirmDialog({
+            title: "Run Coalesce & Rollup Refresh",
+            summary: "Folds nonzero counter_shards into swarms and refreshes leaderboard/rig rollups (30s D1 cooldown applies).",
+            defaultReasonCode: "maintenance_run",
+            confirmLabel: "Run Maintenance",
+            onConfirm: function (audit) {
+              return apiRequest("POST", "/api/v1/admin/maintenance/coalesce-and-refresh", {
+                reason_code: audit.reason_code,
+                reason: audit.reason
+              }).then(function (rr) {
+                if (!rr.ok) return { ok: false, status: rr.status, message: (rr.data && rr.data.error) || ("HTTP " + rr.status) };
+                showAlert("Maintenance completed: " + String(rr.data.coalesce.shards_coalesced) + " shards coalesced.", "ok");
+                renderAdminScreen(version);
+                return { ok: true };
+              });
+            }
+          });
+        });
+
+        var ogBtn = el("button", "btn-outline btn-sm", "Rerender OG Cards (up to 200)");
+        ogBtn.type = "button";
+        ogBtn.addEventListener("click", function () {
+          openAdminConfirmDialog({
+            title: "Rerender OG Cards",
+            summary: "Re-enqueues up to 200 recent notable_results via chunked sendBatch to the OG render queue.",
+            defaultReasonCode: "maintenance_run",
+            confirmLabel: "Enqueue OG Rerender",
+            onConfirm: function (audit) {
+              return apiRequest("POST", "/api/v1/admin/og/rerender", {
+                reason_code: audit.reason_code,
+                reason: audit.reason
+              }).then(function (rr) {
+                if (!rr.ok) return { ok: false, status: rr.status, message: (rr.data && rr.data.error) || ("HTTP " + rr.status) };
+                showAlert("Enqueued " + String(rr.data.enqueued || 0) + " OG rerender jobs.", "ok");
+                renderAdminScreen(version);
+                return { ok: true };
+              });
+            }
+          });
+        });
+        row.appendChild(runBtn);
+        row.appendChild(ogBtn);
+        actPanel.appendChild(row);
+        host.appendChild(actPanel);
+      }
+
+      var wmPanel = el("section", "panel");
+      wmPanel.appendChild(el("h2", "section-title mb-1", "Rollup Watermarks"));
+      if (wms.length === 0) {
+        wmPanel.appendChild(el("div", "empty-state", "No rollup watermarks recorded yet."));
+      } else {
+        var ww = el("div", "table-wrap");
+        var wt = el("table", "data-table");
+        var wh = el("thead");
+        var whr = el("tr");
+        ["Rollup", "Source Rows", "Last Source TS", "Refreshed At"].forEach(function (c) { whr.appendChild(el("th", "", c)); });
+        wh.appendChild(whr);
+        wt.appendChild(wh);
+        var wb = el("tbody");
+        wms.forEach(function (w) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "mono", w.rollup_name));
+          tr.appendChild(el("td", "num", String(w.source_row_count)));
+          tr.appendChild(el("td", "muted-text", formatTimestamp(w.last_source_ts)));
+          tr.appendChild(el("td", "muted-text", formatTimestamp(w.refreshed_at)));
+          wb.appendChild(tr);
+        });
+        wt.appendChild(wb);
+        ww.appendChild(wt);
+        wmPanel.appendChild(ww);
+      }
+      host.appendChild(wmPanel);
+      void feedbackHost;
+    }).catch(function (err) {
+      if (state.routeVersion !== version) return;
+      clearNode(host);
+      host.appendChild(el("div", "callout-danger", err.message));
+    });
+  }
+
+  function renderAdminAuditTab(host, feedbackHost, version) {
+    var filters = (state.adminState && state.adminState.auditFilters) || { action: "", target_type: "", target_id: "" };
+    var params = new URLSearchParams({ limit: "30" });
+    if (filters.action) params.set("action", filters.action);
+    if (filters.target_type) params.set("target_type", filters.target_type);
+    if (filters.target_id) params.set("target_id", filters.target_id);
+
+    Promise.all([
+      apiRequest("GET", "/api/v1/admin/stewards"),
+      apiRequest("GET", "/api/v1/admin/audit-log?" + params.toString())
+    ]).then(function (results) {
+      if (state.routeVersion !== version) return;
+      var stRes = results[0];
+      var auRes = results[1];
+      if (!stRes.ok || !stRes.data || !stRes.data.ok) {
+        handleAdminApiFailure(stRes, host, "Loading stewards directory", version);
+        return;
+      }
+      if (!auRes.ok || !auRes.data || !auRes.data.ok) {
+        handleAdminApiFailure(auRes, host, "Loading audit log", version);
+        return;
+      }
+      clearNode(host);
+
+      // Stewards directory
+      var stewards = Array.isArray(stRes.data.stewards) ? stRes.data.stewards : [];
+      var stPanel = el("section", "panel mb-2");
+      stPanel.appendChild(el("h2", "section-title mb-1", "Steward Grants (" + String(stewards.length) + ")"));
+      if (stewards.length === 0) {
+        stPanel.appendChild(el("div", "empty-state", "No scoped stewards configured."));
+      } else {
+        var sw = el("div", "table-wrap");
+        var st = el("table", "data-table");
+        var sh = el("thead");
+        var shr = el("tr");
+        ["User", "User ID", "Scopes", "Actions"].forEach(function (c) { shr.appendChild(el("th", "", c)); });
+        sh.appendChild(shr);
+        st.appendChild(sh);
+        var sb = el("tbody");
+        stewards.forEach(function (u) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "", "@" + u.handle));
+          tr.appendChild(el("td", "mono", u.user_id));
+          var scTd = el("td");
+          var sr = el("div", "badge-row");
+          (u.scopes || []).forEach(function (sc) { sr.appendChild(badge(sc, "claimed")); });
+          scTd.appendChild(sr);
+          tr.appendChild(scTd);
+          var actTd = el("td");
+          var row = el("div", "inline-actions");
+          (u.scopes || []).forEach(function (sc) {
+            var revBtn = el("button", "btn-outline btn-sm", "Revoke " + sc);
+            revBtn.type = "button";
+            revBtn.addEventListener("click", function () {
+              openAdminConfirmDialog({
+                title: "Revoke Steward Scope",
+                tone: "danger",
+                summary: "Removes " + sc + " from @" + u.handle + " (" + u.user_id + ").",
+                defaultReasonCode: "steward_role_change",
+                confirmTarget: u.handle,
+                confirmLabel: "Revoke " + sc,
+                onConfirm: function (audit) {
+                  return apiRequest("POST", "/api/v1/admin/users/" + encodeURIComponent(u.user_id) + "/moderate", {
+                    action: "revoke_steward_role",
+                    steward_scope: sc,
+                    reason_code: audit.reason_code,
+                    reason: audit.reason
+                  }).then(function (rr) {
+                    if (!rr.ok) return { ok: false, status: rr.status, message: (rr.data && rr.data.error) || ("HTTP " + rr.status) };
+                    showAlert("Revoked " + sc + " from @" + u.handle + ".", "ok");
+                    renderAdminScreen(version);
+                    return { ok: true };
+                  });
+                }
+              });
+            });
+            row.appendChild(revBtn);
+          });
+          actTd.appendChild(row);
+          tr.appendChild(actTd);
+          sb.appendChild(tr);
+        });
+        st.appendChild(sb);
+        sw.appendChild(st);
+        stPanel.appendChild(sw);
+      }
+      host.appendChild(stPanel);
+
+      // Append-only Audit Log
+      var auPanel = el("section", "panel");
+      auPanel.appendChild(el("h2", "section-title mb-1", "Append-Only Admin Audit Log"));
+      var fRow = el("form", "admin-filter-row");
+      var actIn = el("input", "input-control mono"); actIn.type = "text"; actIn.placeholder = "action"; actIn.value = filters.action || "";
+      var ttIn = el("input", "input-control mono"); ttIn.type = "text"; ttIn.placeholder = "target_type"; ttIn.value = filters.target_type || "";
+      var tidIn = el("input", "input-control mono"); tidIn.type = "text"; tidIn.placeholder = "target_id"; tidIn.value = filters.target_id || "";
+      var applyBtn = el("button", "btn-outline btn-sm", "Filter");
+      applyBtn.type = "submit";
+      fRow.appendChild(actIn);
+      fRow.appendChild(ttIn);
+      fRow.appendChild(tidIn);
+      fRow.appendChild(applyBtn);
+      fRow.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        state.adminState = Object.assign({}, state.adminState || {}, {
+          auditFilters: { action: actIn.value.trim(), target_type: ttIn.value.trim(), target_id: tidIn.value.trim() }
+        });
+        renderAdminScreen(version);
+      });
+      auPanel.appendChild(fRow);
+
+      var entries = Array.isArray(auRes.data.entries) ? auRes.data.entries : [];
+      var aw = el("div", "table-wrap");
+      var at = el("table", "data-table");
+      var ah = el("thead");
+      var ahr = el("tr");
+      ["When", "Actor", "Action", "Target", "Reason"].forEach(function (c) { ahr.appendChild(el("th", "", c)); });
+      ah.appendChild(ahr);
+      at.appendChild(ah);
+      var ab = el("tbody");
+      function appendAuditRows(list) {
+        list.forEach(function (en) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "muted-text", formatTimestamp(en.created_at)));
+          tr.appendChild(el("td", "mono", (en.actor_handle ? "@" + en.actor_handle : en.actor_role)));
+          tr.appendChild(el("td", "mono", en.action));
+          tr.appendChild(el("td", "mono", en.target_type + ":" + en.target_id));
+          tr.appendChild(el("td", "esc-summary-cell", en.reason_code + " — " + en.reason));
+          ab.appendChild(tr);
+        });
+      }
+      if (entries.length === 0) {
+        auPanel.appendChild(el("div", "empty-state", "No audit entries match these filters."));
+      } else {
+        appendAuditRows(entries);
+        at.appendChild(ab);
+        aw.appendChild(at);
+        auPanel.appendChild(aw);
+        var nextCur = auRes.data.next_cursor;
+        if (auRes.data.has_more && nextCur) {
+          var moreBtn = el("button", "btn-outline btn-sm mt-1", "Load Older Entries");
+          moreBtn.type = "button";
+          moreBtn.addEventListener("click", function () {
+            moreBtn.disabled = true;
+            var mp = new URLSearchParams(params.toString());
+            mp.set("since", nextCur);
+            apiRequest("GET", "/api/v1/admin/audit-log?" + mp.toString()).then(function (mr) {
+              moreBtn.disabled = false;
+              if (!mr.ok || !mr.data || !mr.data.ok) {
+                clearNode(feedbackHost);
+                feedbackHost.appendChild(el("div", "callout-danger", "Failed to load more audit entries (HTTP " + mr.status + ")."));
+                return;
+              }
+              appendAuditRows(Array.isArray(mr.data.entries) ? mr.data.entries : []);
+              nextCur = mr.data.next_cursor;
+              if (!mr.data.has_more || !nextCur) moreBtn.hidden = true;
+            });
+          });
+          auPanel.appendChild(moreBtn);
+        }
+      }
+      host.appendChild(auPanel);
     }).catch(function (err) {
       if (state.routeVersion !== version) return;
       clearNode(host);
@@ -5251,7 +6525,7 @@
       { label: "Propose a Swarm / Register Repo", meta: "/propose", href: "/propose" },
       { label: "System Status (/status)", meta: "/status", href: "/status" }
     ];
-    if (state.user && state.user.is_admin === true) {
+    if (hasAdminAccess()) {
       navItems.push({ label: "Admin Control Plane (/admin)", meta: "/admin", href: "/admin" });
     }
     navItems.forEach(function (nav) {
@@ -5341,6 +6615,18 @@
       else shareDialog.removeAttribute("open");
     });
   }
+  if (adminConfirmClose && adminConfirmDialog) {
+    adminConfirmClose.addEventListener("click", function () {
+      if (typeof adminConfirmDialog.close === "function") adminConfirmDialog.close();
+      else adminConfirmDialog.removeAttribute("open");
+    });
+  }
+
+  window.addEventListener("focus", function () {
+    if (window.location.pathname === "/admin" || hasAdminAccess()) {
+      loadAuthState();
+    }
+  });
 
   initTheme();
   loadRuntimeStatus();

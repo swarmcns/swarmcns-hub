@@ -126,6 +126,24 @@ export function principalHasScope(principal: AdminPrincipal, required: AdminScop
   return false;
 }
 
+/**
+ * Returns true iff the principal may view full `abuse_steward_holds` details
+ * (owner `admin:full`, moderation steward session, or `steward:moderate` / `admin:full` HMAC).
+ * Domain stewards without `moderation` and `ops:read`-only callers get redacted counts only.
+ */
+export function canViewAbuseHolds(principal: AdminPrincipal): boolean {
+  if (principal.scopes.has("admin:full")) {
+    return true;
+  }
+  if (principal.method === "steward_session") {
+    return principal.stewardScopes.has("moderation");
+  }
+  if (principal.method === "hmac") {
+    return principal.scopes.has("steward:moderate");
+  }
+  return false;
+}
+
 export async function buildAdminHmacCanonicalString(params: {
   method: string;
   pathname: string;
@@ -444,19 +462,39 @@ export async function authenticateAdminRequest(
     return authorizePrincipal(hmacRes.principal, options);
   }
 
-  // 2. Explicit broadcast consumer token (only allowed on broadcast:consume routes or fails 403).
+  // 2. Explicit broadcast consumer token (only allowed on broadcast:consume routes).
+  //    Fail closed whenever X-Grokbot-Broadcast-Token or Authorization is supplied —
+  //    never silently fall through to cookie auth.
+  const hasAuthHeader = request.headers.has("Authorization");
+  const hasBroadcastHeader = request.headers.has(BROADCAST_HEADER_TOKEN);
   const broadcastToken = extractBroadcastToken(request.headers);
-  if (broadcastToken !== null) {
-    if (!options.allowBroadcastToken && request.headers.has(BROADCAST_HEADER_TOKEN)) {
-      const tokenCheck = verifyBroadcastTokenRequest(broadcastToken, env);
-      if (!tokenCheck.ok) return tokenCheck;
-      return authorizePrincipal(tokenCheck.principal, options);
-    }
+  if (hasBroadcastHeader || hasAuthHeader) {
     if (options.allowBroadcastToken) {
+      if (broadcastToken === null) {
+        return {
+          ok: false,
+          response: jsonWithHeaders({ ok: false, error: "invalid_broadcast_token" }, 401),
+        };
+      }
       const tokenCheck = verifyBroadcastTokenRequest(broadcastToken, env);
       if (!tokenCheck.ok) return tokenCheck;
       return authorizePrincipal(tokenCheck.principal, options);
     }
+    if (hasBroadcastHeader) {
+      if (broadcastToken === null) {
+        return {
+          ok: false,
+          response: jsonWithHeaders({ ok: false, error: "invalid_broadcast_token" }, 401),
+        };
+      }
+      const tokenCheck = verifyBroadcastTokenRequest(broadcastToken, env);
+      if (!tokenCheck.ok) return tokenCheck;
+      return authorizePrincipal(tokenCheck.principal, options);
+    }
+    return {
+      ok: false,
+      response: jsonWithHeaders({ ok: false, error: "bearer_auth_not_allowed" }, 401),
+    };
   }
 
   // 3. Human session cookie anchored strictly to OWNER_ADMIN_GITHUB_IDS or steward_roles.

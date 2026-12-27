@@ -39,6 +39,7 @@ import {
 } from "./crypto";
 import { detectAndRecordNotableResults } from "./notable";
 import { enqueueRollupRefreshDebounced } from "./rollups";
+import { checkAttestationVolumeCap } from "./spendGuard";
 
 export const FEDERATED_VOTE_SCHEMA_VERSION = 1;
 export const FEDERATED_SIGNING_PREFIX = "cns-hub-federated-vote:v1:";
@@ -451,29 +452,50 @@ async function resolveOrCreateShadowUserByGithubId(
   };
 }
 
-function parseOperatorPublicView(row: FederatedOperatorRow) {
-  return {
+function parseOperatorPublicView(row: FederatedOperatorRow, includeInternal: boolean = false) {
+  const base: {
+    operator_id: string;
+    display_name: string;
+    key_alg: FederatedKeyAlg;
+    key_fingerprint_sha256: string;
+    runner_pool_kind: string;
+    status: FederatedOperatorStatus;
+    created_at: number;
+    revoked_at: number | null;
+    updated_at: number;
+    created_by?: string | null;
+    public_key_jwk_json?: string;
+  } = {
     operator_id: row.operator_id,
     display_name: row.display_name,
     key_alg: row.key_alg,
     key_fingerprint_sha256: row.key_fingerprint_sha256,
     runner_pool_kind: row.runner_pool_kind,
     status: row.status,
-    created_by: row.created_by,
     created_at: row.created_at,
     revoked_at: row.revoked_at,
     updated_at: row.updated_at,
   };
+  if (includeInternal) {
+    base.created_by = row.created_by;
+    base.public_key_jwk_json = row.public_key_jwk_json;
+  }
+  return base;
 }
 
 // ---------------------------------------------------------------------------
 // Admin Endpoints
 // ---------------------------------------------------------------------------
 
-export async function listFederatedOperators(env: Env): Promise<{
+export async function listFederatedOperators(
+  env: Env,
+  options?: { includeInternal?: boolean },
+): Promise<{
   ok: true;
   operators: ReturnType<typeof parseOperatorPublicView>[];
+  masked: boolean;
 }> {
+  const includeInternal = options?.includeInternal === true;
   const res = await env.DB.prepare(
     `SELECT operator_id, display_name, public_key_jwk_json, key_alg,
             key_fingerprint_sha256, runner_pool_kind, status,
@@ -484,7 +506,8 @@ export async function listFederatedOperators(env: Env): Promise<{
   ).all<FederatedOperatorRow>();
   return {
     ok: true,
-    operators: res.results.map(parseOperatorPublicView),
+    operators: res.results.map((row) => parseOperatorPublicView(row, includeInternal)),
+    masked: !includeInternal,
   };
 }
 
@@ -638,6 +661,7 @@ export async function registerFederatedOperator(
       runner_pool_kind: runnerPoolKind,
       status: "active",
       created_by: principal.actorUserId,
+      public_key_jwk_json: jwkCanonical,
       created_at: ts,
       revoked_at: null,
       updated_at: ts,
@@ -718,11 +742,378 @@ export async function revokeFederatedOperator(
   return {
     ok: true,
     operator: {
-      ...parseOperatorPublicView(existing),
+      ...parseOperatorPublicView(existing, true),
       status: "revoked",
       revoked_at: revokedAt,
       updated_at: ts,
     },
+  };
+}
+
+const VALID_QUORUM_STATES = new Set<FederatedQuorumState>([
+  "pending",
+  "quorum_promoted",
+  "quorum_conflict",
+  "rejected",
+]);
+
+export interface AdminQuorumVoteDetail {
+  operator_id: string;
+  operator_display_name: string | null;
+  operator_status: string | null;
+  verdict: FederatedVerdict;
+  metric_value: number | null;
+  attestation_sha256: string;
+  quorum_state: FederatedQuorumState;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AdminQuorumGroup {
+  submission_digest: string;
+  swarm_id: string;
+  swarm_slug: string | null;
+  pr_number: number;
+  commit_sha: string;
+  author_github_id: number;
+  quorum_state: FederatedQuorumState;
+  promoted_submission_id: string | null;
+  vote_count: number;
+  pass_count: number;
+  fail_count: number;
+  inactive_operator_vote_count: number;
+  updated_at: number;
+  votes: AdminQuorumVoteDetail[];
+}
+
+/**
+ * Admin diagnostic view of federated quorum digests.
+ * Unlike the public endpoint, uses LEFT JOIN on `federated_operators` with NO
+ * `fo.status = 'active'` filter so votes from suspended/revoked operators remain visible.
+ */
+export async function listAdminFederatedQuorums(
+  env: Pick<Env, "DB">,
+  filters: {
+    state?: string | null;
+    swarmId?: string | null;
+    digest?: string | null;
+    limit?: number;
+  } = {},
+): Promise<
+  | { ok: true; quorums: AdminQuorumGroup[]; total_digests: number }
+  | { ok: false; status: number; error: string }
+> {
+  const stateFilter = filters.state?.trim() || null;
+  if (stateFilter !== null && !VALID_QUORUM_STATES.has(stateFilter as FederatedQuorumState)) {
+    return { ok: false, status: 400, error: "invalid_quorum_state" };
+  }
+  const digestFilter = filters.digest?.trim().toLowerCase() || null;
+  if (digestFilter !== null && !HEX64_RE.test(digestFilter)) {
+    return { ok: false, status: 400, error: "invalid_submission_digest" };
+  }
+  const swarmIdFilter = filters.swarmId?.trim() || null;
+  const boundedLimit = Math.min(200, Math.max(1, Math.trunc(filters.limit ?? 50)));
+
+  const digestRows = await env.DB.prepare(
+    `SELECT submission_digest, MAX(updated_at) AS max_updated
+     FROM federated_quorum_votes
+     WHERE (? IS NULL OR quorum_state = ?)
+       AND (? IS NULL OR swarm_id = ?)
+       AND (? IS NULL OR submission_digest = ?)
+     GROUP BY submission_digest
+     ORDER BY max_updated DESC, submission_digest ASC
+     LIMIT ?`,
+  )
+    .bind(
+      stateFilter,
+      stateFilter,
+      swarmIdFilter,
+      swarmIdFilter,
+      digestFilter,
+      digestFilter,
+      boundedLimit,
+    )
+    .all<{ submission_digest: string; max_updated: number }>();
+
+  const digests = digestRows.results.map((r) => r.submission_digest);
+  if (digests.length === 0) {
+    return { ok: true, quorums: [], total_digests: 0 };
+  }
+
+  const voteRows = await env.DB.prepare(
+    `SELECT v.submission_digest, v.operator_id, v.swarm_id, v.pr_number, v.commit_sha,
+            v.author_github_id, v.verdict, v.metric_value, v.attestation_sha256,
+            v.quorum_state, v.promoted_submission_id, v.created_at, v.updated_at,
+            fo.display_name AS operator_display_name,
+            fo.status AS operator_status,
+            s.slug AS swarm_slug
+     FROM federated_quorum_votes v
+     LEFT JOIN federated_operators fo ON fo.operator_id = v.operator_id
+     LEFT JOIN swarms s ON s.id = v.swarm_id
+     WHERE v.submission_digest IN (SELECT value FROM json_each(?))
+     ORDER BY v.updated_at DESC, v.submission_digest ASC, v.created_at ASC, v.operator_id ASC`,
+  )
+    .bind(JSON.stringify(digests))
+    .all<{
+      submission_digest: string;
+      operator_id: string;
+      swarm_id: string;
+      pr_number: number;
+      commit_sha: string;
+      author_github_id: number;
+      verdict: FederatedVerdict;
+      metric_value: number | null;
+      attestation_sha256: string;
+      quorum_state: FederatedQuorumState;
+      promoted_submission_id: string | null;
+      created_at: number;
+      updated_at: number;
+      operator_display_name: string | null;
+      operator_status: string | null;
+      swarm_slug: string | null;
+    }>();
+
+  const grouped = new Map<string, AdminQuorumGroup>();
+  for (const d of digests) {
+    grouped.set(d, {
+      submission_digest: d,
+      swarm_id: "",
+      swarm_slug: null,
+      pr_number: 0,
+      commit_sha: "",
+      author_github_id: 0,
+      quorum_state: "pending",
+      promoted_submission_id: null,
+      vote_count: 0,
+      pass_count: 0,
+      fail_count: 0,
+      inactive_operator_vote_count: 0,
+      updated_at: 0,
+      votes: [],
+    });
+  }
+
+  for (const row of voteRows.results) {
+    const grp = grouped.get(row.submission_digest);
+    if (!grp) continue;
+    if (grp.vote_count === 0) {
+      grp.swarm_id = row.swarm_id;
+      grp.swarm_slug = row.swarm_slug;
+      grp.pr_number = row.pr_number;
+      grp.commit_sha = row.commit_sha;
+      grp.author_github_id = row.author_github_id;
+    }
+    grp.vote_count += 1;
+    if (row.verdict === "pass") grp.pass_count += 1;
+    else grp.fail_count += 1;
+    if (row.operator_status !== "active") grp.inactive_operator_vote_count += 1;
+    if (row.updated_at > grp.updated_at) grp.updated_at = row.updated_at;
+    if (
+      row.quorum_state === "quorum_promoted" ||
+      row.quorum_state === "rejected" ||
+      row.quorum_state === "quorum_conflict"
+    ) {
+      grp.quorum_state = row.quorum_state;
+    }
+    if (row.promoted_submission_id) {
+      grp.promoted_submission_id = row.promoted_submission_id;
+    }
+    grp.votes.push({
+      operator_id: row.operator_id,
+      operator_display_name: row.operator_display_name,
+      operator_status: row.operator_status,
+      verdict: row.verdict,
+      metric_value: row.metric_value,
+      attestation_sha256: row.attestation_sha256,
+      quorum_state: row.quorum_state,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    });
+  }
+
+  const quorums = digests
+    .map((d) => grouped.get(d)!)
+    .filter((g) => g.vote_count > 0);
+
+  return {
+    ok: true,
+    quorums,
+    total_digests: quorums.length,
+  };
+}
+
+/**
+ * Admin resolution for disputed/pending federated quorums.
+ * Enforces CAS (`expected_state` + `expected_vote_count`) and STRICTLY prohibits
+ * manual bypass to `quorum_promoted` (only `ack_conflict` or `reject` are allowed).
+ */
+export async function resolveFederatedQuorumConflict(
+  env: Pick<Env, "DB">,
+  principal: AdminPrincipal,
+  rawDigest: string,
+  body: Record<string, unknown>,
+  nowMs: number = Date.now(),
+): Promise<
+  | {
+      ok: true;
+      submission_digest: string;
+      action: "ack_conflict" | "reject";
+      previous_state: FederatedQuorumState;
+      quorum_state: FederatedQuorumState;
+      vote_count: number;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const reasonCheck = validateAuditReason(body);
+  if (!reasonCheck.ok) {
+    return { ok: false, status: reasonCheck.status, error: reasonCheck.error };
+  }
+
+  const digest = rawDigest.trim().toLowerCase();
+  if (!HEX64_RE.test(digest)) {
+    return { ok: false, status: 400, error: "invalid_submission_digest" };
+  }
+
+  const action = typeof body.action === "string" ? body.action.trim() : "";
+  if (action !== "ack_conflict" && action !== "reject") {
+    return { ok: false, status: 400, error: "invalid_quorum_action" };
+  }
+
+  const expectedState =
+    typeof body.expected_state === "string" ? body.expected_state.trim() : "";
+  if (!VALID_QUORUM_STATES.has(expectedState as FederatedQuorumState)) {
+    return { ok: false, status: 400, error: "expected_state_required" };
+  }
+
+  const expectedVoteCount = body.expected_vote_count;
+  if (
+    typeof expectedVoteCount !== "number" ||
+    !Number.isInteger(expectedVoteCount) ||
+    expectedVoteCount < 1
+  ) {
+    return { ok: false, status: 400, error: "expected_vote_count_required" };
+  }
+
+  const currentRes = await env.DB.prepare(
+    `SELECT operator_id, quorum_state, promoted_submission_id
+     FROM federated_quorum_votes
+     WHERE submission_digest = ?`,
+  )
+    .bind(digest)
+    .all<{
+      operator_id: string;
+      quorum_state: FederatedQuorumState;
+      promoted_submission_id: string | null;
+    }>();
+
+  if (currentRes.results.length === 0) {
+    return { ok: false, status: 404, error: "quorum_not_found" };
+  }
+
+  const currentCount = currentRes.results.length;
+  const terminalRow = currentRes.results.find(
+    (r) =>
+      r.quorum_state === "quorum_promoted" ||
+      r.quorum_state === "rejected" ||
+      r.quorum_state === "quorum_conflict",
+  );
+  const currentState: FederatedQuorumState = terminalRow?.quorum_state ?? "pending";
+
+  if (currentState === "quorum_promoted") {
+    return { ok: false, status: 409, error: "quorum_already_promoted" };
+  }
+
+  if (currentState !== expectedState || currentCount !== expectedVoteCount) {
+    return { ok: false, status: 409, error: "quorum_cas_mismatch" };
+  }
+
+  if (action === "ack_conflict" && currentState !== "quorum_conflict") {
+    return { ok: false, status: 409, error: "quorum_not_in_conflict" };
+  }
+
+  const ts = Math.trunc(nowMs);
+  const auditId = crypto.randomUUID();
+  const nextState: FederatedQuorumState = action === "reject" ? "rejected" : currentState;
+
+  if (action === "reject") {
+    const batchRes = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE federated_quorum_votes
+         SET quorum_state = 'rejected', updated_at = ?
+         WHERE submission_digest = ?
+           AND (SELECT COUNT(*) FROM federated_quorum_votes WHERE submission_digest = ?) = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM federated_quorum_votes
+             WHERE submission_digest = ? AND quorum_state = 'quorum_promoted'
+           )
+           AND EXISTS (
+             SELECT 1 FROM federated_quorum_votes
+             WHERE submission_digest = ? AND quorum_state = ?
+           )`,
+      ).bind(ts, digest, digest, expectedVoteCount, digest, digest, expectedState),
+      env.DB.prepare(
+        `INSERT INTO admin_audit_log (
+           id, actor_user_id, actor_role, action, target_type, target_id,
+           reason_code, reason, before_json, after_json, created_at
+         )
+         SELECT ?, ?, ?, 'federated_quorum_reject', 'federated_quorum', ?, ?, ?, ?, ?, ?
+         WHERE changes() = ?`,
+      ).bind(
+        auditId,
+        principal.actorUserId,
+        principal.actorRole,
+        digest,
+        reasonCheck.value.reason_code,
+        reasonCheck.value.reason,
+        JSON.stringify({ quorum_state: currentState, vote_count: currentCount }),
+        JSON.stringify({ quorum_state: "rejected", vote_count: currentCount }),
+        ts,
+        expectedVoteCount,
+      ),
+    ]);
+    if ((batchRes[0]?.meta?.changes ?? 0) !== expectedVoteCount) {
+      return { ok: false, status: 409, error: "quorum_cas_mismatch" };
+    }
+  } else {
+    const batchRes = await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO admin_audit_log (
+           id, actor_user_id, actor_role, action, target_type, target_id,
+           reason_code, reason, before_json, after_json, created_at
+         )
+         SELECT ?, ?, ?, 'federated_quorum_ack_conflict', 'federated_quorum', ?, ?, ?, ?, ?, ?
+         WHERE (SELECT COUNT(*) FROM federated_quorum_votes WHERE submission_digest = ?) = ?
+           AND EXISTS (
+             SELECT 1 FROM federated_quorum_votes
+             WHERE submission_digest = ? AND quorum_state = 'quorum_conflict'
+           )`,
+      ).bind(
+        auditId,
+        principal.actorUserId,
+        principal.actorRole,
+        digest,
+        reasonCheck.value.reason_code,
+        reasonCheck.value.reason,
+        JSON.stringify({ quorum_state: currentState, vote_count: currentCount }),
+        JSON.stringify({ quorum_state: currentState, vote_count: currentCount, acknowledged: true }),
+        ts,
+        digest,
+        expectedVoteCount,
+        digest,
+      ),
+    ]);
+    if ((batchRes[0]?.meta?.changes ?? 0) !== 1) {
+      return { ok: false, status: 409, error: "quorum_cas_mismatch" };
+    }
+  }
+
+  return {
+    ok: true,
+    submission_digest: digest,
+    action,
+    previous_state: currentState,
+    quorum_state: nextState,
+    vote_count: currentCount,
   };
 }
 
@@ -997,6 +1388,18 @@ export async function handlePostFederatedAttestation(
 
   if (!swarm) {
     return jsonWithHeaders({ ok: false, error: "swarm_not_found" }, 404);
+  }
+  const volCheck = await checkAttestationVolumeCap(env, swarm.id, { incrementCount: 1, nowMs });
+  if (!volCheck.ok) {
+    return jsonWithHeaders(
+      {
+        ok: false,
+        error: volCheck.error,
+        tripped_read_only: volCheck.tripped_read_only,
+        cap: volCheck.cap,
+      },
+      429,
+    );
   }
   if (
     swarm.status === "moderating" ||

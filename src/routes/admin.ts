@@ -3,8 +3,20 @@
  * Authenticated Admin & Steward Control Plane HTTP router (`/api/v1/admin/*`).
  *
  * Routes:
- *   - GET  /api/v1/admin/escalations                          (`ops:read`)
+ *   - GET  /api/v1/admin/escalations                          (`ops:read`, read-only)
  *   - GET  /api/v1/admin/pulse                                (`ops:read`)
+ *   - GET  /api/v1/admin/flags                                (`ops:read`)
+ *   - POST / PUT /api/v1/admin/flags/:key                     (`admin:full`)
+ *   - GET  /api/v1/admin/abuse-steward-holds                  (`steward:moderate` [`moderation`] / `admin:full`)
+ *   - POST /api/v1/admin/abuse-steward-holds/:swarm_id/resolve (`steward:moderate` [`moderation`] / `admin:full`)
+ *   - GET  /api/v1/admin/maintenance/state                    (`ops:read`)
+ *   - POST /api/v1/admin/maintenance/coalesce-and-refresh     (`admin:full`, 30s cooldown)
+ *   - GET  /api/v1/admin/batch-heats                          (`ops:read`)
+ *   - GET  /api/v1/admin/batch-heats/:heat_id                 (`ops:read`)
+ *   - GET  /api/v1/admin/federated-quorum                     (`ops:read`, includes inactive op votes)
+ *   - POST /api/v1/admin/federated-quorum/:digest/resolve     (`admin:full`, CAS, no promote bypass)
+ *   - GET  /api/v1/admin/audit-log                            (`admin:full`)
+ *   - GET  /api/v1/admin/stewards                             (`admin:full`)
  *   - POST /api/v1/admin/swarms/:id/moderate                  (`steward:moderate` / `admin:full`)
  *   - POST /api/v1/admin/cred/clawback                        (`admin:full`)
  *   - POST /api/v1/admin/users/:id/moderate                   (`admin:full`)
@@ -12,34 +24,47 @@
  *   - POST /api/v1/admin/external-solutions/:id/resolve       (`steward:moderate`)
  *   - POST /api/v1/admin/bounties/:id/verify-sponsor          (`admin:full`)
  *   - POST /api/v1/admin/broadcasts/:id/decision              (`steward:moderate`)
- *   - POST / PUT /api/v1/admin/flags/:key                     (`admin:full`)
  *   - POST /api/v1/admin/og/rerender                          (`admin:full`)
- *   - GET  /api/v1/admin/federated-operators                  (`ops:read`)
+ *   - GET  /api/v1/admin/federated-operators                  (`ops:read`, masked below `admin:full`)
  *   - POST /api/v1/admin/federated-operators                  (`admin:full`)
  *   - POST /api/v1/admin/federated-operators/:id/revoke       (`admin:full`)
  */
 
-import type { Env } from "../types";
+import type { Env, HubQueueMessage } from "../types";
 import { authenticateAdminRequest } from "../lib/adminAuth";
 import {
   DEFAULT_ESCALATION_LIMIT,
   clawbackCred,
   decideBroadcast,
+  getAdminBatchHeatDetail,
   getAdminEscalations,
   getAdminPulse,
+  getMaintenanceState,
+  listAbuseStewardHolds,
+  listAdminAuditLog,
+  listAdminBatchHeats,
+  listAdminFlags,
+  listAdminStewards,
   moderateSwarm,
   moderateUser,
+  recordOgRerenderAudit,
+  resolveAbuseStewardHold,
   resolveExternalSolution,
   resolveProvisionalChallenge,
+  runManualMaintenance,
   setSystemFlag,
+  validateAuditReason,
   verifySponsorBounty,
 } from "../lib/adminControl";
 import { jsonWithHeaders } from "../lib/auth";
 import {
+  listAdminFederatedQuorums,
   listFederatedOperators,
   registerFederatedOperator,
+  resolveFederatedQuorumConflict,
   revokeFederatedOperator,
 } from "../lib/federatedQuorum";
+import { checkOgRenderVolumeCap } from "../lib/spendGuard";
 
 const MAX_ADMIN_BODY_BYTES = 32 * 1024;
 
@@ -143,7 +168,7 @@ export async function handleAdminRoute(
         ? Number.parseInt(limitRaw, 10)
         : DEFAULT_ESCALATION_LIMIT;
 
-    const feed = await getAdminEscalations(env, sinceCursor, limit, nowMs);
+    const feed = await getAdminEscalations(env, sinceCursor, limit, nowMs, auth.principal);
     if (!feed.ok) {
       return jsonWithHeaders({ ok: false, error: feed.error }, feed.status);
     }
@@ -342,7 +367,22 @@ export async function handleAdminRoute(
     return jsonWithHeaders(res, 200, "no-store");
   }
 
-  // 10. POST/PUT /api/v1/admin/flags/:key
+  // 10a. GET /api/v1/admin/flags
+  if (segments.length === 1 && segments[0] === "flags") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+    }
+    const auth = await authenticateAdminRequest(request, env, rawBody, {
+      requiredScope: "ops:read",
+      nowMs,
+    });
+    if (!auth.ok) return auth.response;
+
+    const flagsRes = await listAdminFlags(env);
+    return jsonWithHeaders(flagsRes, 200, "no-store");
+  }
+
+  // 10b. POST/PUT /api/v1/admin/flags/:key
   if (segments.length === 2 && segments[0] === "flags" && segments[1]) {
     if (request.method !== "POST" && request.method !== "PUT") {
       return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
@@ -363,7 +403,7 @@ export async function handleAdminRoute(
     return jsonWithHeaders(res, 200, "no-store");
   }
 
-  // 11. POST /api/v1/admin/og/rerender — re-enqueue verified notable_results for OG PNG rendering
+  // 11. POST /api/v1/admin/og/rerender — audited, chunked sendBatch re-enqueue
   if (segments.length === 2 && segments[0] === "og" && segments[1] === "rerender") {
     if (request.method !== "POST") {
       return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
@@ -374,21 +414,56 @@ export async function handleAdminRoute(
     });
     if (!auth.ok) return auth.response;
 
+    const json = parseJsonObjectText(rawBody);
+    if (!json.ok) return json.response;
+
+    const reasonCheck = validateAuditReason(json.data);
+    if (!reasonCheck.ok) {
+      return jsonWithHeaders({ ok: false, error: reasonCheck.error }, reasonCheck.status);
+    }
+
     const rows = await env.DB.prepare(
       `SELECT id FROM notable_results ORDER BY created_at DESC LIMIT 200`,
     ).all<{ id: string }>();
-    const ids = (rows.results ?? []).map((r) => r.id);
+    const allIds = (rows.results ?? []).map((r) => r.id);
+    const ogBudget = await checkOgRenderVolumeCap(env, nowMs);
+    const ids = allIds.slice(0, ogBudget.remaining);
+    const skippedForCap = Math.max(0, allIds.length - ids.length);
     const ogQueue = env.HUB_OG_QUEUE ?? env.HUB_SYNC_QUEUE;
-    if (ogQueue) {
-      for (const id of ids) {
-        await ogQueue.send({
-          kind: "render_og_png",
-          notable_result_id: id,
-          enqueued_at: nowMs,
-        });
+    const OG_BATCH_CHUNK_SIZE = 100;
+    if (ogQueue && ids.length > 0) {
+      for (let i = 0; i < ids.length; i += OG_BATCH_CHUNK_SIZE) {
+        const chunk = ids.slice(i, i + OG_BATCH_CHUNK_SIZE);
+        const messages: MessageSendRequest<HubQueueMessage>[] = chunk.map((id) => ({
+          body: {
+            kind: "render_og_png",
+            notable_result_id: id,
+            enqueued_at: nowMs,
+          },
+        }));
+        if (typeof ogQueue.sendBatch === "function") {
+          await ogQueue.sendBatch(messages);
+        } else {
+          for (const msg of messages) {
+            await ogQueue.send(msg.body);
+          }
+        }
       }
     }
-    return jsonWithHeaders({ ok: true, enqueued: ids.length, ids }, 200, "no-store");
+    await recordOgRerenderAudit(env, auth.principal, reasonCheck.value, ids, nowMs);
+    return jsonWithHeaders(
+      {
+        ok: true,
+        enqueued: ids.length,
+        ids,
+        capped: skippedForCap > 0,
+        skipped_for_cap: skippedForCap,
+        og_cap_24h: ogBudget.cap,
+        og_used_24h: ogBudget.used_24h,
+      },
+      200,
+      "no-store",
+    );
   }
 
   // 12. GET / POST /api/v1/admin/federated-operators
@@ -400,7 +475,9 @@ export async function handleAdminRoute(
       });
       if (!auth.ok) return auth.response;
 
-      const res = await listFederatedOperators(env);
+      const res = await listFederatedOperators(env, {
+        includeInternal: auth.principal.scopes.has("admin:full"),
+      });
       return jsonWithHeaders(res, 200, "no-store");
     }
     if (request.method === "POST") {
@@ -445,6 +522,244 @@ export async function handleAdminRoute(
     if (!res.ok) {
       return jsonWithHeaders({ ok: false, error: res.error }, res.status);
     }
+    return jsonWithHeaders(res, 200, "no-store");
+  }
+
+  // 14. GET /api/v1/admin/abuse-steward-holds
+  if (segments.length === 1 && segments[0] === "abuse-steward-holds") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+    }
+    const auth = await authenticateAdminRequest(request, env, rawBody, {
+      requiredScope: "steward:moderate",
+      requiredStewardScopes: ["moderation"],
+      nowMs,
+    });
+    if (!auth.ok) return auth.response;
+
+    const res = await listAbuseStewardHolds(env);
+    return jsonWithHeaders(res, 200, "no-store");
+  }
+
+  // 15. POST /api/v1/admin/abuse-steward-holds/:swarm_id/resolve
+  if (
+    segments.length === 3 &&
+    segments[0] === "abuse-steward-holds" &&
+    segments[2] === "resolve" &&
+    segments[1]
+  ) {
+    if (request.method !== "POST") {
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+    }
+    const auth = await authenticateAdminRequest(request, env, rawBody, {
+      requiredScope: "steward:moderate",
+      requiredStewardScopes: ["moderation"],
+      nowMs,
+    });
+    if (!auth.ok) return auth.response;
+
+    const json = parseJsonObjectText(rawBody);
+    if (!json.ok) return json.response;
+
+    const res = await resolveAbuseStewardHold(env, auth.principal, segments[1], json.data, nowMs);
+    if (!res.ok) {
+      return jsonWithHeaders({ ok: false, error: res.error }, res.status);
+    }
+    return jsonWithHeaders(res, 200, "no-store");
+  }
+
+  // 16. GET /api/v1/admin/maintenance/state
+  if (segments.length === 2 && segments[0] === "maintenance" && segments[1] === "state") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+    }
+    const auth = await authenticateAdminRequest(request, env, rawBody, {
+      requiredScope: "ops:read",
+      nowMs,
+    });
+    if (!auth.ok) return auth.response;
+
+    const res = await getMaintenanceState(env, nowMs);
+    return jsonWithHeaders(res, 200, "no-store");
+  }
+
+  // 17. POST /api/v1/admin/maintenance/coalesce-and-refresh
+  if (
+    segments.length === 2 &&
+    segments[0] === "maintenance" &&
+    segments[1] === "coalesce-and-refresh"
+  ) {
+    if (request.method !== "POST") {
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+    }
+    const auth = await authenticateAdminRequest(request, env, rawBody, {
+      requiredScope: "admin:full",
+      nowMs,
+    });
+    if (!auth.ok) return auth.response;
+
+    const json = parseJsonObjectText(rawBody);
+    if (!json.ok) return json.response;
+
+    const res = await runManualMaintenance(env, auth.principal, json.data, nowMs);
+    if (!res.ok) {
+      const extraHeaders =
+        res.status === 429 && res.detail ? { "Retry-After": res.detail } : undefined;
+      return jsonWithHeaders(
+        {
+          ok: false,
+          error: res.error,
+          ...(res.detail ? { retry_after_seconds: Number.parseInt(res.detail, 10) } : {}),
+        },
+        res.status,
+        "no-store",
+        extraHeaders,
+      );
+    }
+    return jsonWithHeaders(res, 200, "no-store");
+  }
+
+  // 18. GET /api/v1/admin/batch-heats
+  if (segments.length === 1 && segments[0] === "batch-heats") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+    }
+    const auth = await authenticateAdminRequest(request, env, rawBody, {
+      requiredScope: "ops:read",
+      nowMs,
+    });
+    if (!auth.ok) return auth.response;
+
+    const url = new URL(request.url);
+    const limitRaw = url.searchParams.get("limit");
+    const limit =
+      limitRaw && /^\d+$/.test(limitRaw) ? Number.parseInt(limitRaw, 10) : 50;
+    const res = await listAdminBatchHeats(env, {
+      swarmId: url.searchParams.get("swarm_id"),
+      slug: url.searchParams.get("slug"),
+      limit,
+    });
+    return jsonWithHeaders(res, 200, "no-store");
+  }
+
+  // 19. GET /api/v1/admin/batch-heats/:heat_id
+  if (segments.length === 2 && segments[0] === "batch-heats" && segments[1]) {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+    }
+    const auth = await authenticateAdminRequest(request, env, rawBody, {
+      requiredScope: "ops:read",
+      nowMs,
+    });
+    if (!auth.ok) return auth.response;
+
+    const res = await getAdminBatchHeatDetail(env, segments[1]);
+    if (!res.ok) {
+      return jsonWithHeaders({ ok: false, error: res.error }, res.status);
+    }
+    return jsonWithHeaders(res, 200, "no-store");
+  }
+
+  // 20. GET /api/v1/admin/federated-quorum
+  if (segments.length === 1 && segments[0] === "federated-quorum") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+    }
+    const auth = await authenticateAdminRequest(request, env, rawBody, {
+      requiredScope: "ops:read",
+      nowMs,
+    });
+    if (!auth.ok) return auth.response;
+
+    const url = new URL(request.url);
+    const limitRaw = url.searchParams.get("limit");
+    const limit =
+      limitRaw && /^\d+$/.test(limitRaw) ? Number.parseInt(limitRaw, 10) : 50;
+    const res = await listAdminFederatedQuorums(env, {
+      state: url.searchParams.get("state"),
+      swarmId: url.searchParams.get("swarm_id"),
+      digest: url.searchParams.get("digest"),
+      limit,
+    });
+    if (!res.ok) {
+      return jsonWithHeaders({ ok: false, error: res.error }, res.status);
+    }
+    return jsonWithHeaders(res, 200, "no-store");
+  }
+
+  // 21. POST /api/v1/admin/federated-quorum/:digest/resolve
+  if (
+    segments.length === 3 &&
+    segments[0] === "federated-quorum" &&
+    segments[2] === "resolve" &&
+    segments[1]
+  ) {
+    if (request.method !== "POST") {
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+    }
+    const auth = await authenticateAdminRequest(request, env, rawBody, {
+      requiredScope: "admin:full",
+      nowMs,
+    });
+    if (!auth.ok) return auth.response;
+
+    const json = parseJsonObjectText(rawBody);
+    if (!json.ok) return json.response;
+
+    const res = await resolveFederatedQuorumConflict(
+      env,
+      auth.principal,
+      segments[1],
+      json.data,
+      nowMs,
+    );
+    if (!res.ok) {
+      return jsonWithHeaders({ ok: false, error: res.error }, res.status);
+    }
+    return jsonWithHeaders(res, 200, "no-store");
+  }
+
+  // 22. GET /api/v1/admin/audit-log
+  if (segments.length === 1 && segments[0] === "audit-log") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+    }
+    const auth = await authenticateAdminRequest(request, env, rawBody, {
+      requiredScope: "admin:full",
+      nowMs,
+    });
+    if (!auth.ok) return auth.response;
+
+    const url = new URL(request.url);
+    const limitRaw = url.searchParams.get("limit");
+    const limit =
+      limitRaw && /^\d+$/.test(limitRaw) ? Number.parseInt(limitRaw, 10) : 50;
+    const res = await listAdminAuditLog(env, {
+      since: url.searchParams.get("since"),
+      limit,
+      action: url.searchParams.get("action"),
+      targetType: url.searchParams.get("target_type"),
+      targetId: url.searchParams.get("target_id"),
+      actorUserId: url.searchParams.get("actor_user_id"),
+    });
+    if (!res.ok) {
+      return jsonWithHeaders({ ok: false, error: res.error }, res.status);
+    }
+    return jsonWithHeaders(res, 200, "no-store");
+  }
+
+  // 23. GET /api/v1/admin/stewards
+  if (segments.length === 1 && segments[0] === "stewards") {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+    }
+    const auth = await authenticateAdminRequest(request, env, rawBody, {
+      requiredScope: "admin:full",
+      nowMs,
+    });
+    if (!auth.ok) return auth.response;
+
+    const res = await listAdminStewards(env);
     return jsonWithHeaders(res, 200, "no-store");
   }
 

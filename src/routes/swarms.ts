@@ -12,6 +12,7 @@
  */
 
 import { loadSystemFlags } from "../db/client";
+import { parseOwnerAdminGithubIds } from "../lib/adminAuth";
 import { jsonWithHeaders, verifyHumanMutation } from "../lib/auth";
 import {
   buildBountyPublicView,
@@ -891,6 +892,7 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
   }
 
   const user = guard.session.user;
+  const isOwnerAdmin = parseOwnerAdminGithubIds(env.OWNER_ADMIN_GITHUB_IDS).has(user.github_id);
   const repoRaw =
     typeof body.repo_full_name === "string" && body.repo_full_name.trim().length > 0
       ? body.repo_full_name.trim()
@@ -898,12 +900,12 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
 
   const isPathA = repoRaw !== null;
   if (isPathA) {
-    if (!user.is_admin && user.eligibility_tier !== "ranked_eligible") {
+    if (!isOwnerAdmin && user.eligibility_tier !== "ranked_eligible") {
       return jsonWithHeaders({ ok: false, error: "ranked_eligibility_required" }, 403);
     }
   } else {
     if (
-      !user.is_admin &&
+      !isOwnerAdmin &&
       user.eligibility_tier !== "voter_eligible" &&
       user.eligibility_tier !== "ranked_eligible"
     ) {
@@ -1527,7 +1529,8 @@ async function handlePauseSwarm(request: Request, env: Env, swarmKey: string): P
   }
 
   const user = guard.session.user;
-  if (!user.is_admin && swarm.creator_user_id !== user.id) {
+  const isOwnerAdmin = parseOwnerAdminGithubIds(env.OWNER_ADMIN_GITHUB_IDS).has(user.github_id);
+  if (!isOwnerAdmin && swarm.creator_user_id !== user.id) {
     return jsonWithHeaders({ ok: false, error: "forbidden" }, 403);
   }
 
@@ -1538,7 +1541,7 @@ async function handlePauseSwarm(request: Request, env: Env, swarmKey: string): P
 
   await applyKillSwitch(env.DB, swarm.id, {
     actorUserId: user.id,
-    actorType: user.is_admin ? "admin" : "maintainer",
+    actorType: isOwnerAdmin ? "admin" : "maintainer",
     reason,
     publicSummary: "Swarm paused by maintainer.",
     targetStatus: "paused",
@@ -1572,7 +1575,8 @@ async function handleCreateBounty(request: Request, env: Env, swarmKey: string):
   }
 
   const user = guard.session.user;
-  if (!user.is_admin && user.eligibility_tier !== "ranked_eligible") {
+  const isOwnerAdmin = parseOwnerAdminGithubIds(env.OWNER_ADMIN_GITHUB_IDS).has(user.github_id);
+  if (!isOwnerAdmin && user.eligibility_tier !== "ranked_eligible") {
     return jsonWithHeaders({ ok: false, error: "ranked_eligibility_required" }, 403);
   }
 

@@ -1091,6 +1091,13 @@ export async function handleAuthLogout(request: Request, env: Env): Promise<Resp
   return jsonWithHeaders({ ok: true }, 200, "no-store", headers);
 }
 
+const VALID_AUTH_STEWARD_SCOPES = new Set([
+  "domain_lean4",
+  "domain_empirical",
+  "editorial",
+  "moderation",
+]);
+
 export async function handleAuthMe(request: Request, env: Env): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
@@ -1107,12 +1114,43 @@ export async function handleAuthMe(request: Request, env: Env): Promise<Response
     return jsonWithHeaders({ ok: false, authenticated: false, error: "unauthorized" }, 401);
   }
 
+  const user = auth.session.user;
+  const ownerIds = getOwnerAdminIds(env.OWNER_ADMIN_GITHUB_IDS);
+  const isOwnerAdmin = ownerIds.has(user.github_id);
+
+  const roleRows = await env.DB.prepare(
+    "SELECT scope FROM steward_roles WHERE user_id = ? ORDER BY scope ASC",
+  )
+    .bind(user.id)
+    .all<{ scope: string }>();
+
+  const stewardScopes: string[] = [];
+  for (const row of roleRows.results ?? []) {
+    if (VALID_AUTH_STEWARD_SCOPES.has(row.scope)) {
+      stewardScopes.push(row.scope);
+    }
+  }
+
+  const adminScopes: string[] = isOwnerAdmin
+    ? ["ops:read", "steward:moderate", "admin:full"]
+    : stewardScopes.length > 0
+      ? ["ops:read", "steward:moderate"]
+      : [];
+
   const csrfToken = await deriveCsrfToken(auth.sessionId, signingKey);
   return jsonWithHeaders(
     {
       ok: true,
       authenticated: true,
-      user: auth.session.user,
+      user: {
+        ...user,
+        is_admin: isOwnerAdmin,
+      },
+      authz: {
+        is_owner_admin: isOwnerAdmin,
+        admin_scopes: adminScopes,
+        steward_scopes: stewardScopes,
+      },
       csrf_token: csrfToken,
     },
     200,

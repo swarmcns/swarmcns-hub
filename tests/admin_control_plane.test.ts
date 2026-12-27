@@ -473,9 +473,19 @@ describe("S2-06 Admin & Steward Control Plane", () => {
     expect(page1.next_cursor).toBeTruthy();
     expect(page1.total_unreviewed).toBe(22);
     expect(page1.backlog_warning).toBe(true);
-    expect(page1.circuit_breaker.tripped).toBe(true);
+    // GET /api/v1/admin/escalations is strictly read-only and must NOT trip the circuit-breaker.
+    expect(page1.circuit_breaker.tripped).toBe(false);
+    expect(page1.circuit_breaker.already_paused).toBe(false);
 
-    // Circuit-breaker paused registrations and broadcasts automatically.
+    const rtBefore = await buildPublicRuntimeStatus(env, nowMs);
+    expect(rtBefore.registrations_paused).toBe(false);
+    expect(rtBefore.broadcast_paused).toBe(false);
+
+    // Explicitly invoking the circuit-breaker (cron/mutation hook) pauses both flags atomically.
+    const firstTrip = await checkAndTripBacklogCircuitBreaker(env, nowMs);
+    expect(firstTrip.tripped).toBe(true);
+    expect(firstTrip.already_paused).toBe(false);
+
     const rt = await buildPublicRuntimeStatus(env, nowMs);
     expect(rt.registrations_paused).toBe(true);
     expect(rt.broadcast_paused).toBe(true);

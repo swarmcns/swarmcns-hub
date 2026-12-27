@@ -14,6 +14,25 @@ export type SystemFlagKey =
   | "auto_rotation_paused"
   | "read_only_mode";
 
+export type AbuseTuningFlagKey =
+  | "abuse_quarantine_k"
+  | "abuse_hard_pause_multiplier"
+  | "abuse_steward_hold_min_watchers";
+
+export type SpendGuardFlagKey =
+  | "max_daily_attestations_global"
+  | "max_daily_attestations_per_swarm"
+  | "max_daily_og_renders_global"
+  | "auto_trip_read_only_on_volume_spike";
+
+export type AdminFlagKey = SystemFlagKey | AbuseTuningFlagKey | SpendGuardFlagKey;
+
+export interface UserAuthz {
+  is_owner_admin: boolean;
+  admin_scopes: string[];
+  steward_scopes: string[];
+}
+
 export interface SystemFlags {
   broadcast_mode: BroadcastMode;
   broadcast_paused: boolean;

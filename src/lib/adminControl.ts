@@ -15,6 +15,8 @@
 
 import { clearRuntimeStatusCache, getRuntimeStatus, loadSystemFlags } from "../db/client";
 import type {
+  AbuseTuningFlagKey,
+  AdminFlagKey,
   BroadcastMode,
   EligibilityTier,
   Env,
@@ -23,8 +25,8 @@ import type {
   SystemFlagKey,
   SystemFlags,
 } from "../types";
-import type { AdminPrincipal, StewardScope } from "./adminAuth";
-import { enqueueCoalesceDebounced, pickCounterShard } from "./counters";
+import { canViewAbuseHolds, type AdminPrincipal, type StewardScope } from "./adminAuth";
+import { coalesceCounterShards, enqueueCoalesceDebounced, pickCounterShard } from "./counters";
 import {
   CRED_POINTS,
   DAY_MS,
@@ -35,7 +37,14 @@ import {
 } from "./cred";
 import { base64UrlDecode, base64UrlEncode, decodeUtf8Strict, encodeUtf8 } from "./crypto";
 import { purgeHubEdgeCache } from "./edgeCache";
-import { invalidateRollupWatermarks } from "./rollups";
+import { invalidateRollupWatermarks, refreshAllRollups } from "./rollups";
+import {
+  SPEND_GUARD_FLAG_KEYS,
+  SPEND_GUARD_NUMERIC_BOUNDS,
+  type SpendVolumeSnapshot,
+  getSpendVolumeSnapshot,
+  loadSpendGuardConfig,
+} from "./spendGuard";
 
 export const BACKLOG_CIRCUIT_BREAKER_THRESHOLD = 20;
 export const FRIVOLOUS_CHALLENGE_PENALTY = -15;
@@ -43,6 +52,8 @@ export const FRIVOLOUS_COOLDOWN_DAYS = 14;
 export const CRON_STALE_MS = 45 * 60 * 1000;
 export const MAX_ESCALATION_LIMIT = 100;
 export const DEFAULT_ESCALATION_LIMIT = 50;
+export const MAINTENANCE_COOLDOWN_MS = 30_000;
+export const MAINTENANCE_COOLDOWN_KEY = "manual_maintenance_cooldown";
 
 export const SYSTEM_FLAG_KEYS: readonly SystemFlagKey[] = Object.freeze([
   "broadcast_mode",
@@ -55,13 +66,40 @@ export const SYSTEM_FLAG_KEYS: readonly SystemFlagKey[] = Object.freeze([
   "read_only_mode",
 ]);
 
-const SYSTEM_FLAG_KEY_SET: ReadonlySet<string> = new Set(SYSTEM_FLAG_KEYS);
+export const ABUSE_TUNING_FLAG_KEYS: readonly AbuseTuningFlagKey[] = Object.freeze([
+  "abuse_quarantine_k",
+  "abuse_hard_pause_multiplier",
+  "abuse_steward_hold_min_watchers",
+]);
+
+export const ADMIN_FLAG_KEYS: readonly AdminFlagKey[] = Object.freeze([
+  ...SYSTEM_FLAG_KEYS,
+  ...ABUSE_TUNING_FLAG_KEYS,
+  ...SPEND_GUARD_FLAG_KEYS,
+]);
+
+const ABUSE_TUNING_BOUNDS: Readonly<
+  Record<AbuseTuningFlagKey, { min: number; max: number; integer: boolean; defaultValue: number }>
+> = Object.freeze({
+  abuse_quarantine_k: { min: 0.5, max: 100, integer: false, defaultValue: 2 },
+  abuse_hard_pause_multiplier: { min: 1, max: 50, integer: false, defaultValue: 2 },
+  abuse_steward_hold_min_watchers: { min: 0, max: 1_000_000, integer: true, defaultValue: 100 },
+});
+
+const ADMIN_FLAG_KEY_SET: ReadonlySet<string> = new Set(ADMIN_FLAG_KEYS);
+const ABUSE_TUNING_KEY_SET: ReadonlySet<string> = new Set(ABUSE_TUNING_FLAG_KEYS);
+const SPEND_NUMERIC_KEY_SET: ReadonlySet<string> = new Set([
+  "max_daily_attestations_global",
+  "max_daily_attestations_per_swarm",
+  "max_daily_og_renders_global",
+]);
 const REASON_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{1,63}$/;
 
 export type PulseHealth = "GREEN" | "AMBER" | "RED";
 
 export type EscalationKind =
   | "quarantined_swarm"
+  | "abuse_steward_hold"
   | "escalated_moderation"
   | "open_provisional_challenge"
   | "held_cred_review"
@@ -324,10 +362,13 @@ function decodeEscalationCursor(
 async function countUnreviewedEscalationsByKind(
   db: D1Database,
 ): Promise<Record<EscalationKind, number>> {
-  const [quarantined, escalatedMod, openChal, heldCred, pendingExt, awaitingBc] =
+  const [quarantined, abuseHolds, escalatedMod, openChal, heldCred, pendingExt, awaitingBc] =
     await Promise.all([
       db
         .prepare("SELECT COUNT(*) AS cnt FROM swarms WHERE status = 'quarantined'")
+        .first<{ cnt: number }>(),
+      db
+        .prepare("SELECT COUNT(*) AS cnt FROM abuse_steward_holds")
         .first<{ cnt: number }>(),
       db
         .prepare(
@@ -369,6 +410,7 @@ async function countUnreviewedEscalationsByKind(
 
   return {
     quarantined_swarm: quarantined?.cnt ?? 0,
+    abuse_steward_hold: abuseHolds?.cnt ?? 0,
     escalated_moderation: escalatedMod?.cnt ?? 0,
     open_provisional_challenge: openChal?.cnt ?? 0,
     held_cred_review: heldCred?.cnt ?? 0,
@@ -380,6 +422,7 @@ async function countUnreviewedEscalationsByKind(
 function sumEscalationCounts(counts: Record<EscalationKind, number>): number {
   return (
     counts.quarantined_swarm +
+    counts.abuse_steward_hold +
     counts.escalated_moderation +
     counts.open_provisional_challenge +
     counts.held_cred_review +
@@ -477,13 +520,17 @@ export async function checkAndTripBacklogCircuitBreaker(
 
 /**
  * Pull-based cursor-paginated feed of unreviewed escalations for private `hub-ops`.
+ * Strictly read-only: NEVER mutates `system_flags` or trips the circuit-breaker on GET/HEAD.
  * Orders ascending by `(created_at, id)` so callers advance `next_cursor` monotonically.
+ * Active `abuse_steward_holds` details are returned only to moderation stewards / `admin:full`;
+ * other `ops:read` callers receive the redacted count in `counts_by_kind.abuse_steward_hold`.
  */
 export async function getAdminEscalations(
   env: Pick<Env, "DB">,
   sinceCursor?: string | null,
   limit: number = DEFAULT_ESCALATION_LIMIT,
-  nowMs: number = Date.now(),
+  _nowMs: number = Date.now(),
+  principal?: AdminPrincipal,
 ): Promise<EscalationsFeedResponse | AdminMutationError> {
   const decoded = decodeEscalationCursor(sinceCursor);
   if (!decoded.ok) {
@@ -491,10 +538,20 @@ export async function getAdminEscalations(
   }
   const boundedLimit = Math.min(MAX_ESCALATION_LIMIT, Math.max(1, Math.trunc(limit)));
   const fetchCap = boundedLimit + 1;
+  const includeHoldDetails = principal ? canViewAbuseHolds(principal) : true;
 
-  const counts = await countUnreviewedEscalationsByKind(env.DB);
+  const [counts, currentFlags] = await Promise.all([
+    countUnreviewedEscalationsByKind(env.DB),
+    loadSystemFlags(env.DB),
+  ]);
   const totalUnreviewed = sumEscalationCounts(counts);
-  const circuitBreaker = await checkAndTripBacklogCircuitBreaker(env, nowMs);
+  const alreadyPaused = currentFlags.registrations_paused && currentFlags.broadcast_paused;
+  const circuitBreaker: CircuitBreakerResult = {
+    tripped: false,
+    already_paused: alreadyPaused,
+    unreviewed_count: totalUnreviewed,
+    threshold: BACKLOG_CIRCUIT_BREAKER_THRESHOLD,
+  };
 
   const cursor = decoded.cursor;
 
@@ -515,13 +572,53 @@ export async function getAdminEscalations(
   };
 
   const kSwarm = tableKeyset("swarm:");
+  const kHold = tableKeyset("hold:");
   const kMod = tableKeyset("mod:");
   const kChal = tableKeyset("chal:");
   const kCred = tableKeyset("cred:");
   const kExt = tableKeyset("ext:");
   const kBc = tableKeyset("bc:");
 
-  const [quarantinedRows, modRows, chalRows, credRows, extRows, bcRows] = await Promise.all([
+  const holdRowsPromise = includeHoldDetails
+    ? env.DB.prepare(
+        `SELECT h.swarm_id, h.distinct_eligible_reports, h.threshold, h.hard_pause_threshold,
+                h.active_watchers, h.held_at, h.updated_at,
+                s.slug, s.title, s.status AS swarm_status
+         FROM abuse_steward_holds h
+         INNER JOIN swarms s ON s.id = h.swarm_id
+         WHERE (h.held_at > ? OR (h.held_at = ? AND h.swarm_id > ?))
+         ORDER BY h.held_at ASC, h.swarm_id ASC
+         LIMIT ?`,
+      )
+        .bind(kHold.minTs, kHold.eqTs, kHold.minId, fetchCap)
+        .all<{
+          swarm_id: string;
+          distinct_eligible_reports: number;
+          threshold: number;
+          hard_pause_threshold: number;
+          active_watchers: number;
+          held_at: number;
+          updated_at: number;
+          slug: string;
+          title: string;
+          swarm_status: string;
+        }>()
+    : Promise.resolve({
+        results: [] as Array<{
+          swarm_id: string;
+          distinct_eligible_reports: number;
+          threshold: number;
+          hard_pause_threshold: number;
+          active_watchers: number;
+          held_at: number;
+          updated_at: number;
+          slug: string;
+          title: string;
+          swarm_status: string;
+        }>,
+      });
+
+  const [quarantinedRows, holdRows, modRows, chalRows, credRows, extRows, bcRows] = await Promise.all([
     env.DB.prepare(
       `SELECT id, slug, title, repo_full_name, mode, updated_at
        FROM swarms
@@ -539,6 +636,7 @@ export async function getAdminEscalations(
         mode: string;
         updated_at: number;
       }>(),
+    holdRowsPromise,
     env.DB.prepare(
       `SELECT m.id, m.target_type, m.target_id, m.action, m.public_summary, m.reason, m.created_at
        FROM moderation_log m
@@ -659,6 +757,25 @@ export async function getAdminEscalations(
       created_at: r.updated_at,
       summary: `Quarantined swarm: ${r.title} (${r.slug})`,
       metadata: { slug: r.slug, repo_full_name: r.repo_full_name, mode: r.mode },
+    });
+  }
+  for (const r of holdRows.results) {
+    allItems.push({
+      id: `hold:${r.swarm_id}`,
+      kind: "abuse_steward_hold",
+      target_type: "abuse_steward_hold",
+      target_id: r.swarm_id,
+      created_at: r.held_at,
+      summary: `Abuse steward hold: ${r.title} (${r.slug}) — ${r.distinct_eligible_reports}/${r.threshold} reports (hard pause at ${r.hard_pause_threshold})`,
+      metadata: {
+        slug: r.slug,
+        swarm_status: r.swarm_status,
+        distinct_eligible_reports: r.distinct_eligible_reports,
+        threshold: r.threshold,
+        hard_pause_threshold: r.hard_pause_threshold,
+        active_watchers: r.active_watchers,
+        updated_at: r.updated_at,
+      },
     });
   }
   for (const r of modRows.results) {
@@ -824,6 +941,7 @@ export interface AdminPulseResponse {
       active_rotations: number;
     };
   };
+  volume_guardrails: SpendVolumeSnapshot;
 }
 
 function worstHealth(...statuses: PulseHealth[]): PulseHealth {
@@ -847,7 +965,7 @@ export async function getAdminPulse(
     dbOk = false;
   }
 
-  const [flags, cronRows, counts, driftRows, bcStats, rotRow] = await Promise.all([
+  const [flags, cronRows, counts, driftRows, bcStats, rotRow, volumeGuardrails] = await Promise.all([
     loadSystemFlags(env.DB),
     env.DB.prepare(
       `SELECT job_name, last_status, last_ok_at, last_error, updated_at
@@ -901,6 +1019,7 @@ export async function getAdminPulse(
     env.DB.prepare(
       "SELECT COUNT(*) AS cnt FROM rotation_schedule WHERE status IN ('active', 'veto_preview')",
     ).first<{ cnt: number }>(),
+    getSpendVolumeSnapshot(env.DB, nowMs),
   ]);
 
   // Quadrant 1: Edge / DB / Crons
@@ -932,7 +1051,10 @@ export async function getAdminPulse(
   const circuitBreakerActive = flags.registrations_paused && flags.broadcast_paused && backlogWarning;
   const modStatus: PulseHealth = backlogWarning
     ? "RED"
-    : totalUnreviewed >= 10 || counts.quarantined_swarm > 0 || counts.held_cred_review > 0
+    : totalUnreviewed >= 10 ||
+        counts.quarantined_swarm > 0 ||
+        counts.abuse_steward_hold > 0 ||
+        counts.held_cred_review > 0
       ? "AMBER"
       : "GREEN";
 
@@ -994,6 +1116,7 @@ export async function getAdminPulse(
         active_rotations: rotRow?.cnt ?? 0,
       },
     },
+    volume_guardrails: volumeGuardrails,
   };
 }
 
@@ -1214,12 +1337,53 @@ export async function clawbackCred(
     return { ok: false, status: 404, error: "entry_not_found" };
   }
 
+  const beforeJson = JSON.stringify({
+    entry_id: original.id,
+    user_id: original.user_id,
+    bucket: original.bucket,
+    axis: original.axis,
+    delta: original.delta,
+    settlement_state: original.settlement_state,
+    total_cred: original.before_total_cred,
+    community_cred: original.before_community_cred,
+  });
+
   const revokeParams: Parameters<typeof revokeCredEntry>[1] = {
     entryId,
     actorUserId: principal.actorUserId,
     reasonCode: reasonCheck.value.reason_code,
     reason: reasonCheck.value.reason,
     nowMs,
+    extraAtomicStatements: (compId: string) => [
+      env.DB.prepare(
+        `INSERT INTO admin_audit_log (
+           id, actor_user_id, actor_role, action, target_type, target_id,
+           reason_code, reason, before_json, after_json, evidence_r2_key, created_at
+         )
+         SELECT ?, ?, ?, 'cred_clawback', 'cred_ledger', ?, ?, ?, ?,
+                json_object(
+                  'compensating_entry_id', ?,
+                  'total_cred', u.total_cred,
+                  'community_cred', u.community_cred
+                ),
+                NULL, ?
+         FROM users u
+         WHERE u.id = ?
+           AND EXISTS (SELECT 1 FROM cred_ledger WHERE id = ?)`,
+      ).bind(
+        crypto.randomUUID(),
+        principal.actorUserId,
+        principal.actorRole,
+        entryId,
+        reasonCheck.value.reason_code,
+        reasonCheck.value.reason,
+        beforeJson,
+        compId,
+        nowMs,
+        original.user_id,
+        compId,
+      ),
+    ],
   };
   if (typeof input.idempotency_key === "string" && input.idempotency_key.trim().length > 0) {
     revokeParams.idempotencyKey = input.idempotency_key.trim();
@@ -1228,34 +1392,6 @@ export async function clawbackCred(
   const res = await revokeCredEntry(env, revokeParams);
   if (!res.ok || !res.balances) {
     return { ok: false, status: 404, error: res.error ?? "clawback_failed" };
-  }
-
-  // Record private admin_audit_log entry for the committed clawback.
-  if (!res.already_revoked) {
-    await buildAdminAuditStatement(env.DB, {
-      principal,
-      action: "cred_clawback",
-      targetType: "cred_ledger",
-      targetId: entryId,
-      reasonCode: reasonCheck.value.reason_code,
-      reason: reasonCheck.value.reason,
-      beforeObj: {
-        entry_id: original.id,
-        user_id: original.user_id,
-        bucket: original.bucket,
-        axis: original.axis,
-        delta: original.delta,
-        settlement_state: original.settlement_state,
-        total_cred: original.before_total_cred,
-        community_cred: original.before_community_cred,
-      },
-      afterObj: {
-        compensating_entry_id: res.compensating_entry_id,
-        total_cred: res.balances.total_cred,
-        community_cred: res.balances.community_cred,
-      },
-      nowMs,
-    }).run();
   }
 
   await purgeHubEdgeCache(env as Env);
@@ -1392,6 +1528,8 @@ export async function moderateUser(
     if (requestedTier === "suspended") {
       nextAccountState = "suspended";
       stmts.push(env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(user.id));
+    } else if (user.account_state === "suspended") {
+      nextAccountState = "active";
     }
     stmts.push(
       env.DB.prepare(
@@ -1776,6 +1914,15 @@ export async function resolveExternalSolution(
       ? input.forked_formalization_swarm_id.trim()
       : null;
 
+  if (forkedSwarmId !== null) {
+    const forkedSwarm = await env.DB.prepare("SELECT id FROM swarms WHERE id = ?")
+      .bind(forkedSwarmId)
+      .first<{ id: string }>();
+    if (!forkedSwarm) {
+      return { ok: false, status: 400, error: "forked_swarm_not_found" };
+    }
+  }
+
   const claim = await env.DB.prepare(
     `SELECT c.id, c.swarm_id, c.reporter_user_id, c.citation_url, c.citation_source,
             c.external_published_at, c.summary, c.status,
@@ -2104,6 +2251,66 @@ export async function decideBroadcast(
   };
 }
 
+export async function listAdminFlags(env: Pick<Env, "DB">): Promise<{
+  ok: true;
+  flags: Record<string, boolean | number | BroadcastMode>;
+  rows: Array<{
+    key: string;
+    value: boolean | number | BroadcastMode | string;
+    value_json: string;
+    reason: string | null;
+    updated_by: string | null;
+    updated_at: number;
+  }>;
+}> {
+  const [publicFlags, spendConfig, rawRows] = await Promise.all([
+    loadSystemFlags(env.DB),
+    loadSpendGuardConfig(env.DB),
+    env.DB.prepare(
+      "SELECT key, value_json, reason, updated_by, updated_at FROM system_flags ORDER BY key ASC",
+    ).all<{
+      key: string;
+      value_json: string;
+      reason: string | null;
+      updated_by: string | null;
+      updated_at: number;
+    }>(),
+  ]);
+
+  const flags: Record<string, boolean | number | BroadcastMode> = {
+    ...publicFlags,
+    abuse_quarantine_k: ABUSE_TUNING_BOUNDS.abuse_quarantine_k.defaultValue,
+    abuse_hard_pause_multiplier: ABUSE_TUNING_BOUNDS.abuse_hard_pause_multiplier.defaultValue,
+    abuse_steward_hold_min_watchers: ABUSE_TUNING_BOUNDS.abuse_steward_hold_min_watchers.defaultValue,
+    ...spendConfig,
+  };
+
+  const rows = (rawRows.results ?? []).map((r) => {
+    let parsed: boolean | number | BroadcastMode | string = r.value_json;
+    try {
+      const v: unknown = JSON.parse(r.value_json);
+      if (typeof v === "boolean" || typeof v === "number" || typeof v === "string") {
+        parsed = v;
+        if (ABUSE_TUNING_KEY_SET.has(r.key) && typeof v === "number" && Number.isFinite(v)) {
+          flags[r.key] = v;
+        }
+      }
+    } catch {
+      parsed = r.value_json;
+    }
+    return {
+      key: r.key,
+      value: parsed,
+      value_json: r.value_json,
+      reason: r.reason,
+      updated_by: r.updated_by,
+      updated_at: r.updated_at,
+    };
+  });
+
+  return { ok: true, flags, rows };
+}
+
 export async function setSystemFlag(
   env: Pick<Env, "DB">,
   principal: AdminPrincipal,
@@ -2113,36 +2320,94 @@ export async function setSystemFlag(
 ): Promise<
   | {
       ok: true;
-      key: SystemFlagKey;
-      value: boolean | BroadcastMode;
-      previous_value: boolean | BroadcastMode;
+      key: AdminFlagKey;
+      value: boolean | number | BroadcastMode;
+      previous_value: boolean | number | BroadcastMode;
     }
   | AdminMutationError
 > {
   const reasonCheck = validateAuditReason(input);
   if (!reasonCheck.ok) return reasonCheck;
 
-  if (!SYSTEM_FLAG_KEY_SET.has(key)) {
+  if (!ADMIN_FLAG_KEY_SET.has(key)) {
     return { ok: false, status: 400, error: "invalid_flag_key" };
   }
-  const flagKey = key as SystemFlagKey;
+  const flagKey = key as AdminFlagKey;
   const rawValue = input.value;
 
-  let nextValue: boolean | BroadcastMode;
+  let nextValue: boolean | number | BroadcastMode;
+  let previousValue: boolean | number | BroadcastMode;
+
   if (flagKey === "broadcast_mode") {
     if (rawValue !== "approval_required" && rawValue !== "auto_publish") {
       return { ok: false, status: 400, error: "invalid_flag_value" };
     }
+    const currentFlags = await loadSystemFlags(env.DB);
+    previousValue = currentFlags.broadcast_mode;
+    nextValue = rawValue;
+  } else if (ABUSE_TUNING_KEY_SET.has(flagKey)) {
+    const tuningKey = flagKey as AbuseTuningFlagKey;
+    const bounds = ABUSE_TUNING_BOUNDS[tuningKey];
+    if (
+      typeof rawValue !== "number" ||
+      !Number.isFinite(rawValue) ||
+      (bounds.integer && !Number.isInteger(rawValue)) ||
+      rawValue < bounds.min ||
+      rawValue > bounds.max
+    ) {
+      return { ok: false, status: 400, error: "invalid_flag_value" };
+    }
+    const existingRow = await env.DB.prepare(
+      "SELECT value_json FROM system_flags WHERE key = ?",
+    )
+      .bind(tuningKey)
+      .first<{ value_json: string }>();
+    previousValue = bounds.defaultValue;
+    if (existingRow) {
+      try {
+        const parsed: unknown = JSON.parse(existingRow.value_json);
+        if (typeof parsed === "number" && Number.isFinite(parsed)) {
+          previousValue = parsed;
+        }
+      } catch {
+        previousValue = bounds.defaultValue;
+      }
+    }
+    nextValue = rawValue;
+  } else if (SPEND_NUMERIC_KEY_SET.has(flagKey)) {
+    const spendKey = flagKey as
+      | "max_daily_attestations_global"
+      | "max_daily_attestations_per_swarm"
+      | "max_daily_og_renders_global";
+    const bounds = SPEND_GUARD_NUMERIC_BOUNDS[spendKey];
+    if (
+      typeof rawValue !== "number" ||
+      !Number.isFinite(rawValue) ||
+      !Number.isInteger(rawValue) ||
+      rawValue < bounds.min ||
+      rawValue > bounds.max
+    ) {
+      return { ok: false, status: 400, error: "invalid_flag_value" };
+    }
+    const curCfg = await loadSpendGuardConfig(env.DB);
+    previousValue = curCfg[spendKey];
+    nextValue = rawValue;
+  } else if (flagKey === "auto_trip_read_only_on_volume_spike") {
+    if (typeof rawValue !== "boolean") {
+      return { ok: false, status: 400, error: "invalid_flag_value" };
+    }
+    const curCfg = await loadSpendGuardConfig(env.DB);
+    previousValue = curCfg.auto_trip_read_only_on_volume_spike;
     nextValue = rawValue;
   } else {
     if (typeof rawValue !== "boolean") {
       return { ok: false, status: 400, error: "invalid_flag_value" };
     }
+    const currentFlags = await loadSystemFlags(env.DB);
+    previousValue = currentFlags[flagKey as Exclude<SystemFlagKey, "broadcast_mode">];
     nextValue = rawValue;
   }
 
-  const currentFlags = await loadSystemFlags(env.DB);
-  const previousValue = currentFlags[flagKey];
   const valueJson = JSON.stringify(nextValue);
 
   await env.DB.batch([
@@ -2177,4 +2442,714 @@ export async function setSystemFlag(
     value: nextValue,
     previous_value: previousValue,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1–3 Admin Control Plane Read & Maintenance Handlers
+// ---------------------------------------------------------------------------
+
+export async function listAbuseStewardHolds(env: Pick<Env, "DB">): Promise<{
+  ok: true;
+  holds: Array<{
+    swarm_id: string;
+    slug: string;
+    title: string;
+    swarm_status: string;
+    mode: string;
+    distinct_eligible_reports: number;
+    threshold: number;
+    hard_pause_threshold: number;
+    active_watchers: number;
+    held_at: number;
+    updated_at: number;
+  }>;
+}> {
+  const res = await env.DB.prepare(
+    `SELECT h.swarm_id, s.slug, s.title, s.status AS swarm_status, s.mode,
+            h.distinct_eligible_reports, h.threshold, h.hard_pause_threshold,
+            h.active_watchers, h.held_at, h.updated_at
+     FROM abuse_steward_holds h
+     INNER JOIN swarms s ON s.id = h.swarm_id
+     ORDER BY h.held_at ASC, h.swarm_id ASC
+     LIMIT 200`,
+  ).all<{
+    swarm_id: string;
+    slug: string;
+    title: string;
+    swarm_status: string;
+    mode: string;
+    distinct_eligible_reports: number;
+    threshold: number;
+    hard_pause_threshold: number;
+    active_watchers: number;
+    held_at: number;
+    updated_at: number;
+  }>();
+  return { ok: true, holds: res.results ?? [] };
+}
+
+export async function resolveAbuseStewardHold(
+  env: Pick<Env, "DB"> & { HUB_ORIGIN?: string | undefined },
+  principal: AdminPrincipal,
+  swarmId: string,
+  input: Record<string, unknown>,
+  nowMs: number = Date.now(),
+): Promise<
+  | { ok: true; swarm_id: string; action: "dismiss_hold" | "quarantine"; swarm_status: string }
+  | AdminMutationError
+> {
+  const reasonCheck = validateAuditReason(input);
+  if (!reasonCheck.ok) return reasonCheck;
+
+  const action = typeof input.action === "string" ? input.action.trim() : "";
+  if (action !== "dismiss_hold" && action !== "quarantine") {
+    return { ok: false, status: 400, error: "invalid_hold_action" };
+  }
+
+  const hold = await env.DB.prepare(
+    `SELECT h.swarm_id, h.distinct_eligible_reports, h.threshold, h.hard_pause_threshold,
+            h.active_watchers, s.slug, s.repo_full_name, s.status AS swarm_status
+     FROM abuse_steward_holds h
+     INNER JOIN swarms s ON s.id = h.swarm_id
+     WHERE h.swarm_id = ?`,
+  )
+    .bind(swarmId)
+    .first<{
+      swarm_id: string;
+      distinct_eligible_reports: number;
+      threshold: number;
+      hard_pause_threshold: number;
+      active_watchers: number;
+      slug: string;
+      repo_full_name: string | null;
+      swarm_status: string;
+    }>();
+
+  if (!hold) {
+    return { ok: false, status: 404, error: "steward_hold_not_found" };
+  }
+
+  const actorType = principal.scopes.has("admin:full") ? "admin" : "steward";
+  const nextStatus = action === "quarantine" ? "quarantined" : hold.swarm_status;
+  // Chain `WHERE changes() = 1` strictly from Statement 0 (DELETE) so concurrent racers
+  // commit 0 duplicate audit or moderation_log rows.
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare("DELETE FROM abuse_steward_holds WHERE swarm_id = ?").bind(swarmId),
+    env.DB.prepare(
+      `INSERT INTO admin_audit_log (
+         id, actor_user_id, actor_role, action, target_type, target_id,
+         reason_code, reason, before_json, after_json, evidence_r2_key, created_at
+       )
+       SELECT ?, ?, ?, ?, 'abuse_steward_hold', ?, ?, ?, ?, ?, NULL, ?
+       WHERE changes() = 1`,
+    ).bind(
+      crypto.randomUUID(),
+      principal.actorUserId,
+      principal.actorRole,
+      `resolve_abuse_steward_hold:${action}`,
+      swarmId,
+      reasonCheck.value.reason_code,
+      reasonCheck.value.reason,
+      JSON.stringify({
+        held: true,
+        swarm_status: hold.swarm_status,
+        distinct_eligible_reports: hold.distinct_eligible_reports,
+        threshold: hold.threshold,
+        hard_pause_threshold: hold.hard_pause_threshold,
+      }),
+      JSON.stringify({ held: false, action, swarm_status: nextStatus }),
+      nowMs,
+    ),
+  ];
+
+  if (action === "quarantine") {
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE swarms SET status = 'quarantined', updated_at = ?
+         WHERE id = ? AND changes() = 1`,
+      ).bind(nowMs, swarmId),
+      env.DB.prepare(
+        `INSERT INTO moderation_log (
+           id, target_type, target_id, action, visibility, public_summary,
+           actor_type, actor_user_id, reason, evidence_r2_key, created_at
+         )
+         SELECT ?, 'swarm', ?, 'quarantine', 'admin_only', NULL, ?, ?, ?, NULL, ?
+         WHERE changes() = 1`,
+      ).bind(
+        crypto.randomUUID(),
+        swarmId,
+        actorType,
+        principal.actorUserId,
+        reasonCheck.value.reason,
+        nowMs,
+      ),
+    );
+  } else {
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO moderation_log (
+           id, target_type, target_id, action, visibility, public_summary,
+           actor_type, actor_user_id, reason, evidence_r2_key, created_at
+         )
+         SELECT ?, 'swarm', ?, 'restore', 'admin_only', NULL, ?, ?, ?, NULL, ?
+         WHERE changes() = 1`,
+      ).bind(
+        crypto.randomUUID(),
+        swarmId,
+        actorType,
+        principal.actorUserId,
+        reasonCheck.value.reason,
+        nowMs,
+      ),
+    );
+  }
+
+  const batchResults = await env.DB.batch(stmts);
+  if ((batchResults[0]?.meta?.changes ?? 0) !== 1) {
+    return { ok: false, status: 409, error: "steward_hold_already_resolved" };
+  }
+
+  await purgeHubEdgeCache(env as Env, {
+    swarmId,
+    slug: hold.slug,
+    ...(hold.repo_full_name ? { repoFullName: hold.repo_full_name } : {}),
+  });
+  await invalidateRollupWatermarks(env.DB);
+
+  return {
+    ok: true,
+    swarm_id: swarmId,
+    action,
+    swarm_status: nextStatus,
+  };
+}
+
+export async function getMaintenanceState(
+  env: Pick<Env, "DB">,
+  nowMs: number = Date.now(),
+): Promise<{
+  ok: true;
+  watermarks: Array<{
+    rollup_name: string;
+    last_source_ts: number;
+    source_row_count: number;
+    refreshed_at: number;
+  }>;
+  counter_shards: {
+    entity_count: number;
+    shard_count: number;
+    net_delta: number;
+    abs_delta: number;
+    sample_entities: Array<{
+      entity_type: string;
+      entity_id: string;
+      metric: string;
+      shard_count: number;
+      net_delta: number;
+    }>;
+  };
+  last_manual_maintenance_at: number | null;
+  cooldown_ms: number;
+  cooldown_remaining_ms: number;
+  volume_guardrails: SpendVolumeSnapshot;
+}> {
+  const [wmRows, shardAgg, shardSamples, volumeGuardrails] = await Promise.all([
+    env.DB.prepare(
+      `SELECT rollup_name, last_source_ts, source_row_count, refreshed_at
+       FROM rollup_watermarks
+       ORDER BY rollup_name ASC`,
+    ).all<{
+      rollup_name: string;
+      last_source_ts: number;
+      source_row_count: number;
+      refreshed_at: number;
+    }>(),
+    env.DB.prepare(
+      `SELECT COUNT(DISTINCT entity_id) AS entity_count,
+              COUNT(*) AS shard_count,
+              COALESCE(SUM(delta), 0) AS net_delta,
+              COALESCE(SUM(ABS(delta)), 0) AS abs_delta
+       FROM counter_shards
+       WHERE delta != 0`,
+    ).first<{
+      entity_count: number;
+      shard_count: number;
+      net_delta: number;
+      abs_delta: number;
+    }>(),
+    env.DB.prepare(
+      `SELECT entity_type, entity_id, metric,
+              COUNT(*) AS shard_count,
+              SUM(delta) AS net_delta
+       FROM counter_shards
+       WHERE delta != 0
+       GROUP BY entity_type, entity_id, metric
+       ORDER BY ABS(SUM(delta)) DESC, entity_id ASC
+       LIMIT 20`,
+    ).all<{
+      entity_type: string;
+      entity_id: string;
+      metric: string;
+      shard_count: number;
+      net_delta: number;
+    }>(),
+    getSpendVolumeSnapshot(env.DB, nowMs),
+  ]);
+
+  let lastManualAt: number | null = null;
+  const watermarks = (wmRows.results ?? []).filter((w) => {
+    if (w.rollup_name === MAINTENANCE_COOLDOWN_KEY) {
+      lastManualAt = w.refreshed_at;
+      return false;
+    }
+    return true;
+  });
+
+  const cooldownRemainingMs =
+    lastManualAt !== null
+      ? Math.max(0, lastManualAt + MAINTENANCE_COOLDOWN_MS - nowMs)
+      : 0;
+
+  return {
+    ok: true,
+    watermarks,
+    counter_shards: {
+      entity_count: shardAgg?.entity_count ?? 0,
+      shard_count: shardAgg?.shard_count ?? 0,
+      net_delta: shardAgg?.net_delta ?? 0,
+      abs_delta: shardAgg?.abs_delta ?? 0,
+      sample_entities: shardSamples.results ?? [],
+    },
+    last_manual_maintenance_at: lastManualAt,
+    cooldown_ms: MAINTENANCE_COOLDOWN_MS,
+    cooldown_remaining_ms: cooldownRemainingMs,
+    volume_guardrails: volumeGuardrails,
+  };
+}
+
+export async function runManualMaintenance(
+  env: Pick<Env, "DB">,
+  principal: AdminPrincipal,
+  input: Record<string, unknown>,
+  nowMs: number = Date.now(),
+): Promise<
+  | {
+      ok: true;
+      coalesce: Awaited<ReturnType<typeof coalesceCounterShards>>;
+      rollups: Awaited<ReturnType<typeof refreshAllRollups>>;
+      cooldown_ms: number;
+      next_allowed_at: number;
+    }
+  | AdminMutationError
+> {
+  const reasonCheck = validateAuditReason(input);
+  if (!reasonCheck.ok) return reasonCheck;
+
+  const ts = Math.trunc(nowMs);
+  const cutoff = ts - MAINTENANCE_COOLDOWN_MS;
+
+  // Atomic 30s D1 cooldown mutex via rollup_watermarks so double-clicks cannot race.
+  const lockRes = await env.DB.prepare(
+    `INSERT INTO rollup_watermarks (rollup_name, last_source_ts, source_row_count, refreshed_at)
+     VALUES (?, ?, 1, ?)
+     ON CONFLICT(rollup_name) DO UPDATE SET
+       last_source_ts = excluded.last_source_ts,
+       source_row_count = rollup_watermarks.source_row_count + 1,
+       refreshed_at = excluded.refreshed_at
+     WHERE rollup_watermarks.refreshed_at <= ?`,
+  )
+    .bind(MAINTENANCE_COOLDOWN_KEY, ts, ts, cutoff)
+    .run();
+
+  if ((lockRes.meta?.changes ?? 0) !== 1) {
+    const cur = await env.DB.prepare(
+      "SELECT refreshed_at FROM rollup_watermarks WHERE rollup_name = ?",
+    )
+      .bind(MAINTENANCE_COOLDOWN_KEY)
+      .first<{ refreshed_at: number }>();
+    const retryAfterMs = Math.max(1000, (cur?.refreshed_at ?? ts) + MAINTENANCE_COOLDOWN_MS - ts);
+    return {
+      ok: false,
+      status: 429,
+      error: "maintenance_cooldown_active",
+      detail: String(Math.ceil(retryAfterMs / 1000)),
+    };
+  }
+
+  const coalesce = await coalesceCounterShards(env.DB, { nowMs: ts });
+  const rollups = await refreshAllRollups(env.DB, ts);
+
+  await buildAdminAuditStatement(env.DB, {
+    principal,
+    action: "maintenance:coalesce_and_refresh",
+    targetType: "maintenance",
+    targetId: "coalesce_and_refresh",
+    reasonCode: reasonCheck.value.reason_code,
+    reason: reasonCheck.value.reason,
+    beforeObj: null,
+    afterObj: {
+      entities_processed: coalesce.entities_processed,
+      shards_coalesced: coalesce.shards_coalesced,
+      leaderboard_rows_written: rollups.leaderboard.rollup_rows_written,
+      rig_rows_written: rollups.rigs.rollup_rows_written,
+    },
+    nowMs: ts,
+  }).run();
+
+  return {
+    ok: true,
+    coalesce,
+    rollups,
+    cooldown_ms: MAINTENANCE_COOLDOWN_MS,
+    next_allowed_at: ts + MAINTENANCE_COOLDOWN_MS,
+  };
+}
+
+export async function listAdminBatchHeats(
+  env: Pick<Env, "DB">,
+  filters: { swarmId?: string | null; slug?: string | null; limit?: number } = {},
+): Promise<{
+  ok: true;
+  heats: Array<{
+    heat_id: string;
+    swarm_id: string;
+    swarm_slug: string | null;
+    swarm_title: string | null;
+    epoch_pack_id: string;
+    merkle_root: string;
+    manifest_sha256: string;
+    entry_count: number;
+    runner_environment: string;
+    run_id: number;
+    run_attempt: number;
+    r2_manifest_key: string;
+    attested_at: number;
+    linked_submission_count: number;
+  }>;
+}> {
+  const swarmId = filters.swarmId?.trim() || null;
+  const slug = filters.slug?.trim() || null;
+  const boundedLimit = Math.min(200, Math.max(1, Math.trunc(filters.limit ?? 50)));
+
+  const res = await env.DB.prepare(
+    `SELECT bh.heat_id, bh.swarm_id, s.slug AS swarm_slug, s.title AS swarm_title,
+            bh.epoch_pack_id, bh.merkle_root, bh.manifest_sha256, bh.entry_count,
+            bh.runner_environment, bh.run_id, bh.run_attempt, bh.r2_manifest_key,
+            bh.attested_at,
+            (SELECT COUNT(*) FROM submissions sub WHERE sub.batch_heat_id = bh.heat_id) AS linked_submission_count
+     FROM batch_heats bh
+     LEFT JOIN swarms s ON s.id = bh.swarm_id
+     WHERE (? IS NULL OR bh.swarm_id = ?)
+       AND (? IS NULL OR s.slug = ? COLLATE NOCASE)
+     ORDER BY bh.attested_at DESC, bh.heat_id ASC
+     LIMIT ?`,
+  )
+    .bind(swarmId, swarmId, slug, slug, boundedLimit)
+    .all<{
+      heat_id: string;
+      swarm_id: string;
+      swarm_slug: string | null;
+      swarm_title: string | null;
+      epoch_pack_id: string;
+      merkle_root: string;
+      manifest_sha256: string;
+      entry_count: number;
+      runner_environment: string;
+      run_id: number;
+      run_attempt: number;
+      r2_manifest_key: string;
+      attested_at: number;
+      linked_submission_count: number;
+    }>();
+
+  return { ok: true, heats: res.results ?? [] };
+}
+
+export async function getAdminBatchHeatDetail(
+  env: Pick<Env, "DB" | "ARTIFACTS">,
+  heatId: string,
+): Promise<
+  | {
+      ok: true;
+      heat: Record<string, unknown>;
+      submissions: Array<Record<string, unknown>>;
+      r2_manifest: {
+        key: string;
+        exists: boolean;
+        size: number | null;
+        etag: string | null;
+        uploaded: string | null;
+        content_type: string | null;
+      };
+    }
+  | AdminMutationError
+> {
+  const heat = await env.DB.prepare(
+    `SELECT bh.heat_id, bh.swarm_id, s.slug AS swarm_slug, s.title AS swarm_title,
+            bh.epoch_pack_id, bh.merkle_root, bh.manifest_sha256, bh.entry_count,
+            bh.runner_environment, bh.run_id, bh.run_attempt, bh.r2_manifest_key,
+            bh.attested_at
+     FROM batch_heats bh
+     LEFT JOIN swarms s ON s.id = bh.swarm_id
+     WHERE bh.heat_id = ?`,
+  )
+    .bind(heatId)
+    .first<Record<string, unknown> & { r2_manifest_key: string }>();
+
+  if (!heat) {
+    return { ok: false, status: 404, error: "batch_heat_not_found" };
+  }
+
+  const subsRes = await env.DB.prepare(
+    `SELECT sub.id, sub.user_id, u.handle, sub.pr_number, sub.commit_sha,
+            sub.eval_trust, sub.verdict, sub.passed, sub.primary_metric_value,
+            sub.weight_class, sub.status, sub.attested_at, sub.verified_at
+     FROM submissions sub
+     LEFT JOIN users u ON u.id = sub.user_id
+     WHERE sub.batch_heat_id = ?
+     ORDER BY sub.pr_number ASC, sub.id ASC
+     LIMIT 200`,
+  )
+    .bind(heatId)
+    .all<Record<string, unknown>>();
+
+  let r2Manifest: {
+    key: string;
+    exists: boolean;
+    size: number | null;
+    etag: string | null;
+    uploaded: string | null;
+    content_type: string | null;
+  } = {
+    key: heat.r2_manifest_key,
+    exists: false,
+    size: null,
+    etag: null,
+    uploaded: null,
+    content_type: null,
+  };
+
+  if (env.ARTIFACTS && typeof env.ARTIFACTS.head === "function") {
+    try {
+      const obj = await env.ARTIFACTS.head(heat.r2_manifest_key);
+      if (obj) {
+        r2Manifest = {
+          key: heat.r2_manifest_key,
+          exists: true,
+          size: obj.size,
+          etag: obj.httpEtag ?? obj.etag ?? null,
+          uploaded: obj.uploaded ? obj.uploaded.toISOString() : null,
+          content_type: obj.httpMetadata?.contentType ?? null,
+        };
+      }
+    } catch {
+      r2Manifest.exists = false;
+    }
+  }
+
+  return {
+    ok: true,
+    heat,
+    submissions: subsRes.results ?? [],
+    r2_manifest: r2Manifest,
+  };
+}
+
+export async function listAdminAuditLog(
+  env: Pick<Env, "DB">,
+  filters: {
+    since?: string | null;
+    limit?: number;
+    action?: string | null;
+    targetType?: string | null;
+    targetId?: string | null;
+    actorUserId?: string | null;
+  } = {},
+): Promise<
+  | {
+      ok: true;
+      entries: Array<{
+        id: string;
+        actor_user_id: string | null;
+        actor_handle: string | null;
+        actor_role: string;
+        action: string;
+        target_type: string;
+        target_id: string;
+        reason_code: string;
+        reason: string;
+        before_json: string | null;
+        after_json: string | null;
+        evidence_r2_key: string | null;
+        created_at: number;
+      }>;
+      next_cursor: string | null;
+      has_more: boolean;
+    }
+  | AdminMutationError
+> {
+  const decoded = decodeEscalationCursor(filters.since);
+  if (!decoded.ok) {
+    return { ok: false, status: 400, error: "invalid_cursor" };
+  }
+  const boundedLimit = Math.min(200, Math.max(1, Math.trunc(filters.limit ?? 50)));
+  const action = filters.action?.trim() || null;
+  const targetType = filters.targetType?.trim() || null;
+  const targetId = filters.targetId?.trim() || null;
+  const actorUserId = filters.actorUserId?.trim() || null;
+  const cur = decoded.cursor;
+
+  const res = await env.DB.prepare(
+    `SELECT a.id, a.actor_user_id, u.handle AS actor_handle, a.actor_role,
+            a.action, a.target_type, a.target_id, a.reason_code, a.reason,
+            a.before_json, a.after_json, a.evidence_r2_key, a.created_at
+     FROM admin_audit_log a
+     LEFT JOIN users u ON u.id = a.actor_user_id
+     WHERE (? IS NULL OR a.action = ?)
+       AND (? IS NULL OR a.target_type = ?)
+       AND (? IS NULL OR a.target_id = ?)
+       AND (? IS NULL OR a.actor_user_id = ?)
+       AND (? IS NULL OR a.created_at < ? OR (a.created_at = ? AND a.id < ?))
+     ORDER BY a.created_at DESC, a.id DESC
+     LIMIT ?`,
+  )
+    .bind(
+      action,
+      action,
+      targetType,
+      targetType,
+      targetId,
+      targetId,
+      actorUserId,
+      actorUserId,
+      cur ? cur.t : null,
+      cur ? cur.t : 0,
+      cur ? cur.t : 0,
+      cur ? cur.id : "",
+      boundedLimit + 1,
+    )
+    .all<{
+      id: string;
+      actor_user_id: string | null;
+      actor_handle: string | null;
+      actor_role: string;
+      action: string;
+      target_type: string;
+      target_id: string;
+      reason_code: string;
+      reason: string;
+      before_json: string | null;
+      after_json: string | null;
+      evidence_r2_key: string | null;
+      created_at: number;
+    }>();
+
+  const rows = res.results ?? [];
+  const hasMore = rows.length > boundedLimit;
+  const page = hasMore ? rows.slice(0, boundedLimit) : rows;
+  const last = page[page.length - 1];
+  const nextCursor = hasMore && last ? encodeEscalationCursor(last.created_at, last.id) : null;
+
+  return {
+    ok: true,
+    entries: page,
+    next_cursor: nextCursor,
+    has_more: hasMore,
+  };
+}
+
+export async function listAdminStewards(env: Pick<Env, "DB">): Promise<{
+  ok: true;
+  stewards: Array<{
+    user_id: string;
+    github_id: number;
+    handle: string;
+    display_name: string | null;
+    account_state: string;
+    eligibility_tier: string;
+    scopes: string[];
+    grants: Array<{
+      scope: string;
+      granted_by: string | null;
+      created_at: number;
+    }>;
+  }>;
+}> {
+  const res = await env.DB.prepare(
+    `SELECT sr.user_id, sr.scope, sr.granted_by, sr.created_at,
+            u.github_id, u.handle, u.display_name, u.account_state, u.eligibility_tier
+     FROM steward_roles sr
+     INNER JOIN users u ON u.id = sr.user_id
+     ORDER BY u.handle ASC, sr.scope ASC
+     LIMIT 500`,
+  ).all<{
+    user_id: string;
+    scope: string;
+    granted_by: string | null;
+    created_at: number;
+    github_id: number;
+    handle: string;
+    display_name: string | null;
+    account_state: string;
+    eligibility_tier: string;
+  }>();
+
+  const byUser = new Map<
+    string,
+    {
+      user_id: string;
+      github_id: number;
+      handle: string;
+      display_name: string | null;
+      account_state: string;
+      eligibility_tier: string;
+      scopes: string[];
+      grants: Array<{ scope: string; granted_by: string | null; created_at: number }>;
+    }
+  >();
+
+  for (const r of res.results ?? []) {
+    let entry = byUser.get(r.user_id);
+    if (!entry) {
+      entry = {
+        user_id: r.user_id,
+        github_id: r.github_id,
+        handle: r.handle,
+        display_name: r.display_name,
+        account_state: r.account_state,
+        eligibility_tier: r.eligibility_tier,
+        scopes: [],
+        grants: [],
+      };
+      byUser.set(r.user_id, entry);
+    }
+    entry.scopes.push(r.scope);
+    entry.grants.push({
+      scope: r.scope,
+      granted_by: r.granted_by,
+      created_at: r.created_at,
+    });
+  }
+
+  return { ok: true, stewards: [...byUser.values()] };
+}
+
+export async function recordOgRerenderAudit(
+  env: Pick<Env, "DB">,
+  principal: AdminPrincipal,
+  reason: AuditReason,
+  ids: readonly string[],
+  nowMs: number = Date.now(),
+): Promise<void> {
+  await buildAdminAuditStatement(env.DB, {
+    principal,
+    action: "og_rerender",
+    targetType: "notable_results",
+    targetId: "batch",
+    reasonCode: reason.reason_code,
+    reason: reason.reason,
+    beforeObj: null,
+    afterObj: { enqueued: ids.length, sample_ids: ids.slice(0, 10) },
+    nowMs,
+  }).run();
 }

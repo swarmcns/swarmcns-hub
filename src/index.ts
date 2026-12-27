@@ -257,6 +257,11 @@ export default {
     if (contentType.toLowerCase().includes("text/html")) {
       const nonce = generateCspNonce();
       const headers = applySecurityHeaders(new Headers(assetRes.headers), nonce);
+      if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
+        headers.set("Cache-Control", "no-store");
+        headers.set("Pragma", "no-cache");
+        headers.set("X-Robots-Tag", "noindex, nofollow");
+      }
       return new Response(assetRes.body, {
         status: assetRes.status,
         statusText: assetRes.statusText,

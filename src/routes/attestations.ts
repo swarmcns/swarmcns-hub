@@ -34,6 +34,7 @@ import {
   readBoundedAttestationBody,
   verifyGitHubOidcJwt,
 } from "../lib/oidc";
+import { checkAttestationVolumeCap } from "../lib/spendGuard";
 
 const GITHUB_API_BASE = "https://api.github.com";
 const WEBHOOK_DELIVERY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -1125,6 +1126,20 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
       );
     }
 
+    // 6b. Per-swarm & global 24h volume / spend circuit-breaker guardrail.
+    const volCheck = await checkAttestationVolumeCap(env, swarm.id, { incrementCount: 1, nowMs });
+    if (!volCheck.ok) {
+      return jsonWithHeaders(
+        {
+          ok: false,
+          error: volCheck.error,
+          tripped_read_only: volCheck.tripped_read_only,
+          cap: volCheck.cap,
+        },
+        429,
+      );
+    }
+
     // 7. Server-side GitHub API cross-check via hubFetch (api.github.com ONLY).
     const ghHeaders = await resolveGitHubReaderHeaders(oidc.repository, env, nowMs);
     const repoApi = `${GITHUB_API_BASE}/repos/${oidc.repository}`;
@@ -1963,6 +1978,22 @@ export async function handlePostBatchAttestation(
         403,
         "unpinned_workflow_sha",
         "OIDC job_workflow_sha does not match swarm pinned_workflow_sha",
+      );
+    }
+
+    const volCheck = await checkAttestationVolumeCap(env, swarm.id, {
+      incrementCount: envelope.entries.length,
+      nowMs,
+    });
+    if (!volCheck.ok) {
+      return jsonWithHeaders(
+        {
+          ok: false,
+          error: volCheck.error,
+          tripped_read_only: volCheck.tripped_read_only,
+          cap: volCheck.cap,
+        },
+        429,
       );
     }
 

@@ -352,17 +352,31 @@ describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
     });
     expect(appJsText).toContain("Scheduled Cron Liveness");
 
-    // Owner/Steward /admin route, gating, pulse, kill-switches, and broadcast approvals
+    // Owner/Steward /admin route, scope-aware authz gating, tabs, confirm modal, and Wave 1-3 endpoints
     expect(appJsText).toContain('pathname === "/admin"');
     expect(appJsText).toContain("renderAdminScreen");
-    expect(appJsText).toContain("state.user.is_admin === true");
+    expect(appJsText).toContain("hasAdminAccess()");
+    expect(appJsText).toContain("res.data.authz");
     expect(appJsText).toContain('navLink("/admin", "Admin"');
     expect(appJsText).toContain("Owner / Steward Access Required");
     expect(appJsText).toContain('"/api/v1/admin/pulse"');
     expect(appJsText).toContain('"/api/v1/admin/escalations?limit=25"');
+    expect(appJsText).toContain('"/api/v1/admin/flags"');
     expect(appJsText).toContain('"/api/v1/admin/flags/"');
+    expect(appJsText).toContain('"/api/v1/admin/abuse-steward-holds"');
+    expect(appJsText).toContain('"/api/v1/admin/batch-heats?limit=50"');
+    expect(appJsText).toContain('"/api/v1/admin/federated-quorum?limit=50"');
+    expect(appJsText).toContain('"/api/v1/admin/maintenance/state"');
+    expect(appJsText).toContain('"/api/v1/admin/maintenance/coalesce-and-refresh"');
+    expect(appJsText).toContain('"/api/v1/admin/audit-log?"');
+    expect(appJsText).toContain('"/api/v1/admin/stewards"');
+    expect(appJsText).toContain('"/api/v1/admin/og/rerender"');
     expect(appJsText).toContain('"/api/v1/admin/broadcasts/"');
     expect(appJsText).toContain('"/decision"');
+    expect(appJsText).toContain("openAdminConfirmDialog");
+    expect(appJsText).toContain("admin-confirm-dialog");
+    expect(appJsText).not.toContain("localStorage.setItem(\"token");
+    expect(appJsText).not.toContain("sessionStorage.");
 
     // Zero inline HTML sinks, inline styles, or placeholder strings
     expect(appJsText).not.toContain("TODO");

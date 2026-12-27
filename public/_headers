@@ -3,3 +3,13 @@
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()
+
+/admin
+  Cache-Control: no-store
+  Pragma: no-cache
+  X-Robots-Tag: noindex, nofollow
+
+/admin/*
+  Cache-Control: no-store
+  Pragma: no-cache
+  X-Robots-Tag: noindex, nofollow

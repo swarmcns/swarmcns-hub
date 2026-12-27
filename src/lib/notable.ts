@@ -2,6 +2,7 @@
 
 import type { HubQueueMessage } from "../types";
 import { enqueueBroadcastForNotableResult } from "./broadcasts";
+import { checkOgRenderVolumeCap } from "./spendGuard";
 import { CRED_GUARDRAILS, lookupParCostUsdMicros } from "./cred";
 
 export type NotableKind =
@@ -338,14 +339,28 @@ export async function detectAndRecordNotableResults(
       let enqueuedOg = false;
       const ogQueue = env.HUB_OG_QUEUE ?? env.HUB_SYNC_QUEUE;
       if (ogQueue && typeof ogQueue.send === "function") {
-        await ogQueue.send({
-          kind: "render_og_png",
-          swarm_id: sub.swarm_id,
-          submission_id: sub.id,
-          notable_result_id: id,
-          enqueued_at: nowMs,
-        });
-        enqueuedOg = true;
+        const ogBudget = await checkOgRenderVolumeCap({ DB: env.DB }, nowMs);
+        if (ogBudget.allowed) {
+          await ogQueue.send({
+            kind: "render_og_png",
+            swarm_id: sub.swarm_id,
+            submission_id: sub.id,
+            notable_result_id: id,
+            enqueued_at: nowMs,
+          });
+          enqueuedOg = true;
+        } else {
+          console.warn(
+            JSON.stringify({
+              ts: new Date(nowMs).toISOString(),
+              level: "warn",
+              event: "og_render_daily_cap_reached",
+              notable_result_id: id,
+              used_24h: ogBudget.used_24h,
+              cap: ogBudget.cap,
+            }),
+          );
+        }
       }
 
       // Auto-enqueue eligible verified highlights into broadcast_queue (enforces tier, rate cap & pause flags).
