@@ -9,6 +9,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { bundleWorkerWithWasm, type BundledWorkerWithWasm } from "./helpers/bundleWorker";
 import { applyAllMigrations } from "./helpers/migrations";
 import { clearGitHubAppTokenCache } from "../src/lib/githubAppAuth";
+import { coalesceCounterShards, readEffectiveSwarmCounters } from "../src/lib/counters";
 import { clearJwksCache } from "../src/lib/oidc";
 import {
   buildCspHeader,
@@ -631,6 +632,13 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
     const r2Obj = await r2.get(String(body.r2_proof_key));
     expect(r2Obj).not.toBeNull();
 
+    const preCoalesceDeltas = await readEffectiveSwarmCounters(db, ["sw-ctf"]);
+    expect(preCoalesceDeltas.get("sw-ctf")).toEqual({
+      vote_count: 0,
+      submission_count: 1,
+      verified_submission_count: 1,
+    });
+    await coalesceCounterShards(db, { entityId: "sw-ctf" });
     const swarmRow = await db
       .prepare("SELECT submission_count, verified_submission_count FROM swarms WHERE id = 'sw-ctf'")
       .first<{ submission_count: number; verified_submission_count: number }>();
@@ -916,6 +924,13 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
     const body = (await res.json()) as { status: string };
     expect(body.status).toBe("provisional");
 
+    const preCoalesceDeltas = await readEffectiveSwarmCounters(db, ["sw-lean"]);
+    expect(preCoalesceDeltas.get("sw-lean")).toEqual({
+      vote_count: 0,
+      submission_count: 1,
+      verified_submission_count: 0,
+    });
+    await coalesceCounterShards(db, { entityId: "sw-lean" });
     const swarmRow = await db
       .prepare("SELECT submission_count, verified_submission_count FROM swarms WHERE id = 'sw-lean'")
       .first<{ submission_count: number; verified_submission_count: number }>();

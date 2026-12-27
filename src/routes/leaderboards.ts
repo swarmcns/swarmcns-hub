@@ -4,6 +4,19 @@ import { loadSystemFlags } from "../db/client";
 import { jsonWithHeaders, verifyHumanMutation } from "../lib/auth";
 import { extractRigBadgesFromJson, submitPairwiseVote } from "../lib/cred";
 import type { PairwiseWinner } from "../lib/cred";
+import {
+  canonicalizePublicCacheUrl,
+  checkSearchMissRateLimit,
+  matchEdgeCache,
+  putEdgeCache,
+} from "../lib/edgeCache";
+import {
+  buildSafeFtsQuery,
+  decodeOpaqueCursor,
+  encodeOpaqueCursor,
+  queryDomainRollupsOrRefresh,
+  queryRigRollupsOrRefresh,
+} from "../lib/rollups";
 import type { Env } from "../types";
 
 const VALID_BOARDS = new Set(["global", "domain", "swarm", "rigs"]);
@@ -37,8 +50,8 @@ const VALID_WEIGHT_CLASSES = new Set([
   "local_open_weight",
   "bot_bracket",
 ]);
-const MAX_RIG_SCAN_ROWS = 2000;
 const MAX_SEARCH_QUERY_LEN = 100;
+const MAX_OFFSET_FALLBACK = 1000;
 const VALID_NOTABLE_KINDS = new Set([
   "record_broken",
   "efficiency_upset",
@@ -114,11 +127,39 @@ interface SwarmStandingRow {
   attested_at: number;
 }
 
-interface RigScanRow {
+interface RigCursor {
+  verified_solves: number;
+  median_cost_usd_micros: number | null;
+  rig: string;
+  offset: number;
+}
+
+interface DomainCursor {
+  score: number;
+  verified_count: number;
   user_id: string;
-  rig_json: string;
+  offset: number;
+}
+
+interface GlobalCursor {
+  score: number;
+  user_id: string;
+  offset: number;
+}
+
+interface SwarmStandingCursor {
+  primary_metric_value: number | null;
   verified_cost_usd_micros: number | null;
-  swarm_mode: string;
+  attested_at: number;
+  submission_id: string;
+  offset: number;
+}
+
+function parseCursorOffset(raw: unknown): number {
+  if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) {
+    return raw;
+  }
+  return 0;
 }
 
 function parseUserRigBadges(raw: string): string[] {
@@ -133,18 +174,259 @@ function parseUserRigBadges(raw: string): string[] {
   return [];
 }
 
-function computeMedian(values: number[]): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  if (sorted.length % 2 === 1) {
-    return sorted[mid] ?? null;
-  }
-  const low = sorted[mid - 1];
-  const high = sorted[mid];
-  if (low === undefined || high === undefined) return null;
-  return Math.round((low + high) / 2);
+function parseGlobalCursor(raw: string, axis: string): GlobalCursor | null {
+  const obj = decodeOpaqueCursor(raw);
+  if (!obj || obj.b !== "global" || obj.a !== axis) return null;
+  if (typeof obj.v !== "number" || !Number.isFinite(obj.v)) return null;
+  if (typeof obj.id !== "string" || obj.id.length === 0) return null;
+  return { score: obj.v, user_id: obj.id, offset: parseCursorOffset(obj.o) };
 }
+
+function parseDomainCursor(raw: string, boardKey: string): DomainCursor | null {
+  const obj = decodeOpaqueCursor(raw);
+  if (!obj || obj.b !== "domain" || obj.k !== boardKey) return null;
+  if (typeof obj.v !== "number" || !Number.isFinite(obj.v)) return null;
+  if (typeof obj.vc !== "number" || !Number.isFinite(obj.vc)) return null;
+  if (typeof obj.id !== "string" || obj.id.length === 0) return null;
+  return {
+    score: obj.v,
+    verified_count: obj.vc,
+    user_id: obj.id,
+    offset: parseCursorOffset(obj.o),
+  };
+}
+
+function parseRigCursor(raw: string, scopeKey: string): RigCursor | null {
+  const obj = decodeOpaqueCursor(raw);
+  if (!obj || obj.b !== "rigs" || obj.k !== scopeKey) return null;
+  if (typeof obj.vs !== "number" || !Number.isFinite(obj.vs)) return null;
+  if (obj.mc !== null && (typeof obj.mc !== "number" || !Number.isFinite(obj.mc))) return null;
+  if (typeof obj.r !== "string" || obj.r.length === 0) return null;
+  return {
+    verified_solves: obj.vs,
+    median_cost_usd_micros: obj.mc as number | null,
+    rig: obj.r,
+    offset: parseCursorOffset(obj.o),
+  };
+}
+
+function parseSwarmStandingCursor(raw: string, scopeKey: string): SwarmStandingCursor | null {
+  const obj = decodeOpaqueCursor(raw);
+  if (!obj || obj.b !== "swarm" || obj.k !== scopeKey) return null;
+  if (obj.m !== null && (typeof obj.m !== "number" || !Number.isFinite(obj.m))) return null;
+  if (obj.mc !== null && (typeof obj.mc !== "number" || !Number.isFinite(obj.mc))) return null;
+  if (typeof obj.at !== "number" || !Number.isFinite(obj.at)) return null;
+  if (typeof obj.id !== "string" || obj.id.length === 0) return null;
+  return {
+    primary_metric_value: obj.m as number | null,
+    verified_cost_usd_micros: obj.mc as number | null,
+    attested_at: obj.at,
+    submission_id: obj.id,
+    offset: parseCursorOffset(obj.o),
+  };
+}
+
+const GLOBAL_AXIS_SQL: Readonly<Record<string, string>> = Object.freeze({
+  overall: `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                   eligibility_tier, total_cred AS score,
+                   duelist_cred, builder_cred, skeptic_cred, host_cred,
+                   total_cred, community_cred, rig_badges_json
+            FROM users
+            WHERE is_par_bot = 0 AND account_state != 'suspended'
+            ORDER BY total_cred DESC, id ASC
+            LIMIT ? OFFSET ?`,
+  duelist: `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                   eligibility_tier, duelist_cred AS score,
+                   duelist_cred, builder_cred, skeptic_cred, host_cred,
+                   total_cred, community_cred, rig_badges_json
+            FROM users
+            WHERE is_par_bot = 0 AND account_state != 'suspended'
+            ORDER BY duelist_cred DESC, id ASC
+            LIMIT ? OFFSET ?`,
+  builder: `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                   eligibility_tier, builder_cred AS score,
+                   duelist_cred, builder_cred, skeptic_cred, host_cred,
+                   total_cred, community_cred, rig_badges_json
+            FROM users
+            WHERE is_par_bot = 0 AND account_state != 'suspended'
+            ORDER BY builder_cred DESC, id ASC
+            LIMIT ? OFFSET ?`,
+  skeptic: `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                   eligibility_tier, skeptic_cred AS score,
+                   duelist_cred, builder_cred, skeptic_cred, host_cred,
+                   total_cred, community_cred, rig_badges_json
+            FROM users
+            WHERE is_par_bot = 0 AND account_state != 'suspended'
+            ORDER BY skeptic_cred DESC, id ASC
+            LIMIT ? OFFSET ?`,
+  host: `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                eligibility_tier, host_cred AS score,
+                duelist_cred, builder_cred, skeptic_cred, host_cred,
+                total_cred, community_cred, rig_badges_json
+         FROM users
+         WHERE is_par_bot = 0 AND account_state != 'suspended'
+         ORDER BY host_cred DESC, id ASC
+         LIMIT ? OFFSET ?`,
+});
+
+const GLOBAL_AXIS_CURSOR_SQL: Readonly<Record<string, string>> = Object.freeze({
+  overall: `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                   eligibility_tier, total_cred AS score,
+                   duelist_cred, builder_cred, skeptic_cred, host_cred,
+                   total_cred, community_cred, rig_badges_json
+            FROM users
+            WHERE is_par_bot = 0 AND account_state != 'suspended'
+              AND (total_cred < ? OR (total_cred = ? AND id > ?))
+            ORDER BY total_cred DESC, id ASC
+            LIMIT ?`,
+  duelist: `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                   eligibility_tier, duelist_cred AS score,
+                   duelist_cred, builder_cred, skeptic_cred, host_cred,
+                   total_cred, community_cred, rig_badges_json
+            FROM users
+            WHERE is_par_bot = 0 AND account_state != 'suspended'
+              AND (duelist_cred < ? OR (duelist_cred = ? AND id > ?))
+            ORDER BY duelist_cred DESC, id ASC
+            LIMIT ?`,
+  builder: `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                   eligibility_tier, builder_cred AS score,
+                   duelist_cred, builder_cred, skeptic_cred, host_cred,
+                   total_cred, community_cred, rig_badges_json
+            FROM users
+            WHERE is_par_bot = 0 AND account_state != 'suspended'
+              AND (builder_cred < ? OR (builder_cred = ? AND id > ?))
+            ORDER BY builder_cred DESC, id ASC
+            LIMIT ?`,
+  skeptic: `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                   eligibility_tier, skeptic_cred AS score,
+                   duelist_cred, builder_cred, skeptic_cred, host_cred,
+                   total_cred, community_cred, rig_badges_json
+            FROM users
+            WHERE is_par_bot = 0 AND account_state != 'suspended'
+              AND (skeptic_cred < ? OR (skeptic_cred = ? AND id > ?))
+            ORDER BY skeptic_cred DESC, id ASC
+            LIMIT ?`,
+  host: `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
+                eligibility_tier, host_cred AS score,
+                duelist_cred, builder_cred, skeptic_cred, host_cred,
+                total_cred, community_cred, rig_badges_json
+         FROM users
+         WHERE is_par_bot = 0 AND account_state != 'suspended'
+           AND (host_cred < ? OR (host_cred = ? AND id > ?))
+         ORDER BY host_cred DESC, id ASC
+         LIMIT ?`,
+});
+
+const GLOBAL_AXIS_FTS_SQL: Readonly<Record<string, string>> = Object.freeze({
+  overall: `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
+                   u.eligibility_tier, u.total_cred AS score,
+                   u.duelist_cred, u.builder_cred, u.skeptic_cred, u.host_cred,
+                   u.total_cred, u.community_cred, u.rig_badges_json
+            FROM users u
+            INNER JOIN users_fts f ON f.rowid = u.rowid
+            WHERE u.is_par_bot = 0 AND u.account_state != 'suspended'
+              AND users_fts MATCH ?
+            ORDER BY u.total_cred DESC, u.id ASC
+            LIMIT ? OFFSET ?`,
+  duelist: `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
+                   u.eligibility_tier, u.duelist_cred AS score,
+                   u.duelist_cred, u.builder_cred, u.skeptic_cred, u.host_cred,
+                   u.total_cred, u.community_cred, u.rig_badges_json
+            FROM users u
+            INNER JOIN users_fts f ON f.rowid = u.rowid
+            WHERE u.is_par_bot = 0 AND u.account_state != 'suspended'
+              AND users_fts MATCH ?
+            ORDER BY u.duelist_cred DESC, u.id ASC
+            LIMIT ? OFFSET ?`,
+  builder: `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
+                   u.eligibility_tier, u.builder_cred AS score,
+                   u.duelist_cred, u.builder_cred, u.skeptic_cred, u.host_cred,
+                   u.total_cred, u.community_cred, u.rig_badges_json
+            FROM users u
+            INNER JOIN users_fts f ON f.rowid = u.rowid
+            WHERE u.is_par_bot = 0 AND u.account_state != 'suspended'
+              AND users_fts MATCH ?
+            ORDER BY u.builder_cred DESC, u.id ASC
+            LIMIT ? OFFSET ?`,
+  skeptic: `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
+                   u.eligibility_tier, u.skeptic_cred AS score,
+                   u.duelist_cred, u.builder_cred, u.skeptic_cred, u.host_cred,
+                   u.total_cred, u.community_cred, u.rig_badges_json
+            FROM users u
+            INNER JOIN users_fts f ON f.rowid = u.rowid
+            WHERE u.is_par_bot = 0 AND u.account_state != 'suspended'
+              AND users_fts MATCH ?
+            ORDER BY u.skeptic_cred DESC, u.id ASC
+            LIMIT ? OFFSET ?`,
+  host: `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
+                u.eligibility_tier, u.host_cred AS score,
+                u.duelist_cred, u.builder_cred, u.skeptic_cred, u.host_cred,
+                u.total_cred, u.community_cred, u.rig_badges_json
+         FROM users u
+         INNER JOIN users_fts f ON f.rowid = u.rowid
+         WHERE u.is_par_bot = 0 AND u.account_state != 'suspended'
+           AND users_fts MATCH ?
+         ORDER BY u.host_cred DESC, u.id ASC
+         LIMIT ? OFFSET ?`,
+});
+
+const GLOBAL_AXIS_FTS_CURSOR_SQL: Readonly<Record<string, string>> = Object.freeze({
+  overall: `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
+                   u.eligibility_tier, u.total_cred AS score,
+                   u.duelist_cred, u.builder_cred, u.skeptic_cred, u.host_cred,
+                   u.total_cred, u.community_cred, u.rig_badges_json
+            FROM users u
+            INNER JOIN users_fts f ON f.rowid = u.rowid
+            WHERE u.is_par_bot = 0 AND u.account_state != 'suspended'
+              AND users_fts MATCH ?
+              AND (u.total_cred < ? OR (u.total_cred = ? AND u.id > ?))
+            ORDER BY u.total_cred DESC, u.id ASC
+            LIMIT ?`,
+  duelist: `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
+                   u.eligibility_tier, u.duelist_cred AS score,
+                   u.duelist_cred, u.builder_cred, u.skeptic_cred, u.host_cred,
+                   u.total_cred, u.community_cred, u.rig_badges_json
+            FROM users u
+            INNER JOIN users_fts f ON f.rowid = u.rowid
+            WHERE u.is_par_bot = 0 AND u.account_state != 'suspended'
+              AND users_fts MATCH ?
+              AND (u.duelist_cred < ? OR (u.duelist_cred = ? AND u.id > ?))
+            ORDER BY u.duelist_cred DESC, u.id ASC
+            LIMIT ?`,
+  builder: `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
+                   u.eligibility_tier, u.builder_cred AS score,
+                   u.duelist_cred, u.builder_cred, u.skeptic_cred, u.host_cred,
+                   u.total_cred, u.community_cred, u.rig_badges_json
+            FROM users u
+            INNER JOIN users_fts f ON f.rowid = u.rowid
+            WHERE u.is_par_bot = 0 AND u.account_state != 'suspended'
+              AND users_fts MATCH ?
+              AND (u.builder_cred < ? OR (u.builder_cred = ? AND u.id > ?))
+            ORDER BY u.builder_cred DESC, u.id ASC
+            LIMIT ?`,
+  skeptic: `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
+                   u.eligibility_tier, u.skeptic_cred AS score,
+                   u.duelist_cred, u.builder_cred, u.skeptic_cred, u.host_cred,
+                   u.total_cred, u.community_cred, u.rig_badges_json
+            FROM users u
+            INNER JOIN users_fts f ON f.rowid = u.rowid
+            WHERE u.is_par_bot = 0 AND u.account_state != 'suspended'
+              AND users_fts MATCH ?
+              AND (u.skeptic_cred < ? OR (u.skeptic_cred = ? AND u.id > ?))
+            ORDER BY u.skeptic_cred DESC, u.id ASC
+            LIMIT ?`,
+  host: `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
+                u.eligibility_tier, u.host_cred AS score,
+                u.duelist_cred, u.builder_cred, u.skeptic_cred, u.host_cred,
+                u.total_cred, u.community_cred, u.rig_badges_json
+         FROM users u
+         INNER JOIN users_fts f ON f.rowid = u.rowid
+         WHERE u.is_par_bot = 0 AND u.account_state != 'suspended'
+           AND users_fts MATCH ?
+           AND (u.host_cred < ? OR (u.host_cred = ? AND u.id > ?))
+         ORDER BY u.host_cred DESC, u.id ASC
+         LIMIT ?`,
+});
 
 async function handleDomainLeaderboard(
   env: Env,
@@ -155,97 +437,61 @@ async function handleDomainLeaderboard(
     axis: string;
     windowParam: string;
     weightClass: string | null;
-    qLower: string | null;
+    rawQuery: string;
     limit: number;
     offset: number;
+    rawCursor: string;
   },
 ): Promise<Response> {
-  const { domain, mode, oracle, axis, windowParam, weightClass, qLower, limit, offset } = params;
-  const whereBindings = [
-    domain, domain, domain, domain, domain, domain,
-    mode, mode,
-    oracle, oracle,
-    weightClass, weightClass,
-    axis, axis,
-    qLower, qLower, qLower, qLower,
-  ];
-  const countRow = await env.DB.prepare(
-    `SELECT COUNT(DISTINCT u.id) AS cnt
-     FROM cred_ledger c
-     INNER JOIN users u ON u.id = c.user_id
-     INNER JOIN swarms w ON w.id = c.swarm_id
-     LEFT JOIN submissions s ON s.id = c.submission_id
-     WHERE c.bucket = 'ranked'
-       AND c.settlement_state = 'settled'
-       AND u.is_par_bot = 0
-       AND u.account_state != 'suspended'
-       AND w.status NOT IN ('moderating', 'quarantined', 'removed')
-       AND (
-         ? IS NULL
-         OR (? = 'duels' AND w.mode = 'duel')
-         OR (? = 'lean4' AND w.verification_oracle = 'lean4_kernel')
-         OR (? = 'oss_catalyst' AND w.mode IN ('open_build', 'catalyst'))
-         OR (? = 'bug_hunts' AND (c.axis = 'skeptic' OR w.mode = 'bug_hunt'))
-         OR (? = 'empirical' AND w.verification_oracle = 'empirical_repro')
-       )
-       AND (? IS NULL OR w.mode = ?)
-       AND (? IS NULL OR w.verification_oracle = ?)
-       AND (? IS NULL OR s.weight_class = ?)
-       AND (? = 'overall' OR c.axis = ?)
-       AND (
-         ? IS NULL
-         OR instr(lower(u.handle), ?) > 0
-         OR instr(lower(COALESCE(u.display_name, '')), ?) > 0
-         OR instr(lower(COALESCE(u.rig_badges_json, '')), ?) > 0
-       )`,
-  )
-    .bind(...whereBindings)
-    .first<{ cnt: number }>();
-  const total = Number(countRow?.cnt) || 0;
+  const { domain, mode, oracle, axis, windowParam, weightClass, rawQuery, limit, offset, rawCursor } = params;
+  const cursorScope = `${domain ?? ""}|${mode ?? ""}|${oracle ?? ""}|${weightClass ?? ""}|${axis}`;
+  let cursor: DomainCursor | null = null;
+  if (rawCursor.length > 0) {
+    cursor = parseDomainCursor(rawCursor, cursorScope);
+    if (!cursor) {
+      return jsonWithHeaders({ ok: false, error: "invalid_cursor" }, 400);
+    }
+  }
 
-  const result = await env.DB.prepare(
-    `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
-            u.eligibility_tier,
-            COALESCE(SUM(c.delta), 0) AS score,
-            COUNT(DISTINCT c.submission_id) AS verified_count,
-            u.duelist_cred, u.builder_cred, u.skeptic_cred, u.host_cred,
-            u.total_cred, u.community_cred, u.rig_badges_json
-     FROM cred_ledger c
-     INNER JOIN users u ON u.id = c.user_id
-     INNER JOIN swarms w ON w.id = c.swarm_id
-     LEFT JOIN submissions s ON s.id = c.submission_id
-     WHERE c.bucket = 'ranked'
-       AND c.settlement_state = 'settled'
-       AND u.is_par_bot = 0
-       AND u.account_state != 'suspended'
-       AND w.status NOT IN ('moderating', 'quarantined', 'removed')
-       AND (
-         ? IS NULL
-         OR (? = 'duels' AND w.mode = 'duel')
-         OR (? = 'lean4' AND w.verification_oracle = 'lean4_kernel')
-         OR (? = 'oss_catalyst' AND w.mode IN ('open_build', 'catalyst'))
-         OR (? = 'bug_hunts' AND (c.axis = 'skeptic' OR w.mode = 'bug_hunt'))
-         OR (? = 'empirical' AND w.verification_oracle = 'empirical_repro')
-       )
-       AND (? IS NULL OR w.mode = ?)
-       AND (? IS NULL OR w.verification_oracle = ?)
-       AND (? IS NULL OR s.weight_class = ?)
-       AND (? = 'overall' OR c.axis = ?)
-       AND (
-         ? IS NULL
-         OR instr(lower(u.handle), ?) > 0
-         OR instr(lower(COALESCE(u.display_name, '')), ?) > 0
-         OR instr(lower(COALESCE(u.rig_badges_json, '')), ?) > 0
-       )
-     GROUP BY u.id
-     ORDER BY score DESC, verified_count DESC, u.id ASC
-     LIMIT ? OFFSET ?`,
-  )
-    .bind(...whereBindings, limit, offset)
-    .all<LeaderboardRow>();
+  const ftsQuery = rawQuery.length > 0 ? buildSafeFtsQuery(rawQuery) : null;
+  if (rawQuery.length > 0 && ftsQuery === null) {
+    return jsonWithHeaders(
+      {
+        ok: true,
+        board: "domain",
+        domain,
+        mode,
+        oracle,
+        axis,
+        window: windowParam,
+        weight_class: weightClass,
+        entries: [],
+        total: 0,
+        has_more: false,
+        next_cursor: null,
+        pagination: { limit, offset: 0, count: 0, total: 0, has_more: false, next_cursor: null },
+      },
+      200,
+      "public, max-age=30, stale-while-revalidate=60",
+    );
+  }
 
-  const entries = result.results.map((row, idx) => ({
-    rank: offset + idx + 1,
+  const { rows, total, has_more: hasMore } = await queryDomainRollupsOrRefresh(env.DB, {
+    domain,
+    mode,
+    oracle,
+    axis,
+    weightClass,
+    ftsQuery,
+    limit,
+    offset,
+    cursor,
+    env,
+  });
+
+  const baseOffset = cursor ? cursor.offset : offset;
+  const entries = rows.map((row, idx) => ({
+    rank: baseOffset + idx + 1,
     user_id: row.user_id,
     github_id: row.github_id,
     handle: row.handle,
@@ -263,7 +509,19 @@ async function handleDomainLeaderboard(
     rig_badges: parseUserRigBadges(row.rig_badges_json),
   }));
 
-  const hasMore = offset + entries.length < total;
+  const lastRow = rows.length > 0 ? rows[rows.length - 1] : undefined;
+  const nextCursor =
+    hasMore && lastRow
+      ? encodeOpaqueCursor({
+          b: "domain",
+          k: cursorScope,
+          v: lastRow.score,
+          vc: lastRow.verified_count,
+          id: lastRow.user_id,
+          o: baseOffset + entries.length,
+        })
+      : null;
+
   return jsonWithHeaders(
     {
       ok: true,
@@ -277,7 +535,8 @@ async function handleDomainLeaderboard(
       entries,
       total,
       has_more: hasMore,
-      pagination: { limit, offset, count: entries.length, total, has_more: hasMore },
+      next_cursor: nextCursor,
+      pagination: { limit, offset: baseOffset, count: entries.length, total, has_more: hasMore, next_cursor: nextCursor },
     },
     200,
     "public, max-age=30, stale-while-revalidate=60",
@@ -292,9 +551,10 @@ async function handleSwarmStandings(
     qLower: string | null;
     limit: number;
     offset: number;
+    rawCursor: string;
   },
 ): Promise<Response> {
-  const { swarmRef, weightClass, qLower, limit, offset } = params;
+  const { swarmRef, weightClass, qLower, limit, offset, rawCursor } = params;
   const swarm = await env.DB.prepare(
     `SELECT id, slug, title, status, mode, verification_oracle, metric_name, metric_direction
      FROM swarms
@@ -306,6 +566,15 @@ async function handleSwarmStandings(
 
   if (!swarm || HIDDEN_SWARM_STATUSES.has(swarm.status)) {
     return jsonWithHeaders({ ok: false, error: "swarm_not_found" }, 404);
+  }
+
+  const scopeKey = `${swarm.id}|${swarm.metric_direction}|${weightClass ?? ""}`;
+  let cursor: SwarmStandingCursor | null = null;
+  if (rawCursor.length > 0) {
+    cursor = parseSwarmStandingCursor(rawCursor, scopeKey);
+    if (!cursor) {
+      return jsonWithHeaders({ ok: false, error: "invalid_cursor" }, 400);
+    }
   }
 
   const whereBindings = [
@@ -334,71 +603,210 @@ async function handleSwarmStandings(
     .first<{ cnt: number }>();
   const total = Number(countRow?.cnt) || 0;
 
-  const result =
-    swarm.metric_direction === "minimize"
-      ? await env.DB.prepare(
-          `SELECT s.id AS submission_id, s.user_id, u.handle, u.is_par_bot,
-                  s.pr_number, s.commit_sha, s.weight_class,
-                  s.primary_metric_value, s.verified_cost_usd_micros, s.wall_clock_s,
-                  s.eval_trust, s.telemetry_trust, s.replay_r2_key, s.rig_json,
-                  s.verified_at, s.attested_at
-           FROM submissions s
-           INNER JOIN users u ON u.id = s.user_id
-           WHERE s.swarm_id = ?
-             AND s.status = 'verified'
-             AND u.account_state != 'suspended'
-             AND (? IS NULL OR s.weight_class = ?)
-             AND (
-               ? IS NULL
-               OR instr(lower(u.handle), ?) > 0
-               OR instr(lower(COALESCE(s.rig_json, '')), ?) > 0
-               OR instr(lower(s.weight_class), ?) > 0
-               OR instr(lower(s.commit_sha), ?) > 0
-               OR instr(CAST(s.pr_number AS TEXT), ?) > 0
-             )
-           ORDER BY (s.primary_metric_value IS NULL) ASC,
-                    s.primary_metric_value ASC,
-                    (s.verified_cost_usd_micros IS NULL) ASC,
-                    s.verified_cost_usd_micros ASC,
-                    s.attested_at ASC,
-                    s.id ASC
-           LIMIT ? OFFSET ?`,
-        )
-          .bind(...whereBindings, limit, offset)
-          .all<SwarmStandingRow>()
-      : await env.DB.prepare(
-          `SELECT s.id AS submission_id, s.user_id, u.handle, u.is_par_bot,
-                  s.pr_number, s.commit_sha, s.weight_class,
-                  s.primary_metric_value, s.verified_cost_usd_micros, s.wall_clock_s,
-                  s.eval_trust, s.telemetry_trust, s.replay_r2_key, s.rig_json,
-                  s.verified_at, s.attested_at
-           FROM submissions s
-           INNER JOIN users u ON u.id = s.user_id
-           WHERE s.swarm_id = ?
-             AND s.status = 'verified'
-             AND u.account_state != 'suspended'
-             AND (? IS NULL OR s.weight_class = ?)
-             AND (
-               ? IS NULL
-               OR instr(lower(u.handle), ?) > 0
-               OR instr(lower(COALESCE(s.rig_json, '')), ?) > 0
-               OR instr(lower(s.weight_class), ?) > 0
-               OR instr(lower(s.commit_sha), ?) > 0
-               OR instr(CAST(s.pr_number AS TEXT), ?) > 0
-             )
-           ORDER BY (s.primary_metric_value IS NULL) ASC,
-                    s.primary_metric_value DESC,
-                    (s.verified_cost_usd_micros IS NULL) ASC,
-                    s.verified_cost_usd_micros ASC,
-                    s.attested_at ASC,
-                    s.id ASC
-           LIMIT ? OFFSET ?`,
-        )
-          .bind(...whereBindings, limit, offset)
-          .all<SwarmStandingRow>();
+  let result: D1Result<SwarmStandingRow>;
+  if (cursor) {
+    const curMetricIsNull = cursor.primary_metric_value === null ? 1 : 0;
+    const curMetricVal = cursor.primary_metric_value ?? 0;
+    const curCostIsNull = cursor.verified_cost_usd_micros === null ? 1 : 0;
+    const curCostVal = cursor.verified_cost_usd_micros ?? 0;
+    const cursorBindings = [
+      curMetricIsNull, curMetricIsNull,
+      curMetricIsNull, curMetricVal,
+      curMetricIsNull, curMetricVal,
+      curCostIsNull, curCostIsNull,
+      curCostIsNull, curCostVal,
+      curCostIsNull, curCostVal,
+      cursor.attested_at, cursor.attested_at,
+      cursor.submission_id,
+    ];
+    result =
+      swarm.metric_direction === "minimize"
+        ? await env.DB.prepare(
+            `SELECT s.id AS submission_id, s.user_id, u.handle, u.is_par_bot,
+                    s.pr_number, s.commit_sha, s.weight_class,
+                    s.primary_metric_value, s.verified_cost_usd_micros, s.wall_clock_s,
+                    s.eval_trust, s.telemetry_trust, s.replay_r2_key, s.rig_json,
+                    s.verified_at, s.attested_at
+             FROM submissions s
+             INNER JOIN users u ON u.id = s.user_id
+             WHERE s.swarm_id = ?
+               AND s.status = 'verified'
+               AND u.account_state != 'suspended'
+               AND (? IS NULL OR s.weight_class = ?)
+               AND (
+                 ? IS NULL
+                 OR instr(lower(u.handle), ?) > 0
+                 OR instr(lower(COALESCE(s.rig_json, '')), ?) > 0
+                 OR instr(lower(s.weight_class), ?) > 0
+                 OR instr(lower(s.commit_sha), ?) > 0
+                 OR instr(CAST(s.pr_number AS TEXT), ?) > 0
+               )
+               AND (
+                 (s.primary_metric_value IS NULL) > ?
+                 OR (
+                   (s.primary_metric_value IS NULL) = ?
+                   AND (
+                     (? = 0 AND s.primary_metric_value > ?)
+                     OR (
+                       (? = 1 OR s.primary_metric_value = ?)
+                       AND (
+                         (s.verified_cost_usd_micros IS NULL) > ?
+                         OR (
+                           (s.verified_cost_usd_micros IS NULL) = ?
+                           AND (
+                             (? = 0 AND s.verified_cost_usd_micros > ?)
+                             OR (
+                               (? = 1 OR s.verified_cost_usd_micros = ?)
+                               AND (
+                                 s.attested_at > ?
+                                 OR (s.attested_at = ? AND s.id > ?)
+                               )
+                             )
+                           )
+                         )
+                       )
+                     )
+                   )
+                 )
+               )
+             ORDER BY (s.primary_metric_value IS NULL) ASC,
+                      s.primary_metric_value ASC,
+                      (s.verified_cost_usd_micros IS NULL) ASC,
+                      s.verified_cost_usd_micros ASC,
+                      s.attested_at ASC,
+                      s.id ASC
+             LIMIT ?`,
+          )
+            .bind(...whereBindings, ...cursorBindings, limit + 1)
+            .all<SwarmStandingRow>()
+        : await env.DB.prepare(
+            `SELECT s.id AS submission_id, s.user_id, u.handle, u.is_par_bot,
+                    s.pr_number, s.commit_sha, s.weight_class,
+                    s.primary_metric_value, s.verified_cost_usd_micros, s.wall_clock_s,
+                    s.eval_trust, s.telemetry_trust, s.replay_r2_key, s.rig_json,
+                    s.verified_at, s.attested_at
+             FROM submissions s
+             INNER JOIN users u ON u.id = s.user_id
+             WHERE s.swarm_id = ?
+               AND s.status = 'verified'
+               AND u.account_state != 'suspended'
+               AND (? IS NULL OR s.weight_class = ?)
+               AND (
+                 ? IS NULL
+                 OR instr(lower(u.handle), ?) > 0
+                 OR instr(lower(COALESCE(s.rig_json, '')), ?) > 0
+                 OR instr(lower(s.weight_class), ?) > 0
+                 OR instr(lower(s.commit_sha), ?) > 0
+                 OR instr(CAST(s.pr_number AS TEXT), ?) > 0
+               )
+               AND (
+                 (s.primary_metric_value IS NULL) > ?
+                 OR (
+                   (s.primary_metric_value IS NULL) = ?
+                   AND (
+                     (? = 0 AND s.primary_metric_value < ?)
+                     OR (
+                       (? = 1 OR s.primary_metric_value = ?)
+                       AND (
+                         (s.verified_cost_usd_micros IS NULL) > ?
+                         OR (
+                           (s.verified_cost_usd_micros IS NULL) = ?
+                           AND (
+                             (? = 0 AND s.verified_cost_usd_micros > ?)
+                             OR (
+                               (? = 1 OR s.verified_cost_usd_micros = ?)
+                               AND (
+                                 s.attested_at > ?
+                                 OR (s.attested_at = ? AND s.id > ?)
+                               )
+                             )
+                           )
+                         )
+                       )
+                     )
+                   )
+                 )
+               )
+             ORDER BY (s.primary_metric_value IS NULL) ASC,
+                      s.primary_metric_value DESC,
+                      (s.verified_cost_usd_micros IS NULL) ASC,
+                      s.verified_cost_usd_micros ASC,
+                      s.attested_at ASC,
+                      s.id ASC
+             LIMIT ?`,
+          )
+            .bind(...whereBindings, ...cursorBindings, limit + 1)
+            .all<SwarmStandingRow>();
+  } else {
+    result =
+      swarm.metric_direction === "minimize"
+        ? await env.DB.prepare(
+            `SELECT s.id AS submission_id, s.user_id, u.handle, u.is_par_bot,
+                    s.pr_number, s.commit_sha, s.weight_class,
+                    s.primary_metric_value, s.verified_cost_usd_micros, s.wall_clock_s,
+                    s.eval_trust, s.telemetry_trust, s.replay_r2_key, s.rig_json,
+                    s.verified_at, s.attested_at
+             FROM submissions s
+             INNER JOIN users u ON u.id = s.user_id
+             WHERE s.swarm_id = ?
+               AND s.status = 'verified'
+               AND u.account_state != 'suspended'
+               AND (? IS NULL OR s.weight_class = ?)
+               AND (
+                 ? IS NULL
+                 OR instr(lower(u.handle), ?) > 0
+                 OR instr(lower(COALESCE(s.rig_json, '')), ?) > 0
+                 OR instr(lower(s.weight_class), ?) > 0
+                 OR instr(lower(s.commit_sha), ?) > 0
+                 OR instr(CAST(s.pr_number AS TEXT), ?) > 0
+               )
+             ORDER BY (s.primary_metric_value IS NULL) ASC,
+                      s.primary_metric_value ASC,
+                      (s.verified_cost_usd_micros IS NULL) ASC,
+                      s.verified_cost_usd_micros ASC,
+                      s.attested_at ASC,
+                      s.id ASC
+             LIMIT ? OFFSET ?`,
+          )
+            .bind(...whereBindings, limit + 1, offset)
+            .all<SwarmStandingRow>()
+        : await env.DB.prepare(
+            `SELECT s.id AS submission_id, s.user_id, u.handle, u.is_par_bot,
+                    s.pr_number, s.commit_sha, s.weight_class,
+                    s.primary_metric_value, s.verified_cost_usd_micros, s.wall_clock_s,
+                    s.eval_trust, s.telemetry_trust, s.replay_r2_key, s.rig_json,
+                    s.verified_at, s.attested_at
+             FROM submissions s
+             INNER JOIN users u ON u.id = s.user_id
+             WHERE s.swarm_id = ?
+               AND s.status = 'verified'
+               AND u.account_state != 'suspended'
+               AND (? IS NULL OR s.weight_class = ?)
+               AND (
+                 ? IS NULL
+                 OR instr(lower(u.handle), ?) > 0
+                 OR instr(lower(COALESCE(s.rig_json, '')), ?) > 0
+                 OR instr(lower(s.weight_class), ?) > 0
+                 OR instr(lower(s.commit_sha), ?) > 0
+                 OR instr(CAST(s.pr_number AS TEXT), ?) > 0
+               )
+             ORDER BY (s.primary_metric_value IS NULL) ASC,
+                      s.primary_metric_value DESC,
+                      (s.verified_cost_usd_micros IS NULL) ASC,
+                      s.verified_cost_usd_micros ASC,
+                      s.attested_at ASC,
+                      s.id ASC
+             LIMIT ? OFFSET ?`,
+          )
+            .bind(...whereBindings, limit + 1, offset)
+            .all<SwarmStandingRow>();
+  }
 
-  const entries = result.results.map((row, idx) => ({
-    rank: offset + idx + 1,
+  const hasMore = result.results.length > limit;
+  const rows = hasMore ? result.results.slice(0, limit) : result.results;
+  const baseOffset = cursor ? cursor.offset : offset;
+  const entries = rows.map((row, idx) => ({
+    rank: baseOffset + idx + 1,
     submission_id: row.submission_id,
     user_id: row.user_id,
     handle: row.handle,
@@ -416,7 +824,20 @@ async function handleSwarmStandings(
     verified_at: row.verified_at ?? row.attested_at,
   }));
 
-  const hasMore = offset + entries.length < total;
+  const lastRow = rows.length > 0 ? rows[rows.length - 1] : undefined;
+  const nextCursor =
+    hasMore && lastRow
+      ? encodeOpaqueCursor({
+          b: "swarm",
+          k: scopeKey,
+          m: lastRow.primary_metric_value,
+          mc: lastRow.verified_cost_usd_micros,
+          at: lastRow.attested_at,
+          id: lastRow.submission_id,
+          o: baseOffset + entries.length,
+        })
+      : null;
+
   return jsonWithHeaders(
     {
       ok: true,
@@ -434,7 +855,15 @@ async function handleSwarmStandings(
       entries,
       total,
       has_more: hasMore,
-      pagination: { limit, offset, count: entries.length, total, has_more: hasMore },
+      next_cursor: nextCursor,
+      pagination: {
+        limit,
+        offset: baseOffset,
+        count: entries.length,
+        total,
+        has_more: hasMore,
+        next_cursor: nextCursor,
+      },
     },
     200,
     "public, max-age=30, stale-while-revalidate=60",
@@ -450,104 +879,55 @@ async function handleRigsLeaderboard(
     qLower: string | null;
     limit: number;
     offset: number;
+    rawCursor: string;
   },
 ): Promise<Response> {
-  const { mode, oracle, weightClass, qLower, limit, offset } = params;
-  const result = await env.DB.prepare(
-    `SELECT s.user_id, s.rig_json, s.verified_cost_usd_micros, w.mode AS swarm_mode
-     FROM submissions s
-     INNER JOIN swarms w ON w.id = s.swarm_id
-     INNER JOIN users u ON u.id = s.user_id
-     WHERE s.status = 'verified'
-       AND s.eval_trust = 'ci_oidc_verified'
-       AND u.account_state != 'suspended'
-       AND u.is_par_bot = 0
-       AND w.status NOT IN ('moderating', 'quarantined', 'removed')
-       AND (? IS NULL OR w.mode = ?)
-       AND (? IS NULL OR w.verification_oracle = ?)
-       AND (? IS NULL OR s.weight_class = ?)
-     ORDER BY COALESCE(s.verified_at, s.attested_at) DESC
-     LIMIT ?`,
-  )
-    .bind(mode, mode, oracle, oracle, weightClass, weightClass, MAX_RIG_SCAN_ROWS)
-    .all<RigScanRow>();
-
-  interface RigAggregate {
-    verifiedSolves: number;
-    users: Set<string>;
-    costs: number[];
-    modeCounts: Map<string, number>;
-  }
-
-  const byRig = new Map<string, RigAggregate>();
-  for (const row of result.results) {
-    const badges = extractRigBadgesFromJson(row.rig_json);
-    if (badges.length === 0) continue;
-    for (const rig of badges) {
-      let agg = byRig.get(rig);
-      if (!agg) {
-        agg = {
-          verifiedSolves: 0,
-          users: new Set<string>(),
-          costs: [],
-          modeCounts: new Map<string, number>(),
-        };
-        byRig.set(rig, agg);
-      }
-      agg.verifiedSolves += 1;
-      agg.users.add(row.user_id);
-      if (
-        typeof row.verified_cost_usd_micros === "number" &&
-        Number.isFinite(row.verified_cost_usd_micros) &&
-        row.verified_cost_usd_micros >= 0
-      ) {
-        agg.costs.push(row.verified_cost_usd_micros);
-      }
-      agg.modeCounts.set(row.swarm_mode, (agg.modeCounts.get(row.swarm_mode) ?? 0) + 1);
+  const { mode, oracle, weightClass, qLower, limit, offset, rawCursor } = params;
+  const scopeKey = `${mode ?? ""}|${oracle ?? ""}|${weightClass ?? ""}`;
+  let cursor: RigCursor | null = null;
+  if (rawCursor.length > 0) {
+    cursor = parseRigCursor(rawCursor, scopeKey);
+    if (!cursor) {
+      return jsonWithHeaders({ ok: false, error: "invalid_cursor" }, 400);
     }
   }
 
-  const aggregated = [...byRig.entries()]
-    .map(([rig, agg]) => {
-      const modes = [...agg.modeCounts.entries()]
-        .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-        .map(([m]) => m);
-      return {
-        rig,
-        verified_solves: agg.verifiedSolves,
-        unique_users: agg.users.size,
-        median_cost_usd_micros: computeMedian(agg.costs),
-        modes,
-      };
-    })
-    .filter((item) => {
-      if (qLower === null) return true;
-      if (item.rig.toLowerCase().includes(qLower)) return true;
-      return item.modes.some((m) => m.toLowerCase().includes(qLower));
-    });
+  const { entries: rolled, total, has_more: hasMore } = await queryRigRollupsOrRefresh(
+    env.DB,
+    {
+      mode,
+      oracle,
+      weightClass,
+      qLower,
+      limit,
+      offset,
+      cursor,
+      env,
+    },
+  );
 
-  aggregated.sort((a, b) => {
-    if (b.verified_solves !== a.verified_solves) {
-      return b.verified_solves - a.verified_solves;
-    }
-    const costA = a.median_cost_usd_micros ?? Number.POSITIVE_INFINITY;
-    const costB = b.median_cost_usd_micros ?? Number.POSITIVE_INFINITY;
-    if (costA !== costB) {
-      return costA - costB;
-    }
-    return a.rig < b.rig ? -1 : a.rig > b.rig ? 1 : 0;
-  });
-
-  const total = aggregated.length;
-  const entries = aggregated.slice(offset, offset + limit).map((item, idx) => ({
-    rank: offset + idx + 1,
+  const baseOffset = cursor ? cursor.offset : offset;
+  const entries = rolled.map((item, idx) => ({
+    rank: baseOffset + idx + 1,
     rig: item.rig,
     verified_solves: item.verified_solves,
     unique_users: item.unique_users,
     median_cost_usd_micros: item.median_cost_usd_micros,
     modes: item.modes,
   }));
-  const hasMore = offset + entries.length < total;
+
+  const lastItem = rolled.length > 0 ? rolled[rolled.length - 1] : undefined;
+  const nextCursor =
+    hasMore && lastItem
+      ? encodeOpaqueCursor({
+          b: "rigs",
+          k: scopeKey,
+          vs: lastItem.verified_solves,
+          mc: lastItem.median_cost_usd_micros,
+          r: lastItem.rig,
+          o: baseOffset + entries.length,
+        })
+      : null;
 
   return jsonWithHeaders(
     {
@@ -556,7 +936,8 @@ async function handleRigsLeaderboard(
       entries,
       total,
       has_more: hasMore,
-      pagination: { limit, offset, count: entries.length, total, has_more: hasMore },
+      next_cursor: nextCursor,
+      pagination: { limit, offset: baseOffset, count: entries.length, total, has_more: hasMore, next_cursor: nextCursor },
     },
     200,
     "public, max-age=30, stale-while-revalidate=60",
@@ -574,6 +955,7 @@ async function handleGetLeaderboards(request: Request, env: Env): Promise<Respon
   const rawOracle = url.searchParams.get("oracle")?.trim().toLowerCase() ?? "";
   const rawSwarm = url.searchParams.get("swarm")?.trim() ?? "";
   const rawQuery = (url.searchParams.get("q") ?? "").trim().slice(0, MAX_SEARCH_QUERY_LEN);
+  const rawCursor = url.searchParams.get("cursor")?.trim() ?? "";
   const qLower: string | null = rawQuery.length > 0 ? rawQuery.toLowerCase() : null;
 
   const board = rawBoard.length > 0 ? rawBoard : "global";
@@ -610,248 +992,199 @@ async function handleGetLeaderboards(request: Request, env: Env): Promise<Respon
   }
 
   const limit = parseBoundedInt(url.searchParams.get("limit"), 50, 1, 100);
-  const offset = parseBoundedInt(url.searchParams.get("offset"), 0, 0, 10_000);
-  if (limit === null || offset === null) {
+  const offset = parseBoundedInt(url.searchParams.get("offset"), 0, 0, MAX_OFFSET_FALLBACK);
+  if (limit === null) {
     return jsonWithHeaders({ ok: false, error: "invalid_pagination" }, 400);
   }
+  if (rawCursor.length === 0 && offset === null) {
+    const rawOff = url.searchParams.get("offset")?.trim() ?? "";
+    if (/^\d+$/.test(rawOff) && Number.parseInt(rawOff, 10) > MAX_OFFSET_FALLBACK) {
+      return jsonWithHeaders({ ok: false, error: "cursor_required" }, 400);
+    }
+    return jsonWithHeaders({ ok: false, error: "invalid_pagination" }, 400);
+  }
+  const safeOffset = offset ?? 0;
 
+  // Edge SWR cache check on canonicalized URL.
+  const canCache = request.method === "GET";
+  const cacheUrl = canCache ? canonicalizePublicCacheUrl(request.url) : "";
+  if (canCache) {
+    const cached = await matchEdgeCache(cacheUrl);
+    if (cached) return cached;
+    if (rawQuery.length > 0) {
+      const rl = await checkSearchMissRateLimit(request, env);
+      if (!rl.allowed) {
+        return jsonWithHeaders({ ok: false, error: "search_rate_limited" }, 429);
+      }
+    }
+  }
+
+  let response: Response;
   if (board === "swarm" || (rawBoard.length === 0 && swarmRef !== null)) {
     if (swarmRef === null) {
       return jsonWithHeaders({ ok: false, error: "missing_swarm" }, 400);
     }
-    return handleSwarmStandings(env, { swarmRef, weightClass, qLower, limit, offset });
-  }
-
-  if (board === "rigs") {
-    return handleRigsLeaderboard(env, { mode, oracle, weightClass, qLower, limit, offset });
-  }
-
-  if (board === "domain" || domain !== null || mode !== null || oracle !== null) {
-    return handleDomainLeaderboard(env, {
+    response = await handleSwarmStandings(env, { swarmRef, weightClass, qLower, limit, offset: safeOffset, rawCursor });
+  } else if (board === "rigs") {
+    response = await handleRigsLeaderboard(env, {
+      mode,
+      oracle,
+      weightClass,
+      qLower,
+      limit,
+      offset: safeOffset,
+      rawCursor,
+    });
+  } else if (board === "domain" || domain !== null || mode !== null || oracle !== null) {
+    response = await handleDomainLeaderboard(env, {
       domain,
       mode,
       oracle,
       axis,
       windowParam,
       weightClass,
-      qLower,
+      rawQuery,
       limit,
-      offset,
+      offset: safeOffset,
+      rawCursor,
     });
-  }
-
-  let rows: LeaderboardRow[];
-  let total = 0;
-  if (weightClass !== null) {
-    const countRow = await env.DB.prepare(
-      `SELECT COUNT(DISTINCT u.id) AS cnt
-       FROM cred_ledger c
-       INNER JOIN users u ON u.id = c.user_id
-       INNER JOIN submissions s ON s.id = c.submission_id
-       WHERE c.bucket = 'ranked'
-         AND c.settlement_state = 'settled'
-         AND (? = 'overall' OR c.axis = ?)
-         AND s.weight_class = ?
-         AND u.is_par_bot = 0
-         AND u.account_state != 'suspended'
-         AND (
-           ? IS NULL
-           OR instr(lower(u.handle), ?) > 0
-           OR instr(lower(COALESCE(u.display_name, '')), ?) > 0
-           OR instr(lower(COALESCE(u.rig_badges_json, '')), ?) > 0
-         )`,
-    )
-      .bind(axis, axis, weightClass, qLower, qLower, qLower, qLower)
-      .first<{ cnt: number }>();
-    total = Number(countRow?.cnt) || 0;
-
-    const result = await env.DB.prepare(
-      `SELECT u.id AS user_id, u.github_id, u.handle, u.display_name, u.avatar_url,
-              u.eligibility_tier,
-              COALESCE(SUM(c.delta), 0) AS score,
-              u.duelist_cred, u.builder_cred, u.skeptic_cred, u.host_cred,
-              u.total_cred, u.community_cred, u.rig_badges_json
-       FROM cred_ledger c
-       INNER JOIN users u ON u.id = c.user_id
-       INNER JOIN submissions s ON s.id = c.submission_id
-       WHERE c.bucket = 'ranked'
-         AND c.settlement_state = 'settled'
-         AND (? = 'overall' OR c.axis = ?)
-         AND s.weight_class = ?
-         AND u.is_par_bot = 0
-         AND u.account_state != 'suspended'
-         AND (
-           ? IS NULL
-           OR instr(lower(u.handle), ?) > 0
-           OR instr(lower(COALESCE(u.display_name, '')), ?) > 0
-           OR instr(lower(COALESCE(u.rig_badges_json, '')), ?) > 0
-         )
-       GROUP BY u.id
-       ORDER BY score DESC, u.id ASC
-       LIMIT ? OFFSET ?`,
-    )
-      .bind(axis, axis, weightClass, qLower, qLower, qLower, qLower, limit, offset)
-      .all<LeaderboardRow>();
-    rows = result.results;
+  } else if (weightClass !== null) {
+    response = await handleDomainLeaderboard(env, {
+      domain: null,
+      mode: null,
+      oracle: null,
+      axis,
+      windowParam,
+      weightClass,
+      rawQuery,
+      limit,
+      offset: safeOffset,
+      rawCursor,
+    });
   } else {
-    const countRow = await env.DB.prepare(
-      `SELECT COUNT(*) AS cnt
-       FROM users
-       WHERE is_par_bot = 0
-         AND account_state != 'suspended'
-         AND (
-           ? IS NULL
-           OR instr(lower(handle), ?) > 0
-           OR instr(lower(COALESCE(display_name, '')), ?) > 0
-           OR instr(lower(COALESCE(rig_badges_json, '')), ?) > 0
-         )`,
-    )
-      .bind(qLower, qLower, qLower, qLower)
-      .first<{ cnt: number }>();
-    total = Number(countRow?.cnt) || 0;
+    let globalCursor: GlobalCursor | null = null;
+    if (rawCursor.length > 0) {
+      globalCursor = parseGlobalCursor(rawCursor, axis);
+      if (!globalCursor) {
+        return jsonWithHeaders({ ok: false, error: "invalid_cursor" }, 400);
+      }
+    }
 
-    if (axis === "duelist") {
-      const result = await env.DB.prepare(
-        `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
-                eligibility_tier, duelist_cred AS score,
-                duelist_cred, builder_cred, skeptic_cred, host_cred,
-                total_cred, community_cred, rig_badges_json
-         FROM users
-         WHERE is_par_bot = 0
-           AND account_state != 'suspended'
-           AND (
-             ? IS NULL
-             OR instr(lower(handle), ?) > 0
-             OR instr(lower(COALESCE(display_name, '')), ?) > 0
-             OR instr(lower(COALESCE(rig_badges_json, '')), ?) > 0
-           )
-         ORDER BY duelist_cred DESC, id ASC
-         LIMIT ? OFFSET ?`,
-      )
-        .bind(qLower, qLower, qLower, qLower, limit, offset)
-        .all<LeaderboardRow>();
-      rows = result.results;
-    } else if (axis === "builder") {
-      const result = await env.DB.prepare(
-        `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
-                eligibility_tier, builder_cred AS score,
-                duelist_cred, builder_cred, skeptic_cred, host_cred,
-                total_cred, community_cred, rig_badges_json
-         FROM users
-         WHERE is_par_bot = 0
-           AND account_state != 'suspended'
-           AND (
-             ? IS NULL
-             OR instr(lower(handle), ?) > 0
-             OR instr(lower(COALESCE(display_name, '')), ?) > 0
-             OR instr(lower(COALESCE(rig_badges_json, '')), ?) > 0
-           )
-         ORDER BY builder_cred DESC, id ASC
-         LIMIT ? OFFSET ?`,
-      )
-        .bind(qLower, qLower, qLower, qLower, limit, offset)
-        .all<LeaderboardRow>();
-      rows = result.results;
-    } else if (axis === "skeptic") {
-      const result = await env.DB.prepare(
-        `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
-                eligibility_tier, skeptic_cred AS score,
-                duelist_cred, builder_cred, skeptic_cred, host_cred,
-                total_cred, community_cred, rig_badges_json
-         FROM users
-         WHERE is_par_bot = 0
-           AND account_state != 'suspended'
-           AND (
-             ? IS NULL
-             OR instr(lower(handle), ?) > 0
-             OR instr(lower(COALESCE(display_name, '')), ?) > 0
-             OR instr(lower(COALESCE(rig_badges_json, '')), ?) > 0
-           )
-         ORDER BY skeptic_cred DESC, id ASC
-         LIMIT ? OFFSET ?`,
-      )
-        .bind(qLower, qLower, qLower, qLower, limit, offset)
-        .all<LeaderboardRow>();
-      rows = result.results;
-    } else if (axis === "host") {
-      const result = await env.DB.prepare(
-        `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
-                eligibility_tier, host_cred AS score,
-                duelist_cred, builder_cred, skeptic_cred, host_cred,
-                total_cred, community_cred, rig_badges_json
-         FROM users
-         WHERE is_par_bot = 0
-           AND account_state != 'suspended'
-           AND (
-             ? IS NULL
-             OR instr(lower(handle), ?) > 0
-             OR instr(lower(COALESCE(display_name, '')), ?) > 0
-             OR instr(lower(COALESCE(rig_badges_json, '')), ?) > 0
-           )
-         ORDER BY host_cred DESC, id ASC
-         LIMIT ? OFFSET ?`,
-      )
-        .bind(qLower, qLower, qLower, qLower, limit, offset)
-        .all<LeaderboardRow>();
-      rows = result.results;
+    const ftsQuery = rawQuery.length > 0 ? buildSafeFtsQuery(rawQuery) : null;
+    if (rawQuery.length > 0 && ftsQuery === null) {
+      response = jsonWithHeaders(
+        {
+          ok: true,
+          board: "global",
+          axis,
+          window: windowParam,
+          weight_class: weightClass,
+          entries: [],
+          total: 0,
+          has_more: false,
+          next_cursor: null,
+          pagination: { limit, offset: 0, count: 0, total: 0, has_more: false, next_cursor: null },
+        },
+        200,
+        "public, max-age=30, stale-while-revalidate=60",
+      );
     } else {
-      const result = await env.DB.prepare(
-        `SELECT id AS user_id, github_id, handle, display_name, avatar_url,
-                eligibility_tier, total_cred AS score,
-                duelist_cred, builder_cred, skeptic_cred, host_cred,
-                total_cred, community_cred, rig_badges_json
-         FROM users
-         WHERE is_par_bot = 0
-           AND account_state != 'suspended'
-           AND (
-             ? IS NULL
-             OR instr(lower(handle), ?) > 0
-             OR instr(lower(COALESCE(display_name, '')), ?) > 0
-             OR instr(lower(COALESCE(rig_badges_json, '')), ?) > 0
-           )
-         ORDER BY total_cred DESC, id ASC
-         LIMIT ? OFFSET ?`,
-      )
-        .bind(qLower, qLower, qLower, qLower, limit, offset)
-        .all<LeaderboardRow>();
-      rows = result.results;
+      const countRow =
+        ftsQuery !== null
+          ? await env.DB.prepare(
+              `SELECT COUNT(*) AS cnt
+               FROM users u
+               INNER JOIN users_fts f ON f.rowid = u.rowid
+               WHERE u.is_par_bot = 0
+                 AND u.account_state != 'suspended'
+                 AND users_fts MATCH ?`,
+            )
+              .bind(ftsQuery)
+              .first<{ cnt: number }>()
+          : await env.DB.prepare(
+              `SELECT COUNT(*) AS cnt
+               FROM users
+               WHERE is_par_bot = 0
+                 AND account_state != 'suspended'`,
+            ).first<{ cnt: number }>();
+      const total = Number(countRow?.cnt) || 0;
+
+      let result: D1Result<LeaderboardRow>;
+      if (globalCursor !== null) {
+        if (ftsQuery !== null) {
+          result = await env.DB.prepare(GLOBAL_AXIS_FTS_CURSOR_SQL[axis] ?? GLOBAL_AXIS_FTS_CURSOR_SQL.overall!)
+            .bind(ftsQuery, globalCursor.score, globalCursor.score, globalCursor.user_id, limit + 1)
+            .all<LeaderboardRow>();
+        } else {
+          result = await env.DB.prepare(GLOBAL_AXIS_CURSOR_SQL[axis] ?? GLOBAL_AXIS_CURSOR_SQL.overall!)
+            .bind(globalCursor.score, globalCursor.score, globalCursor.user_id, limit + 1)
+            .all<LeaderboardRow>();
+        }
+      } else if (ftsQuery !== null) {
+        result = await env.DB.prepare(GLOBAL_AXIS_FTS_SQL[axis] ?? GLOBAL_AXIS_FTS_SQL.overall!)
+          .bind(ftsQuery, limit + 1, safeOffset)
+          .all<LeaderboardRow>();
+      } else {
+        result = await env.DB.prepare(GLOBAL_AXIS_SQL[axis] ?? GLOBAL_AXIS_SQL.overall!)
+          .bind(limit + 1, safeOffset)
+          .all<LeaderboardRow>();
+      }
+
+      const hasMore = result.results.length > limit;
+      const rows = hasMore ? result.results.slice(0, limit) : result.results;
+      const baseOffset = globalCursor ? globalCursor.offset : safeOffset;
+      const entries = rows.map((row, idx) => ({
+        rank: baseOffset + idx + 1,
+        user_id: row.user_id,
+        github_id: row.github_id,
+        handle: row.handle,
+        display_name: row.display_name,
+        avatar_url: row.avatar_url,
+        eligibility_tier: row.eligibility_tier,
+        score: row.score,
+        duelist_cred: row.duelist_cred,
+        builder_cred: row.builder_cred,
+        skeptic_cred: row.skeptic_cred,
+        host_cred: row.host_cred,
+        total_cred: row.total_cred,
+        community_cred: row.community_cred,
+        rig_badges: parseUserRigBadges(row.rig_badges_json),
+      }));
+      const lastRow = rows.length > 0 ? rows[rows.length - 1] : undefined;
+      const nextCursor =
+        hasMore && lastRow
+          ? encodeOpaqueCursor({
+              b: "global",
+              a: axis,
+              v: lastRow.score,
+              id: lastRow.user_id,
+              o: baseOffset + entries.length,
+            })
+          : null;
+
+      response = jsonWithHeaders(
+        {
+          ok: true,
+          board: "global",
+          axis,
+          window: windowParam,
+          weight_class: weightClass,
+          entries,
+          total,
+          has_more: hasMore,
+          next_cursor: nextCursor,
+          pagination: { limit, offset: baseOffset, count: entries.length, total, has_more: hasMore, next_cursor: nextCursor },
+        },
+        200,
+        "public, max-age=30, stale-while-revalidate=60",
+      );
     }
   }
 
-  const entries = rows.map((row, idx) => ({
-    rank: offset + idx + 1,
-    user_id: row.user_id,
-    github_id: row.github_id,
-    handle: row.handle,
-    display_name: row.display_name,
-    avatar_url: row.avatar_url,
-    eligibility_tier: row.eligibility_tier,
-    score: row.score,
-    duelist_cred: row.duelist_cred,
-    builder_cred: row.builder_cred,
-    skeptic_cred: row.skeptic_cred,
-    host_cred: row.host_cred,
-    total_cred: row.total_cred,
-    community_cred: row.community_cred,
-    rig_badges: parseUserRigBadges(row.rig_badges_json),
-  }));
-
-  const hasMore = offset + entries.length < total;
-  return jsonWithHeaders(
-    {
-      ok: true,
-      board: "global",
-      axis,
-      window: windowParam,
-      weight_class: weightClass,
-      entries,
-      total,
-      has_more: hasMore,
-      pagination: { limit, offset, count: entries.length, total, has_more: hasMore },
-    },
-    200,
-    "public, max-age=30, stale-while-revalidate=60",
-  );
+  if (canCache) {
+    await putEdgeCache(cacheUrl, response, 30);
+  }
+  return response;
 }
 
 interface HighlightRow {
@@ -950,7 +1283,7 @@ async function handleGetHighlights(request: Request, env: Env): Promise<Response
      INNER JOIN swarms w ON w.id = n.swarm_id
      LEFT JOIN submissions s ON s.id = n.submission_id
      LEFT JOIN users u ON u.id = s.user_id
-     WHERE w.status NOT IN ('moderating', 'quarantined', 'removed')
+     WHERE w.status NOT IN ('moderating', 'paused', 'quarantined', 'removed')
        AND (? IS NULL OR n.kind = ?)
        AND (? IS NULL OR n.swarm_id = ?)
        AND (? = 0 OR n.is_featured = 1)
@@ -981,7 +1314,7 @@ async function handleGetHighlights(request: Request, env: Env): Promise<Response
      INNER JOIN swarms w ON w.id = n.swarm_id
      LEFT JOIN submissions s ON s.id = n.submission_id
      LEFT JOIN users u ON u.id = s.user_id
-     WHERE w.status NOT IN ('moderating', 'quarantined', 'removed')
+     WHERE w.status NOT IN ('moderating', 'paused', 'quarantined', 'removed')
        AND (? IS NULL OR n.kind = ?)
        AND (? IS NULL OR n.swarm_id = ?)
        AND (? = 0 OR n.is_featured = 1)
@@ -1041,7 +1374,7 @@ async function handleGetHighlightDetail(
      INNER JOIN swarms w ON w.id = n.swarm_id
      LEFT JOIN submissions s ON s.id = n.submission_id
      LEFT JOIN users u ON u.id = s.user_id
-     WHERE n.id = ? AND w.status NOT IN ('moderating', 'quarantined', 'removed')`,
+     WHERE n.id = ? AND w.status NOT IN ('moderating', 'paused', 'quarantined', 'removed')`,
   )
     .bind(decodedId)
     .first<HighlightRow>();

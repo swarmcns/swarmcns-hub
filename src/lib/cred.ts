@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { readEffectiveSwarmCounters } from "./counters";
 import { sha256Hex } from "./crypto";
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -1128,10 +1129,18 @@ export async function settleSubmissionCred(
       .first<{ ext_contributors: number }>();
 
     const extCount = extStats?.ext_contributors ?? 0;
+    const shardDeltas = await readEffectiveSwarmCounters(env.DB, [sub.swarm_id]);
+    const delta = shardDeltas.get(sub.swarm_id);
+    const effectiveSubmissionCount = Math.max(
+      0,
+      sub.swarm_submission_count + (delta?.submission_count ?? 0),
+    );
+    const effectiveVerifiedCount = Math.max(
+      0,
+      sub.swarm_verified_submission_count + (delta?.verified_submission_count ?? 0),
+    );
     const verifiedRatio =
-      sub.swarm_submission_count > 0
-        ? sub.swarm_verified_submission_count / sub.swarm_submission_count
-        : 0;
+      effectiveSubmissionCount > 0 ? effectiveVerifiedCount / effectiveSubmissionCount : 0;
 
     if (
       extCount >= CRED_GUARDRAILS.HOST_CLEAN_SHIP_MIN_CONTRIBUTORS &&
@@ -1702,105 +1711,157 @@ export async function submitPairwiseVote(
     return { ok: false, status: 403, error: "voter_ineligible" };
   }
 
-  const subA = await env.DB.prepare(
-    "SELECT id, swarm_id, user_id, duel_elo, status FROM submissions WHERE id = ?",
-  )
-    .bind(canonicalA)
-    .first<{ id: string; swarm_id: string; user_id: string; duel_elo: number | null; status: string }>();
-
-  const subB = await env.DB.prepare(
-    "SELECT id, swarm_id, user_id, duel_elo, status FROM submissions WHERE id = ?",
-  )
-    .bind(canonicalB)
-    .first<{ id: string; swarm_id: string; user_id: string; duel_elo: number | null; status: string }>();
-
-  if (!subA || !subB) {
-    return { ok: false, status: 404, error: "submission_not_found" };
-  }
-  if (subA.swarm_id !== params.swarmId || subB.swarm_id !== params.swarmId) {
-    return { ok: false, status: 400, error: "submission_swarm_mismatch" };
-  }
-  if (
-    subA.status === "disqualified" ||
-    subA.status === "refuted" ||
-    subB.status === "disqualified" ||
-    subB.status === "refuted"
-  ) {
-    return { ok: false, status: 409, error: "submission_ineligible_for_voting" };
-  }
-
-  // Block self-voting on either entry.
-  if (params.voterUserId === subA.user_id || params.voterUserId === subB.user_id) {
-    return { ok: false, status: 403, error: "self_vote_forbidden" };
-  }
-
-  // Count prior matches for this pair in the last 30d for K-factor decay.
+  const MAX_ELO_RETRIES = 3;
   const sinceMs = nowMs - MONTH_30D_MS;
-  const pairCountRow = await env.DB.prepare(
-    `SELECT COUNT(*) AS match_count
-     FROM pairwise_votes
-     WHERE swarm_id = ?
-       AND submission_a_id = ?
-       AND submission_b_id = ?
-       AND created_at >= ?`,
-  )
-    .bind(params.swarmId, canonicalA, canonicalB, sinceMs)
-    .first<{ match_count: number }>();
 
-  const pairMatches30d = pairCountRow?.match_count ?? 0;
-  const kEff = CRED_GUARDRAILS.PAIRWISE_BASE_K / (1 + pairMatches30d);
+  for (let attempt = 0; attempt < MAX_ELO_RETRIES; attempt += 1) {
+    const subA = await env.DB.prepare(
+      "SELECT id, swarm_id, user_id, duel_elo, elo_version, status FROM submissions WHERE id = ?",
+    )
+      .bind(canonicalA)
+      .first<{
+        id: string;
+        swarm_id: string;
+        user_id: string;
+        duel_elo: number | null;
+        elo_version: number;
+        status: string;
+      }>();
 
-  const eloA = subA.duel_elo ?? CRED_GUARDRAILS.PAIRWISE_INITIAL_ELO;
-  const eloB = subB.duel_elo ?? CRED_GUARDRAILS.PAIRWISE_INITIAL_ELO;
-  const expectedA = 1 / (1 + Math.pow(10, (eloB - eloA) / 400));
-  const expectedB = 1 - expectedA;
+    const subB = await env.DB.prepare(
+      "SELECT id, swarm_id, user_id, duel_elo, elo_version, status FROM submissions WHERE id = ?",
+    )
+      .bind(canonicalB)
+      .first<{
+        id: string;
+        swarm_id: string;
+        user_id: string;
+        duel_elo: number | null;
+        elo_version: number;
+        status: string;
+      }>();
 
-  let scoreA = 0.5;
-  let scoreB = 0.5;
-  if (canonicalWinner === "a") {
-    scoreA = 1;
-    scoreB = 0;
-  } else if (canonicalWinner === "b") {
-    scoreA = 0;
-    scoreB = 1;
-  } else if (canonicalWinner === "both_bad") {
-    scoreA = 0;
-    scoreB = 0;
-  }
-
-  const newEloA = Number((eloA + kEff * (scoreA - expectedA)).toFixed(4));
-  const newEloB = Number((eloB + kEff * (scoreB - expectedB)).toFixed(4));
-  const voteId = crypto.randomUUID();
-
-  try {
-    await env.DB.batch([
-      env.DB.prepare(
-        `INSERT INTO pairwise_votes (
-           id, swarm_id, submission_a_id, submission_b_id, voter_user_id, winner, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(voteId, params.swarmId, canonicalA, canonicalB, params.voterUserId, canonicalWinner, nowMs),
-      env.DB.prepare("UPDATE submissions SET duel_elo = ? WHERE id = ?").bind(newEloA, canonicalA),
-      env.DB.prepare("UPDATE submissions SET duel_elo = ? WHERE id = ?").bind(newEloB, canonicalB),
-    ]);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "";
-    if (msg.includes("UNIQUE") || msg.includes("constraint")) {
-      return { ok: false, status: 409, error: "duplicate_vote" };
+    if (!subA || !subB) {
+      return { ok: false, status: 404, error: "submission_not_found" };
     }
-    throw err;
+    if (subA.swarm_id !== params.swarmId || subB.swarm_id !== params.swarmId) {
+      return { ok: false, status: 400, error: "submission_swarm_mismatch" };
+    }
+    if (
+      subA.status === "disqualified" ||
+      subA.status === "refuted" ||
+      subB.status === "disqualified" ||
+      subB.status === "refuted"
+    ) {
+      return { ok: false, status: 409, error: "submission_ineligible_for_voting" };
+    }
+
+    // Block self-voting on either entry.
+    if (params.voterUserId === subA.user_id || params.voterUserId === subB.user_id) {
+      return { ok: false, status: 403, error: "self_vote_forbidden" };
+    }
+
+    // Count prior matches for this pair in the last 30d for K-factor decay.
+    const pairCountRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS match_count
+       FROM pairwise_votes
+       WHERE swarm_id = ?
+         AND submission_a_id = ?
+         AND submission_b_id = ?
+         AND created_at >= ?`,
+    )
+      .bind(params.swarmId, canonicalA, canonicalB, sinceMs)
+      .first<{ match_count: number }>();
+
+    const pairMatches30d = pairCountRow?.match_count ?? 0;
+    const kEff = CRED_GUARDRAILS.PAIRWISE_BASE_K / (1 + pairMatches30d);
+
+    const eloA = subA.duel_elo ?? CRED_GUARDRAILS.PAIRWISE_INITIAL_ELO;
+    const eloB = subB.duel_elo ?? CRED_GUARDRAILS.PAIRWISE_INITIAL_ELO;
+    const expectedA = 1 / (1 + Math.pow(10, (eloB - eloA) / 400));
+    const expectedB = 1 - expectedA;
+
+    let scoreA = 0.5;
+    let scoreB = 0.5;
+    if (canonicalWinner === "a") {
+      scoreA = 1;
+      scoreB = 0;
+    } else if (canonicalWinner === "b") {
+      scoreA = 0;
+      scoreB = 1;
+    } else if (canonicalWinner === "both_bad") {
+      scoreA = 0;
+      scoreB = 0;
+    }
+
+    const newEloA = Number((eloA + kEff * (scoreA - expectedA)).toFixed(4));
+    const newEloB = Number((eloB + kEff * (scoreB - expectedB)).toFixed(4));
+    const voteId = crypto.randomUUID();
+    const versionA = Number(subA.elo_version) || 0;
+    const versionB = Number(subB.elo_version) || 0;
+
+    try {
+      const batchRes = await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO pairwise_votes (
+             id, swarm_id, submission_a_id, submission_b_id, voter_user_id, winner, created_at
+           )
+           SELECT ?, ?, ?, ?, ?, ?, ?
+           WHERE (SELECT elo_version FROM submissions WHERE id = ?) = ?
+             AND (SELECT elo_version FROM submissions WHERE id = ?) = ?`,
+        ).bind(
+          voteId,
+          params.swarmId,
+          canonicalA,
+          canonicalB,
+          params.voterUserId,
+          canonicalWinner,
+          nowMs,
+          canonicalA,
+          versionA,
+          canonicalB,
+          versionB,
+        ),
+        env.DB.prepare(
+          `UPDATE submissions
+           SET duel_elo = ?, elo_version = elo_version + 1
+           WHERE id = ?
+             AND elo_version = ?
+             AND EXISTS (SELECT 1 FROM pairwise_votes WHERE id = ?)`,
+        ).bind(newEloA, canonicalA, versionA, voteId),
+        env.DB.prepare(
+          `UPDATE submissions
+           SET duel_elo = ?, elo_version = elo_version + 1
+           WHERE id = ?
+             AND elo_version = ?
+             AND EXISTS (SELECT 1 FROM pairwise_votes WHERE id = ?)`,
+        ).bind(newEloB, canonicalB, versionB, voteId),
+      ]);
+
+      if ((batchRes[0]?.meta?.changes ?? 0) === 1) {
+        return {
+          ok: true,
+          status: 201,
+          vote_id: voteId,
+          swarm_id: params.swarmId,
+          submission_a_id: canonicalA,
+          submission_b_id: canonicalB,
+          winner: canonicalWinner,
+          k_eff: Number(kEff.toFixed(6)),
+          pair_matches_30d: pairMatches30d,
+          new_elo_a: newEloA,
+          new_elo_b: newEloB,
+        };
+      }
+      // Version conflict on either submission; retry with fresh Elo/version.
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.includes("UNIQUE") || msg.includes("constraint")) {
+        return { ok: false, status: 409, error: "duplicate_vote" };
+      }
+      throw err;
+    }
   }
 
-  return {
-    ok: true,
-    status: 201,
-    vote_id: voteId,
-    swarm_id: params.swarmId,
-    submission_a_id: canonicalA,
-    submission_b_id: canonicalB,
-    winner: canonicalWinner,
-    k_eff: Number(kEff.toFixed(6)),
-    pair_matches_30d: pairMatches30d,
-    new_elo_a: newEloA,
-    new_elo_b: newEloB,
-  };
+  return { ok: false, status: 409, error: "elo_conflict" };
 }

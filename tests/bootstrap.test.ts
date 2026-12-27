@@ -35,6 +35,14 @@ const EXPECTED_TABLES = [
   "steward_roles",
   "rotation_schedule",
   "cron_runs",
+  // Wave 2 hyperscale tables & FTS5 virtual tables (migrations/0003_wave2_hyperscale_counters_fts5.sql)
+  "counter_shards",
+  "leaderboard_rollups",
+  "rig_rollups",
+  "rollup_watermarks",
+  "abuse_steward_holds",
+  "swarms_fts",
+  "users_fts",
 ];
 
 const COMPOSITE_INDEX_CHECKS: Array<{ index: string; sql: string }> = [
@@ -127,6 +135,47 @@ const COMPOSITE_INDEX_CHECKS: Array<{ index: string; sql: string }> = [
     index: "idx_swarms_creator_status_created",
     sql: "SELECT id FROM swarms WHERE creator_user_id = 'u1' AND status = 'moderating' AND created_at >= 1000 ORDER BY created_at DESC LIMIT 20",
   },
+  // Wave 2 per-axis global leaderboard indexes (migrations/0003_wave2_hyperscale_counters_fts5.sql)
+  {
+    index: "idx_users_lb_overall",
+    sql: "SELECT id FROM users WHERE is_par_bot = 0 AND account_state = 'active' ORDER BY total_cred DESC, id ASC LIMIT 50",
+  },
+  {
+    index: "idx_users_lb_duelist",
+    sql: "SELECT id FROM users WHERE is_par_bot = 0 AND account_state = 'active' ORDER BY duelist_cred DESC, id ASC LIMIT 50",
+  },
+  {
+    index: "idx_users_lb_builder",
+    sql: "SELECT id FROM users WHERE is_par_bot = 0 AND account_state = 'active' ORDER BY builder_cred DESC, id ASC LIMIT 50",
+  },
+  {
+    index: "idx_users_lb_skeptic",
+    sql: "SELECT id FROM users WHERE is_par_bot = 0 AND account_state = 'active' ORDER BY skeptic_cred DESC, id ASC LIMIT 50",
+  },
+  {
+    index: "idx_users_lb_host",
+    sql: "SELECT id FROM users WHERE is_par_bot = 0 AND account_state = 'active' ORDER BY host_cred DESC, id ASC LIMIT 50",
+  },
+  {
+    index: "idx_users_lb_nonsusp_overall",
+    sql: "SELECT id FROM users WHERE is_par_bot = 0 AND account_state != 'suspended' ORDER BY total_cred DESC, id ASC LIMIT 50",
+  },
+  {
+    index: "idx_users_lb_nonsusp_duelist",
+    sql: "SELECT id FROM users WHERE is_par_bot = 0 AND account_state != 'suspended' ORDER BY duelist_cred DESC, id ASC LIMIT 50",
+  },
+  {
+    index: "idx_users_lb_nonsusp_builder",
+    sql: "SELECT id FROM users WHERE is_par_bot = 0 AND account_state != 'suspended' ORDER BY builder_cred DESC, id ASC LIMIT 50",
+  },
+  {
+    index: "idx_users_lb_nonsusp_skeptic",
+    sql: "SELECT id FROM users WHERE is_par_bot = 0 AND account_state != 'suspended' ORDER BY skeptic_cred DESC, id ASC LIMIT 50",
+  },
+  {
+    index: "idx_users_lb_nonsusp_host",
+    sql: "SELECT id FROM users WHERE is_par_bot = 0 AND account_state != 'suspended' ORDER BY host_cred DESC, id ASC LIMIT 50",
+  },
 ];
 
 describe("swarmcns-hub bootstrap (real Miniflare D1 + R2)", () => {
@@ -188,6 +237,7 @@ describe("swarmcns-hub bootstrap (real Miniflare D1 + R2)", () => {
     const applied = await applyAllMigrations(db, REPO_ROOT);
     expect(applied).toContain("0001_init.sql");
     expect(applied).toContain("0002_wave1_indexes_and_uniqueness.sql");
+    expect(applied).toContain("0003_wave2_hyperscale_counters_fts5.sql");
   });
 
   afterAll(async () => {
@@ -196,7 +246,7 @@ describe("swarmcns-hub bootstrap (real Miniflare D1 + R2)", () => {
     }
   });
 
-  it("creates all 20 physical SQLite tables and seeds default system_flags", async () => {
+  it("creates all physical SQLite tables (including Wave 2 & FTS5) and seeds default system_flags", async () => {
     const tables = await db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC")
       .all<{ name: string }>();

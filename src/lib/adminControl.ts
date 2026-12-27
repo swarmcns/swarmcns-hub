@@ -24,6 +24,7 @@ import type {
   SystemFlags,
 } from "../types";
 import type { AdminPrincipal, StewardScope } from "./adminAuth";
+import { enqueueCoalesceDebounced, pickCounterShard } from "./counters";
 import {
   CRED_POINTS,
   DAY_MS,
@@ -33,6 +34,8 @@ import {
   revokeCredEntry,
 } from "./cred";
 import { base64UrlDecode, base64UrlEncode, decodeUtf8Strict, encodeUtf8 } from "./crypto";
+import { purgeHubEdgeCache } from "./edgeCache";
+import { invalidateRollupWatermarks } from "./rollups";
 
 export const BACKLOG_CIRCUIT_BREAKER_THRESHOLD = 20;
 export const FRIVOLOUS_CHALLENGE_PENALTY = -15;
@@ -1010,7 +1013,7 @@ const VALID_SWARM_MOD_ACTIONS = new Set([
 const OWNER_ONLY_SWARM_ACTIONS = new Set(["remove", "promote_frontier"]);
 
 export async function moderateSwarm(
-  env: Pick<Env, "DB">,
+  env: Pick<Env, "DB"> & { HUB_ORIGIN?: string | undefined },
   principal: AdminPrincipal,
   swarmId: string,
   input: Record<string, unknown>,
@@ -1138,6 +1141,13 @@ export async function moderateSwarm(
     }),
   ]);
 
+  await purgeHubEdgeCache(env as Env, {
+    swarmId: swarm.id,
+    slug: swarm.slug,
+    ...(swarm.repo_full_name ? { repoFullName: swarm.repo_full_name } : {}),
+  });
+  await invalidateRollupWatermarks(env.DB);
+
   return {
     ok: true,
     swarm_id: swarm.id,
@@ -1150,7 +1160,7 @@ export async function moderateSwarm(
 }
 
 export async function clawbackCred(
-  env: Pick<Env, "DB">,
+  env: Pick<Env, "DB"> & { HUB_ORIGIN?: string | undefined },
   principal: AdminPrincipal,
   input: Record<string, unknown>,
   nowMs: number = Date.now(),
@@ -1248,6 +1258,9 @@ export async function clawbackCred(
     }).run();
   }
 
+  await purgeHubEdgeCache(env as Env);
+  await invalidateRollupWatermarks(env.DB, ["leaderboard_rollups"]);
+
   return {
     ok: true,
     revoked_entry_id: res.revoked_entry_id,
@@ -1280,7 +1293,7 @@ const VALID_STEWARD_SCOPES: ReadonlySet<StewardScope> = new Set([
 ]);
 
 export async function moderateUser(
-  env: Pick<Env, "DB">,
+  env: Pick<Env, "DB"> & { HUB_ORIGIN?: string | undefined },
   principal: AdminPrincipal,
   userId: string,
   input: Record<string, unknown>,
@@ -1436,6 +1449,8 @@ export async function moderateUser(
   );
 
   await env.DB.batch(stmts);
+  await purgeHubEdgeCache(env as Env);
+  await invalidateRollupWatermarks(env.DB);
 
   return {
     ok: true,
@@ -1454,7 +1469,10 @@ const VALID_CHALLENGE_RESOLUTIONS = new Set([
 ]);
 
 export async function resolveProvisionalChallenge(
-  env: Pick<Env, "DB">,
+  env: Pick<Env, "DB"> & {
+    HUB_ORIGIN?: string | undefined;
+    HUB_SYNC_QUEUE?: Env["HUB_SYNC_QUEUE"] | undefined;
+  },
   principal: AdminPrincipal,
   challengeId: string,
   input: Record<string, unknown>,
@@ -1544,9 +1562,26 @@ export async function resolveProvisionalChallenge(
       env.DB.prepare(
         `UPDATE submissions SET status = 'refuted', verified_at = NULL
          WHERE id = ?
+           AND status IN ('provisional', 'verified', 'disputed')
            AND EXISTS (SELECT 1 FROM provisional_challenges WHERE id = ? AND status = 'upheld_refuted' AND resolved_at = ?)`,
       ).bind(chal.submission_id, chal.id, nowMs),
     );
+    if (chal.submission_status === "verified") {
+      // Guarded delta -1 shard increment runs iff UPDATE submissions above changed 1 row.
+      const decShardId = pickCounterShard(chal.submission_id);
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO counter_shards (
+             entity_type, entity_id, metric, shard_id, delta, updated_at
+           )
+           SELECT 'swarm', ?, 'verified_submission_count', ?, -1, ?
+           WHERE changes() = 1
+           ON CONFLICT(entity_type, entity_id, metric, shard_id) DO UPDATE SET
+             delta = counter_shards.delta - 1,
+             updated_at = excluded.updated_at`,
+        ).bind(chal.swarm_id, decShardId, nowMs),
+      );
+    }
     const tierCfg = TRUST_TIER_CONFIG[chal.swarm_trust_tier] ?? TRUST_TIER_CONFIG.unranked;
     const isSelfDealing = chal.challenger_user_id === chal.submission_author_user_id;
     const scaledDelta =
@@ -1689,6 +1724,16 @@ export async function resolveProvisionalChallenge(
     return { ok: false, status: 409, error: "challenge_already_resolved" };
   }
 
+  if (resolution === "upheld_refuted" && chal.submission_status === "verified" && env.HUB_SYNC_QUEUE) {
+    await enqueueCoalesceDebounced(
+      { HUB_SYNC_QUEUE: env.HUB_SYNC_QUEUE },
+      chal.swarm_id,
+      nowMs,
+    );
+  }
+  await purgeHubEdgeCache(env as Env, { swarmId: chal.swarm_id });
+  await invalidateRollupWatermarks(env.DB);
+
   return {
     ok: true,
     challenge_id: chal.id,
@@ -1702,7 +1747,7 @@ export async function resolveProvisionalChallenge(
 const VALID_EXT_RESOLUTIONS = new Set(["verified", "rejected"]);
 
 export async function resolveExternalSolution(
-  env: Pick<Env, "DB">,
+  env: Pick<Env, "DB"> & { HUB_ORIGIN?: string | undefined },
   principal: AdminPrincipal,
   claimId: string,
   input: Record<string, unknown>,
@@ -1878,6 +1923,9 @@ export async function resolveExternalSolution(
   if ((batchResults[0]?.meta?.changes ?? 0) !== 1) {
     return { ok: false, status: 409, error: "external_solution_already_resolved" };
   }
+
+  await purgeHubEdgeCache(env as Env, { swarmId: claim.swarm_id });
+  await invalidateRollupWatermarks(env.DB);
 
   return {
     ok: true,

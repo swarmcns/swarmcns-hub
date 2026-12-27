@@ -7,9 +7,12 @@
  */
 
 import { loadSystemFlags } from "../db/client";
-import type { EligibilityTier, Env } from "../types";
+import type { EligibilityTier, Env, HubQueueMessage } from "../types";
+import { readEffectiveSwarmCounters } from "./counters";
 import { base64Decode, decodeUtf8Strict } from "./crypto";
+import { purgeHubEdgeCache } from "./edgeCache";
 import { hubFetch, readResponseJsonBounded } from "./hubFetch";
+import { invalidateRollupWatermarks } from "./rollups";
 
 const GITHUB_API_BASE = "https://api.github.com";
 const MAX_YAML_BYTES = 64 * 1024;
@@ -18,6 +21,11 @@ const MAX_TREE_BYTES = 1024 * 1024;
 const MAX_AI_INPUT_CHARS = 8_000;
 
 export const ABUSE_QUARANTINE_THRESHOLD = 3;
+export const DEFAULT_ABUSE_QUARANTINE_K = 2;
+export const DEFAULT_ABUSE_HARD_PAUSE_MULTIPLIER = 2;
+export const DEFAULT_ABUSE_STEWARD_HOLD_MIN_WATCHERS = 100;
+export const LAYER_B_MAX_RETRIES = 2;
+export const LAYER_B_TIMEOUT_MS = 8_000;
 export const AI_MODERATION_MODEL = "@cf/meta/llama-3.1-8b-instruct";
 export const LAYER_A_CACHE_TTL_MS = 30 * 60 * 1000;
 export const LAYER_A_CACHE_MAX_ENTRIES = 256;
@@ -169,8 +177,22 @@ export interface LayerBResult {
   rationale: string;
   editChecklist: string[];
   aiUnavailable: boolean;
+  transientError?: boolean;
   rateLimited?: boolean;
   retryAfterSeconds?: number;
+}
+
+export interface AbuseThresholdConfig {
+  k: number;
+  hardPauseMultiplier: number;
+  stewardHoldMinWatchers: number;
+}
+
+export interface AbuseThresholds {
+  threshold: number;
+  hardPauseThreshold: number;
+  activeWatchers: number;
+  useStewardHold: boolean;
 }
 
 export interface StewardEscalationCooldownResult {
@@ -1439,13 +1461,27 @@ export async function runLayerBClassifier(
         },
       ): Promise<unknown>;
     };
-    const raw = await aiRunner.run(AI_MODERATION_MODEL, {
-      messages: [
-        { role: "system", content: LAYER_B_SYSTEM_PROMPT },
-        { role: "user", content: fenced },
-      ],
-      max_tokens: 512,
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutHandle = setTimeout(() => reject(new Error("layer_b_timeout")), LAYER_B_TIMEOUT_MS);
     });
+    let raw: unknown;
+    try {
+      raw = await Promise.race([
+        aiRunner.run(AI_MODERATION_MODEL, {
+          messages: [
+            { role: "system", content: LAYER_B_SYSTEM_PROMPT },
+            { role: "user", content: fenced },
+          ],
+          max_tokens: 512,
+        }),
+        timeoutPromise,
+      ]);
+    } finally {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+      }
+    }
     const parsed = parseLayerBOutput(raw);
     if (!parsed) {
       return {
@@ -1457,15 +1493,162 @@ export async function runLayerBClassifier(
       };
     }
     return parsed;
-  } catch {
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.message === "layer_b_timeout";
     return {
       verdict: "ESCALATED_TO_STEWARD",
       classesFlagged: [],
-      rationale: "AI classifier invocation failed; escalated for steward review.",
+      rationale: isTimeout
+        ? "AI classifier timed out; escalated for retry or steward review."
+        : "AI classifier invocation failed; escalated for retry or steward review.",
       editChecklist: [],
       aiUnavailable: true,
+      transientError: true,
     };
   }
+}
+
+/**
+ * Enqueue a bounded exponential-backoff retry message for transient Layer B
+ * Workers AI timeouts/errors before escalating to a human steward.
+ */
+export async function enqueueLayerBRetry(
+  env: { HUB_SYNC_QUEUE?: Queue<HubQueueMessage> | undefined },
+  swarmId: string,
+  attempt: number = 0,
+  nowMs: number = Date.now(),
+): Promise<boolean> {
+  if (!Number.isFinite(attempt) || attempt < 0 || attempt >= LAYER_B_MAX_RETRIES) {
+    return false;
+  }
+  if (!env.HUB_SYNC_QUEUE || typeof env.HUB_SYNC_QUEUE.send !== "function") {
+    return false;
+  }
+  const delaySeconds = Math.min(300, 15 * 2 ** Math.floor(attempt));
+  await env.HUB_SYNC_QUEUE.send(
+    {
+      kind: "retry_layer_b",
+      swarm_id: swarmId,
+      attempt: Math.floor(attempt) + 1,
+      enqueued_at: nowMs,
+    },
+    { delaySeconds },
+  );
+  return true;
+}
+
+export interface RetryLayerBResult {
+  action: "ack" | "requeued";
+  attempt: number;
+  verdict?: LayerBVerdict;
+  escalated?: boolean;
+}
+
+/**
+ * Queue consumer handler for `retry_layer_b` messages.
+ * Retries transient AI timeouts up to `LAYER_B_MAX_RETRIES` before persisting
+ * a final steward escalation verdict.
+ */
+export async function retryLayerBModeration(
+  env: Pick<Env, "DB" | "AI"> & {
+    HUB_SYNC_QUEUE?: Queue<HubQueueMessage> | undefined;
+    HUB_ORIGIN?: string | undefined;
+  },
+  swarmId: string,
+  attempt: number = 1,
+  nowMs: number = Date.now(),
+): Promise<RetryLayerBResult> {
+  const swarm = await env.DB.prepare(
+    `SELECT id, slug, repo_full_name, title, summary, status, editorial_lane,
+            vote_count, verified_scan_sha
+     FROM swarms
+     WHERE id = ?`,
+  )
+    .bind(swarmId)
+    .first<{
+      id: string;
+      slug: string;
+      repo_full_name: string | null;
+      title: string;
+      summary: string;
+      status: string;
+      editorial_lane: string;
+      vote_count: number;
+      verified_scan_sha: string | null;
+    }>();
+
+  if (!swarm || swarm.status === "removed" || swarm.status === "paused" || swarm.status === "quarantined") {
+    return { action: "ack", attempt };
+  }
+
+  const layerB = await runLayerBClassifier(env, {
+    title: swarm.title,
+    summary: swarm.summary,
+    repoFullName: swarm.repo_full_name,
+  });
+
+  if (layerB.transientError && attempt < LAYER_B_MAX_RETRIES) {
+    const requeued = await enqueueLayerBRetry(env, swarm.id, attempt, nowMs);
+    if (requeued) {
+      return { action: "requeued", attempt: attempt + 1, verdict: layerB.verdict };
+    }
+  }
+
+  const syntheticLayerA: LayerAScanResult = {
+    passed: true,
+    scannedSha: swarm.verified_scan_sha ?? "retry_layer_b",
+    trapSurfacePathsPresent: [],
+    findings: [],
+    summary: "Layer B retry verdict persisted.",
+  };
+  await persistModerationVerdict(env.DB, swarm.id, syntheticLayerA, layerB, nowMs);
+
+  let visibilityChanged = false;
+  if (layerB.verdict === "PASS" && swarm.status === "moderating") {
+    const overlays = await readEffectiveSwarmCounters(env.DB, [swarm.id]);
+    const effVotes = Number(swarm.vote_count ?? 0) + (overlays.get(swarm.id)?.vote_count ?? 0);
+    const hasRepo = swarm.repo_full_name !== null && swarm.repo_full_name.trim().length > 0;
+    const isCurated = swarm.editorial_lane === "frontier_curated";
+    let nextStatus = "proposed";
+    if (isCurated) {
+      nextStatus = hasRepo ? "active" : "needs_host";
+    } else if (effVotes >= 25) {
+      nextStatus = hasRepo ? "active" : "needs_host";
+    }
+    await env.DB.prepare(
+      "UPDATE swarms SET status = ?, updated_at = ? WHERE id = ? AND status = 'moderating'",
+    )
+      .bind(nextStatus, nowMs, swarm.id)
+      .run();
+    visibilityChanged = true;
+  } else if (
+    (layerB.verdict === "NEEDS_EDIT" || layerB.verdict === "ESCALATED_TO_STEWARD") &&
+    (swarm.status === "active" || swarm.status === "proposed" || swarm.status === "needs_host")
+  ) {
+    await env.DB.prepare(
+      "UPDATE swarms SET status = 'moderating', verified_scan_sha = NULL, updated_at = ? WHERE id = ? AND status IN ('active', 'proposed', 'needs_host')",
+    )
+      .bind(nowMs, swarm.id)
+      .run();
+    visibilityChanged = true;
+  }
+
+  if (visibilityChanged) {
+    const purgeHints: { swarmId?: string; slug?: string; repoFullName?: string } = {
+      swarmId: swarm.id,
+      slug: swarm.slug,
+    };
+    if (swarm.repo_full_name) purgeHints.repoFullName = swarm.repo_full_name;
+    await purgeHubEdgeCache(env as Env, purgeHints);
+    await invalidateRollupWatermarks(env.DB);
+  }
+
+  return {
+    action: "ack",
+    attempt,
+    verdict: layerB.verdict,
+    escalated: layerB.verdict === "ESCALATED_TO_STEWARD",
+  };
 }
 
 export async function applyKillSwitch(
@@ -1478,6 +1661,9 @@ export async function applyKillSwitch(
     publicSummary: string;
     targetStatus?: "paused" | "removed";
     nowMs?: number;
+    cacheEnv?: Pick<Env, "HUB_ORIGIN">;
+    slug?: string | null;
+    repoFullName?: string | null;
   },
 ): Promise<void> {
   const nowMs = params.nowMs ?? Date.now();
@@ -1504,6 +1690,39 @@ export async function applyKillSwitch(
         nowMs,
       ),
   ]);
+
+  try {
+    await invalidateRollupWatermarks(db);
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        level: "error",
+        event: "kill_switch_rollup_invalidation_failed",
+        swarm_id: swarmId,
+        error: err instanceof Error ? err.message : "unknown_error",
+      }),
+    );
+  }
+
+  if (params.cacheEnv) {
+    try {
+      const hints: { swarmId?: string; slug?: string; repoFullName?: string } = { swarmId };
+      if (params.slug) hints.slug = params.slug;
+      if (params.repoFullName) hints.repoFullName = params.repoFullName;
+      await purgeHubEdgeCache(params.cacheEnv as Env, hints);
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          level: "error",
+          event: "kill_switch_edge_cache_purge_failed",
+          swarm_id: swarmId,
+          error: err instanceof Error ? err.message : "unknown_error",
+        }),
+      );
+    }
+  }
 }
 
 /**
@@ -1595,6 +1814,104 @@ export interface AbuseReportResult {
   duplicate: boolean;
   distinct_eligible_reports: number;
   quarantined: boolean;
+  steward_hold?: boolean;
+  threshold?: number;
+  hard_pause_threshold?: number;
+  active_watchers?: number;
+}
+
+/**
+ * Compute tiered Sybil-resistant abuse thresholds from active watcher count.
+ * Formula: `max(3, Math.ceil(Math.log10(Math.max(1, activeWatchers)) * k))`.
+ */
+export function computeAbuseThresholds(
+  activeWatchers: number,
+  config?: Partial<AbuseThresholdConfig>,
+): AbuseThresholds {
+  const rawK = config?.k;
+  const k = typeof rawK === "number" && Number.isFinite(rawK) && rawK > 0
+    ? rawK
+    : DEFAULT_ABUSE_QUARANTINE_K;
+  const rawMult = config?.hardPauseMultiplier;
+  const hardPauseMultiplier =
+    typeof rawMult === "number" && Number.isFinite(rawMult) && rawMult >= 1
+      ? rawMult
+      : DEFAULT_ABUSE_HARD_PAUSE_MULTIPLIER;
+  const rawMinWatchers = config?.stewardHoldMinWatchers;
+  const stewardHoldMinWatchers =
+    typeof rawMinWatchers === "number" && Number.isFinite(rawMinWatchers) && rawMinWatchers >= 0
+      ? Math.floor(rawMinWatchers)
+      : DEFAULT_ABUSE_STEWARD_HOLD_MIN_WATCHERS;
+
+  const nonNegWatchers =
+    typeof activeWatchers === "number" && Number.isFinite(activeWatchers) && activeWatchers > 0
+      ? Math.floor(activeWatchers)
+      : 0;
+  const threshold = Math.max(
+    ABUSE_QUARANTINE_THRESHOLD,
+    Math.ceil(Math.log10(Math.max(1, nonNegWatchers)) * k),
+  );
+  const hardPauseThreshold = Math.max(threshold, Math.ceil(threshold * hardPauseMultiplier));
+  const useStewardHold = nonNegWatchers >= stewardHoldMinWatchers;
+
+  return {
+    threshold,
+    hardPauseThreshold,
+    activeWatchers: nonNegWatchers,
+    useStewardHold,
+  };
+}
+
+function parsePositiveFlagNumber(raw: string | undefined): number | null {
+  if (raw === undefined) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed === "number" && Number.isFinite(parsed)) {
+      return parsed;
+    }
+    if (typeof parsed === "string" && parsed.trim().length > 0) {
+      const n = Number(parsed.trim());
+      if (Number.isFinite(n)) return n;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Load configurable abuse threshold tuning knobs from `system_flags`,
+ * falling back cleanly to safe defaults if rows are absent.
+ */
+export async function loadAbuseThresholdConfig(db: D1Database): Promise<AbuseThresholdConfig> {
+  const defaults: AbuseThresholdConfig = {
+    k: DEFAULT_ABUSE_QUARANTINE_K,
+    hardPauseMultiplier: DEFAULT_ABUSE_HARD_PAUSE_MULTIPLIER,
+    stewardHoldMinWatchers: DEFAULT_ABUSE_STEWARD_HOLD_MIN_WATCHERS,
+  };
+  try {
+    const rows = await db
+      .prepare(
+        `SELECT key, value_json
+         FROM system_flags
+         WHERE key IN ('abuse_quarantine_k', 'abuse_hard_pause_multiplier', 'abuse_steward_hold_min_watchers')`,
+      )
+      .all<{ key: string; value_json: string }>();
+    for (const row of rows.results ?? []) {
+      const num = parsePositiveFlagNumber(row.value_json);
+      if (num === null) continue;
+      if (row.key === "abuse_quarantine_k" && num > 0) {
+        defaults.k = num;
+      } else if (row.key === "abuse_hard_pause_multiplier" && num >= 1) {
+        defaults.hardPauseMultiplier = num;
+      } else if (row.key === "abuse_steward_hold_min_watchers" && num >= 0) {
+        defaults.stewardHoldMinWatchers = Math.floor(num);
+      }
+    }
+  } catch {
+    return defaults;
+  }
+  return defaults;
 }
 
 /**
@@ -1602,6 +1919,14 @@ export interface AbuseReportResult {
  * Uses `INSERT OR IGNORE` backed by `idx_modlog_abuse_report_unique` and a single
  * atomic `db.batch` so concurrent duplicate reports or threshold crossings never
  * double-count or emit duplicate `'quarantine'` log rows.
+ *
+ * Tiered Sybil resistance:
+ *   - Small/unproven swarms (`activeWatchers < stewardHoldMinWatchers`): immediate
+ *     quarantine at `threshold` (default 3 for low-watcher swarms).
+ *   - Watched swarms (`activeWatchers >= stewardHoldMinWatchers`): hitting `threshold`
+ *     routes FIRST to provisional steward hold (`abuse_steward_holds` + `admin_only`
+ *     `ai_flag`), and hard public pause (`status = 'quarantined'`) triggers at
+ *     `hardPauseThreshold = Math.ceil(threshold * hardPauseMultiplier)`.
  */
 export async function handleAbuseReport(
   db: D1Database,
@@ -1619,9 +1944,17 @@ export async function handleAbuseReport(
   }
 
   const swarm = await db
-    .prepare("SELECT id, status FROM swarms WHERE id = ?")
+    .prepare(
+      "SELECT id, status, vote_count, github_stars, submission_count FROM swarms WHERE id = ?",
+    )
     .bind(swarmId)
-    .first<{ id: string; status: string }>();
+    .first<{
+      id: string;
+      status: string;
+      vote_count: number;
+      github_stars: number;
+      submission_count: number;
+    }>();
   if (!swarm) {
     return { ok: false, status: 404, error: "swarm_not_found" };
   }
@@ -1631,12 +1964,120 @@ export async function handleAbuseReport(
     return { ok: false, status: 400, error: "reason_required" };
   }
 
+  const overlays = await readEffectiveSwarmCounters(db, [swarmId]);
+  const overlay = overlays.get(swarmId);
+  const effVotes = Math.max(0, Number(swarm.vote_count ?? 0) + (overlay?.vote_count ?? 0));
+  const effSubmissions = Math.max(
+    0,
+    Number(swarm.submission_count ?? 0) + (overlay?.submission_count ?? 0),
+  );
+  const activeWatchers = Math.max(
+    effVotes,
+    Number(swarm.github_stars ?? 0),
+    effSubmissions,
+  );
+  const config = await loadAbuseThresholdConfig(db);
+  const thresholds = computeAbuseThresholds(activeWatchers, config);
+  const quarantineLimit = thresholds.useStewardHold
+    ? thresholds.hardPauseThreshold
+    : thresholds.threshold;
+
   const candidateReportId = crypto.randomUUID();
   const quarantineLogId = crypto.randomUUID();
-  const quarantineReason = `auto_quarantine_threshold_reached (threshold>=${ABUSE_QUARANTINE_THRESHOLD} distinct eligible reports)`;
+  const quarantineReason = `auto_quarantine_threshold_reached (threshold>=${quarantineLimit} distinct eligible reports)`;
+
+  if (!thresholds.useStewardHold) {
+    const batchResults = await db.batch([
+      // [0] Duplicate-safe abuse report insert (backed by idx_modlog_abuse_report_unique).
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO moderation_log (
+             id, target_type, target_id, action, visibility, public_summary,
+             actor_type, actor_user_id, reason, evidence_r2_key, created_at
+           ) VALUES (?, 'swarm', ?, 'abuse_report', 'admin_only', NULL, 'user', ?, ?, NULL, ?)`,
+        )
+        .bind(candidateReportId, swarmId, reporter.id, sanitizedReason, nowMs),
+      // [1] Conditional auto-quarantine UPDATE when distinct eligible reports reach threshold.
+      db
+        .prepare(
+          `UPDATE swarms
+           SET status = 'quarantined', updated_at = ?
+           WHERE id = ?
+             AND status NOT IN ('quarantined', 'removed')
+             AND (
+               SELECT COUNT(DISTINCT m.actor_user_id)
+               FROM moderation_log m
+               INNER JOIN users u ON u.id = m.actor_user_id
+               WHERE m.target_type = 'swarm'
+                 AND m.target_id = ?
+                 AND m.action = 'abuse_report'
+                 AND u.account_state = 'active'
+                 AND u.eligibility_tier IN ('voter_eligible', 'ranked_eligible')
+             ) >= ?`,
+        )
+        .bind(nowMs, swarmId, swarmId, quarantineLimit),
+      // [2] Single 'quarantine' log entry inserted ONLY when statement [1] changed 1 row.
+      db
+        .prepare(
+          `INSERT INTO moderation_log (
+             id, target_type, target_id, action, visibility, public_summary,
+             actor_type, actor_user_id, reason, evidence_r2_key, created_at
+           )
+           SELECT ?, 'swarm', ?, 'quarantine', 'admin_only', NULL, 'system', NULL, ?, NULL, ?
+           WHERE changes() = 1`,
+        )
+        .bind(quarantineLogId, swarmId, quarantineReason, nowMs),
+      // [3] Authoritative report ID, distinct eligible count, and resulting swarm status.
+      db
+        .prepare(
+          `SELECT
+             (SELECT id FROM moderation_log
+              WHERE target_type = 'swarm' AND target_id = ? AND action = 'abuse_report' AND actor_user_id = ?
+              LIMIT 1) AS report_id,
+             (SELECT COUNT(DISTINCT m.actor_user_id)
+              FROM moderation_log m
+              INNER JOIN users u ON u.id = m.actor_user_id
+              WHERE m.target_type = 'swarm'
+                AND m.target_id = ?
+                AND m.action = 'abuse_report'
+                AND u.account_state = 'active'
+                AND u.eligibility_tier IN ('voter_eligible', 'ranked_eligible')) AS distinct_cnt,
+             (SELECT status FROM swarms WHERE id = ?) AS current_status`,
+        )
+        .bind(swarmId, reporter.id, swarmId, swarmId),
+    ]);
+
+    const insertChanges = batchResults[0]?.meta?.changes ?? 0;
+    const duplicate = insertChanges === 0;
+    const updateChanges = batchResults[1]?.meta?.changes ?? 0;
+    const snapshot = (batchResults[3]?.results?.[0] ?? null) as {
+      report_id?: string | null;
+      distinct_cnt?: number;
+      current_status?: string | null;
+    } | null;
+
+    const reportId = snapshot?.report_id ?? candidateReportId;
+    const distinctEligible = Number(snapshot?.distinct_cnt ?? 0);
+    const quarantined = updateChanges > 0 || snapshot?.current_status === "quarantined";
+
+    return {
+      ok: true,
+      report_id: reportId,
+      duplicate,
+      distinct_eligible_reports: distinctEligible,
+      quarantined,
+      steward_hold: false,
+      threshold: thresholds.threshold,
+      hard_pause_threshold: thresholds.hardPauseThreshold,
+      active_watchers: thresholds.activeWatchers,
+    };
+  }
+
+  const stewardHoldFlagId = crypto.randomUUID();
+  const stewardHoldReason = `abuse_steward_hold: threshold>=${thresholds.threshold} (hard_pause>=${thresholds.hardPauseThreshold}, watchers=${thresholds.activeWatchers})`;
 
   const batchResults = await db.batch([
-    // [0] Duplicate-safe abuse report insert (backed by idx_modlog_abuse_report_unique).
+    // [0] Duplicate-safe abuse report insert.
     db
       .prepare(
         `INSERT OR IGNORE INTO moderation_log (
@@ -1645,7 +2086,81 @@ export async function handleAbuseReport(
          ) VALUES (?, 'swarm', ?, 'abuse_report', 'admin_only', NULL, 'user', ?, ?, NULL, ?)`,
       )
       .bind(candidateReportId, swarmId, reporter.id, sanitizedReason, nowMs),
-    // [1] Conditional auto-quarantine UPDATE when distinct eligible reports reach threshold.
+    // [1] Emit one-time admin_only ai_flag when crossing into provisional steward hold.
+    db
+      .prepare(
+        `INSERT INTO moderation_log (
+           id, target_type, target_id, action, visibility, public_summary,
+           actor_type, actor_user_id, reason, evidence_r2_key, created_at
+         )
+         SELECT ?, 'swarm', ?, 'ai_flag', 'admin_only', NULL, 'system', NULL, ?, NULL, ?
+         WHERE NOT EXISTS (SELECT 1 FROM abuse_steward_holds WHERE swarm_id = ?)
+           AND (
+             SELECT COUNT(DISTINCT m.actor_user_id)
+             FROM moderation_log m
+             INNER JOIN users u ON u.id = m.actor_user_id
+             WHERE m.target_type = 'swarm'
+               AND m.target_id = ?
+               AND m.action = 'abuse_report'
+               AND u.account_state = 'active'
+               AND u.eligibility_tier IN ('voter_eligible', 'ranked_eligible')
+           ) >= ?`,
+      )
+      .bind(
+        stewardHoldFlagId,
+        swarmId,
+        stewardHoldReason,
+        nowMs,
+        swarmId,
+        swarmId,
+        thresholds.threshold,
+      ),
+    // [2] Upsert abuse_steward_holds when threshold reached on watched swarm.
+    db
+      .prepare(
+        `INSERT INTO abuse_steward_holds (
+           swarm_id, distinct_eligible_reports, threshold, hard_pause_threshold,
+           active_watchers, held_at, updated_at
+         )
+         SELECT ?, (
+           SELECT COUNT(DISTINCT m.actor_user_id)
+           FROM moderation_log m
+           INNER JOIN users u ON u.id = m.actor_user_id
+           WHERE m.target_type = 'swarm'
+             AND m.target_id = ?
+             AND m.action = 'abuse_report'
+             AND u.account_state = 'active'
+             AND u.eligibility_tier IN ('voter_eligible', 'ranked_eligible')
+         ), ?, ?, ?, ?, ?
+         WHERE (
+           SELECT COUNT(DISTINCT m.actor_user_id)
+           FROM moderation_log m
+           INNER JOIN users u ON u.id = m.actor_user_id
+           WHERE m.target_type = 'swarm'
+             AND m.target_id = ?
+             AND m.action = 'abuse_report'
+             AND u.account_state = 'active'
+             AND u.eligibility_tier IN ('voter_eligible', 'ranked_eligible')
+         ) >= ?
+         ON CONFLICT(swarm_id) DO UPDATE SET
+           distinct_eligible_reports = excluded.distinct_eligible_reports,
+           threshold = excluded.threshold,
+           hard_pause_threshold = excluded.hard_pause_threshold,
+           active_watchers = excluded.active_watchers,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(
+        swarmId,
+        swarmId,
+        thresholds.threshold,
+        thresholds.hardPauseThreshold,
+        thresholds.activeWatchers,
+        nowMs,
+        nowMs,
+        swarmId,
+        thresholds.threshold,
+      ),
+    // [3] Conditional hard public pause only at hardPauseThreshold.
     db
       .prepare(
         `UPDATE swarms
@@ -1663,8 +2178,8 @@ export async function handleAbuseReport(
                AND u.eligibility_tier IN ('voter_eligible', 'ranked_eligible')
            ) >= ?`,
       )
-      .bind(nowMs, swarmId, swarmId, ABUSE_QUARANTINE_THRESHOLD),
-    // [2] Single 'quarantine' log entry inserted ONLY when statement [1] changed 1 row.
+      .bind(nowMs, swarmId, swarmId, thresholds.hardPauseThreshold),
+    // [4] Single 'quarantine' log entry inserted ONLY when statement [3] changed 1 row.
     db
       .prepare(
         `INSERT INTO moderation_log (
@@ -1675,7 +2190,7 @@ export async function handleAbuseReport(
          WHERE changes() = 1`,
       )
       .bind(quarantineLogId, swarmId, quarantineReason, nowMs),
-    // [3] Authoritative report ID, distinct eligible count, and resulting swarm status.
+    // [5] Authoritative snapshot.
     db
       .prepare(
         `SELECT
@@ -1690,23 +2205,26 @@ export async function handleAbuseReport(
               AND m.action = 'abuse_report'
               AND u.account_state = 'active'
               AND u.eligibility_tier IN ('voter_eligible', 'ranked_eligible')) AS distinct_cnt,
-           (SELECT status FROM swarms WHERE id = ?) AS current_status`,
+           (SELECT status FROM swarms WHERE id = ?) AS current_status,
+           EXISTS (SELECT 1 FROM abuse_steward_holds WHERE swarm_id = ?) AS held`,
       )
-      .bind(swarmId, reporter.id, swarmId, swarmId),
+      .bind(swarmId, reporter.id, swarmId, swarmId, swarmId),
   ]);
 
   const insertChanges = batchResults[0]?.meta?.changes ?? 0;
   const duplicate = insertChanges === 0;
-  const updateChanges = batchResults[1]?.meta?.changes ?? 0;
-  const snapshot = (batchResults[3]?.results?.[0] ?? null) as {
+  const updateChanges = batchResults[3]?.meta?.changes ?? 0;
+  const snapshot = (batchResults[5]?.results?.[0] ?? null) as {
     report_id?: string | null;
     distinct_cnt?: number;
     current_status?: string | null;
+    held?: number;
   } | null;
 
   const reportId = snapshot?.report_id ?? candidateReportId;
   const distinctEligible = Number(snapshot?.distinct_cnt ?? 0);
   const quarantined = updateChanges > 0 || snapshot?.current_status === "quarantined";
+  const stewardHold = !quarantined && Number(snapshot?.held ?? 0) === 1;
 
   return {
     ok: true,
@@ -1714,5 +2232,9 @@ export async function handleAbuseReport(
     duplicate,
     distinct_eligible_reports: distinctEligible,
     quarantined,
+    steward_hold: stewardHold,
+    threshold: thresholds.threshold,
+    hard_pause_threshold: thresholds.hardPauseThreshold,
+    active_watchers: thresholds.activeWatchers,
   };
 }

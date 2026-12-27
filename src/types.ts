@@ -32,13 +32,20 @@ export interface RateLimitBinding {
 export interface HubQueueMessage {
   kind:
     | "github_sync"
+    | "sync_repo_batch"
     | "moderate_listing"
+    | "retry_layer_b"
+    | "coalesce_counters"
+    | "refresh_rollups"
+    | "graduate_submission"
     | "render_og_png"
     | "duel_finalize"
     | "horizon_check";
   swarm_id?: string;
+  swarm_ids?: string[];
   submission_id?: string;
   notable_result_id?: string;
+  attempt?: number;
   enqueued_at: number;
 }
 
@@ -51,8 +58,10 @@ export interface Env {
   DB: D1Database;
   ARTIFACTS: R2Bucket;
   HUB_SYNC_QUEUE: Queue<HubQueueMessage>;
+  HUB_OG_QUEUE?: Queue<HubQueueMessage>;
   AI: Ai;
   RATE_LIMITER: RateLimitBinding;
+  SEARCH_RATE_LIMITER?: RateLimitBinding;
 
   // Non-secret runtime vars
   HUB_ENV: HubEnvName;

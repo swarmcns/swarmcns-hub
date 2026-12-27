@@ -369,9 +369,10 @@ export async function handleAdminRoute(
       `SELECT id FROM notable_results ORDER BY created_at DESC LIMIT 200`,
     ).all<{ id: string }>();
     const ids = (rows.results ?? []).map((r) => r.id);
-    if (env.HUB_SYNC_QUEUE) {
+    const ogQueue = env.HUB_OG_QUEUE ?? env.HUB_SYNC_QUEUE;
+    if (ogQueue) {
       for (const id of ids) {
-        await env.HUB_SYNC_QUEUE.send({
+        await ogQueue.send({
           kind: "render_og_png",
           notable_result_id: id,
           enqueued_at: nowMs,

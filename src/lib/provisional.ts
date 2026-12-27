@@ -21,7 +21,8 @@
  *   and triggers `detectAndRecordNotableResults`.
  */
 
-import type { Env } from "../types";
+import type { Env, HubQueueMessage } from "../types";
+import { enqueueCoalesceDebounced, pickCounterShard } from "./counters";
 import {
   CRED_POINTS,
   DAY_MS,
@@ -44,6 +45,7 @@ export const CLASS_B_MIN_CRED = 25;
 export const CLASS_B_MAX_OPEN_HUB_WIDE = 2;
 export const CLASS_B_FRIVOLOUS_PENALTY = -15;
 export const CLASS_B_FRIVOLOUS_COOLDOWN_DAYS = 14;
+export const PROVISIONAL_INLINE_FINALIZE_LIMIT = 25;
 
 export type ChallengeTier = "machine_verifiable" | "steward_triaged";
 export type ChallengeClaimKind =
@@ -848,10 +850,30 @@ export async function resolveProvisionalChallenge(
     statements.push(
       env.DB.prepare(
         `UPDATE submissions
-         SET status = 'refuted'
-         WHERE id = ? AND status IN ('provisional', 'verified', 'disputed')`,
-      ).bind(row.submission_id),
+         SET status = 'refuted', verified_at = NULL
+         WHERE id = ?
+           AND status IN ('provisional', 'verified', 'disputed')
+           AND EXISTS (
+             SELECT 1 FROM provisional_challenges
+             WHERE id = ? AND status = 'upheld_refuted' AND resolved_at = ?
+           )`,
+      ).bind(row.submission_id, row.id, nowMs),
     );
+    if (row.submission_status === "verified") {
+      const decShardId = pickCounterShard(row.submission_id);
+      statements.push(
+        env.DB.prepare(
+          `INSERT INTO counter_shards (
+             entity_type, entity_id, metric, shard_id, delta, updated_at
+           )
+           SELECT 'swarm', ?, 'verified_submission_count', ?, -1, ?
+           WHERE changes() = 1
+           ON CONFLICT(entity_type, entity_id, metric, shard_id) DO UPDATE SET
+             delta = counter_shards.delta - 1,
+             updated_at = excluded.updated_at`,
+        ).bind(row.swarm_id, decShardId, nowMs),
+      );
+    }
     const tierCfg = TRUST_TIER_CONFIG[row.swarm_trust_tier] ?? TRUST_TIER_CONFIG.unranked;
     if (
       row.challenger_user_id !== row.author_user_id &&
@@ -953,6 +975,13 @@ export async function resolveProvisionalChallenge(
   }
 
   await env.DB.batch(statements);
+  if (
+    params.resolutionStatus === "upheld_refuted" &&
+    row.submission_status === "verified" &&
+    env.HUB_SYNC_QUEUE
+  ) {
+    await enqueueCoalesceDebounced(env, row.swarm_id, nowMs);
+  }
 
   return {
     ok: true,
@@ -965,20 +994,79 @@ export async function resolveProvisionalChallenge(
 }
 
 /**
+ * Settle Cred and detect/record Notable Results for a freshly graduated submission.
+ * Invoked inline for small batches (<= `PROVISIONAL_INLINE_FINALIZE_LIMIT`) and by
+ * the `graduate_submission` queue consumer for large spikes.
+ */
+export async function finalizeGraduatedSubmission(
+  env: Pick<Env, "DB" | "HUB_SYNC_QUEUE"> & {
+    HUB_OG_QUEUE?: Queue<HubQueueMessage> | undefined;
+    HUB_ORIGIN?: string | undefined;
+  },
+  submissionId: string,
+  nowMs: number = Date.now(),
+): Promise<{ ok: true; submission_id: string }> {
+  await settleSubmissionCred(env, submissionId, { nowMs });
+  await detectAndRecordNotableResults(env, submissionId, { nowMs });
+  await env.DB.prepare(
+    `UPDATE webhook_deliveries
+     SET status = 'graduated'
+     WHERE delivery_key = ?
+       AND source = 'provisional_graduation'`,
+  )
+    .bind(`grad:${submissionId}`)
+    .run();
+  return { ok: true, submission_id: submissionId };
+}
+
+/**
  * Atomic 15-minute `Provisional -> Verified` graduation Cron.
  *
- * Uses the conditional UPDATE:
- *   UPDATE submissions SET status='verified', verified_at=?
- *   WHERE id=? AND status='provisional' AND provisional_expires_at <= ?
- *     AND NOT EXISTS (SELECT 1 FROM provisional_challenges WHERE submission_id = submissions.id AND status IN ('open', 'upheld_refuted'))
- *
- * Records `grad:<submission_id>` idempotency marker, increments swarm
- * `verified_submission_count`, settles Cred, and triggers `detectAndRecordNotableResults`.
+ * Sweeps any previously stranded `'pending_finalize'` `grad:*` markers first,
+ * then uses a single atomic `DB.batch` (conditional submission update,
+ * `grad:<id>` `'pending_finalize'` marker, and guarded sharded
+ * `verified_submission_count` `+1` increment). Small batches (<= 25) settle
+ * Cred and Notable Results inline; larger batches fan out `graduate_submission`
+ * messages onto `HUB_SYNC_QUEUE`.
  */
 export async function runProvisionalGraduationCron(
-  env: Pick<Env, "DB" | "HUB_SYNC_QUEUE"> & { HUB_ORIGIN?: string },
+  env: Pick<Env, "DB" | "HUB_SYNC_QUEUE"> & {
+    HUB_OG_QUEUE?: Queue<HubQueueMessage> | undefined;
+    HUB_ORIGIN?: string | undefined;
+  },
   nowMs: number = Date.now(),
 ): Promise<GraduationCronResult> {
+  const strandedRes = await env.DB.prepare(
+    `SELECT delivery_key
+     FROM webhook_deliveries
+     WHERE source = 'provisional_graduation'
+       AND status = 'pending_finalize'
+     ORDER BY received_at ASC
+     LIMIT 100`,
+  ).all<{ delivery_key: string }>();
+
+  const pendingFinalizeMap = new Map<string, { id: string; swarm_id: string }>();
+  const strandedIds: string[] = [];
+  for (const row of strandedRes.results ?? []) {
+    if (row.delivery_key.startsWith("grad:")) {
+      const subId = row.delivery_key.slice("grad:".length).trim();
+      if (subId.length > 0) strandedIds.push(subId);
+    }
+  }
+  if (strandedIds.length > 0) {
+    const strandedSubs = await env.DB.prepare(
+      `SELECT id, swarm_id
+       FROM submissions
+       WHERE id IN (SELECT value FROM json_each(?))
+         AND status = 'verified'`,
+    )
+      .bind(JSON.stringify(strandedIds))
+      .all<{ id: string; swarm_id: string }>();
+    for (const s of strandedSubs.results ?? []) {
+      pendingFinalizeMap.set(s.id, { id: s.id, swarm_id: s.swarm_id });
+    }
+  }
+
   const candidates = await env.DB.prepare(
     `SELECT id, swarm_id, repo_full_name
      FROM submissions
@@ -991,56 +1079,103 @@ export async function runProvisionalGraduationCron(
     .bind(nowMs)
     .all<{ id: string; swarm_id: string; repo_full_name: string }>();
 
+  const rows = candidates.results;
   const graduatedIds: string[] = [];
   const blockedOrSkippedIds: string[] = [];
   const errors: Array<{ submission_id: string; message: string }> = [];
 
-  for (const sub of candidates.results) {
-    try {
-      const gradRes = await env.DB.prepare(
-        `UPDATE submissions
-         SET status = 'verified',
-             verified_at = ?
-         WHERE id = ?
-           AND status = 'provisional'
-           AND provisional_expires_at <= ?
-           AND NOT EXISTS (
-             SELECT 1 FROM provisional_challenges
-             WHERE submission_id = submissions.id
-               AND status IN ('open', 'upheld_refuted')
-           )`,
-      )
-        .bind(nowMs, sub.id, nowMs)
-        .run();
+  if (rows.length > 0) {
+    // Phase 1: Single atomic DB.batch per batch with conditional update +
+    // pending_finalize grad:<id> marker + guarded counter_shards +1 increment.
+    const phase1Statements: D1PreparedStatement[] = [];
+    for (const sub of rows) {
+      const gradKey = `grad:${sub.id}`;
+      const shardId = pickCounterShard(sub.id);
+      phase1Statements.push(
+        env.DB.prepare(
+          `UPDATE submissions
+           SET status = 'verified',
+               verified_at = ?
+           WHERE id = ?
+             AND status = 'provisional'
+             AND provisional_expires_at <= ?
+             AND NOT EXISTS (
+               SELECT 1 FROM provisional_challenges
+               WHERE submission_id = submissions.id
+                 AND status IN ('open', 'upheld_refuted')
+             )`,
+        ).bind(nowMs, sub.id, nowMs),
+        env.DB.prepare(
+          `INSERT OR IGNORE INTO webhook_deliveries (
+             delivery_key, source, repo_full_name, status, http_status, received_at, expires_at
+           )
+           SELECT ?, 'provisional_graduation', ?, 'pending_finalize', 200, ?, ?
+           WHERE changes() = 1`,
+        ).bind(gradKey, sub.repo_full_name, nowMs, nowMs + GRAD_MARKER_TTL_MS),
+        env.DB.prepare(
+          `INSERT INTO counter_shards (
+             entity_type, entity_id, metric, shard_id, delta, updated_at
+           )
+           SELECT 'swarm', ?, 'verified_submission_count', ?, 1, ?
+           WHERE changes() = 1
+           ON CONFLICT(entity_type, entity_id, metric, shard_id) DO UPDATE SET
+             delta = counter_shards.delta + 1,
+             updated_at = excluded.updated_at`,
+        ).bind(sub.swarm_id, shardId, nowMs),
+      );
+    }
 
-      if ((gradRes.meta?.changes ?? 0) !== 1) {
+    const phase1Results = await env.DB.batch(phase1Statements);
+    const touchedSwarmIds = new Set<string>();
+
+    for (let i = 0; i < rows.length; i += 1) {
+      const sub = rows[i];
+      if (!sub) continue;
+      const gradChanges = phase1Results[i * 3]?.meta?.changes ?? 0;
+      const markerChanges = phase1Results[i * 3 + 1]?.meta?.changes ?? 0;
+      if (gradChanges !== 1) {
         blockedOrSkippedIds.push(sub.id);
         continue;
       }
-
-      const gradKey = `grad:${sub.id}`;
-      const markerRes = await env.DB.prepare(
-        `INSERT OR IGNORE INTO webhook_deliveries (
-           delivery_key, source, repo_full_name, status, http_status, received_at, expires_at
-         ) VALUES (?, 'provisional_graduation', ?, 'graduated', 200, ?, ?)`,
-      )
-        .bind(gradKey, sub.repo_full_name, nowMs, nowMs + GRAD_MARKER_TTL_MS)
-        .run();
-
-      if ((markerRes.meta?.changes ?? 0) === 1) {
-        await env.DB.prepare(
-          `UPDATE swarms
-           SET verified_submission_count = verified_submission_count + 1,
-               updated_at = ?
-           WHERE id = ?`,
-        )
-          .bind(nowMs, sub.swarm_id)
-          .run();
+      pendingFinalizeMap.set(sub.id, { id: sub.id, swarm_id: sub.swarm_id });
+      if (markerChanges === 1) {
+        touchedSwarmIds.add(sub.swarm_id);
       }
+    }
 
-      await settleSubmissionCred(env, sub.id, { nowMs });
-      await detectAndRecordNotableResults(env, sub.id, { nowMs });
+    for (const swarmId of touchedSwarmIds) {
+      await enqueueCoalesceDebounced(env, swarmId, nowMs);
+    }
+  }
 
+  const toFinalize = [...pendingFinalizeMap.values()];
+  if (toFinalize.length === 0) {
+    return {
+      ok: true,
+      scanned: rows.length,
+      graduated_ids: [],
+      blocked_or_skipped_ids: blockedOrSkippedIds,
+      errors: [],
+    };
+  }
+
+  // Phase 2: Inline finalize for small batches, queue fan-out for large spikes.
+  const canFanOut =
+    toFinalize.length > PROVISIONAL_INLINE_FINALIZE_LIMIT &&
+    Boolean(env.HUB_SYNC_QUEUE && typeof env.HUB_SYNC_QUEUE.send === "function");
+
+  for (const sub of toFinalize) {
+    try {
+      if (canFanOut) {
+        await env.HUB_SYNC_QUEUE.send({
+          kind: "graduate_submission",
+          submission_id: sub.id,
+          swarm_id: sub.swarm_id,
+          enqueued_at: nowMs,
+        });
+      } else {
+        await finalizeGraduatedSubmission(env, sub.id, nowMs);
+      }
       graduatedIds.push(sub.id);
     } catch (err) {
       errors.push({
@@ -1052,7 +1187,7 @@ export async function runProvisionalGraduationCron(
 
   return {
     ok: true,
-    scanned: candidates.results.length,
+    scanned: rows.length,
     graduated_ids: graduatedIds,
     blocked_or_skipped_ids: blockedOrSkippedIds,
     errors,

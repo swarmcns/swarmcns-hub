@@ -14,6 +14,7 @@ import {
   validateBountyInput,
 } from "../src/lib/bounties";
 import { clearGitHubAppTokenCache } from "../src/lib/githubAppAuth";
+import { coalesceCounterShards, readEffectiveSwarmCounters } from "../src/lib/counters";
 import { setTestHubFetch } from "../src/lib/hubFetch";
 import {
   checkStewardEscalationCooldown,
@@ -548,6 +549,9 @@ join_policy:
       expect(resB.status).toBe(200);
     }
 
+    const preCoalesce = await readEffectiveSwarmCounters(db, ["sw-path-a"]);
+    expect(preCoalesce.get("sw-path-a")?.vote_count).toBe(24);
+    await coalesceCounterShards(db, { entityId: "sw-path-a" });
     const rowA24 = await db
       .prepare("SELECT status, vote_count FROM swarms WHERE id = 'sw-path-a'")
       .first<{ status: string; vote_count: number }>();

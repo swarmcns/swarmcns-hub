@@ -222,7 +222,22 @@ describe("S2-06 Admin & Steward Control Plane", () => {
 
   beforeEach(async () => {
     clearRuntimeStatusCache();
+    const dropTriggers = [
+      "trg_swarms_fts_ai",
+      "trg_swarms_fts_ad",
+      "trg_swarms_fts_au",
+      "trg_users_fts_ai",
+      "trg_users_fts_ad",
+      "trg_users_fts_au",
+    ];
     const dropTables = [
+      "swarms_fts",
+      "users_fts",
+      "abuse_steward_holds",
+      "rollup_watermarks",
+      "rig_rollups",
+      "leaderboard_rollups",
+      "counter_shards",
       "admin_audit_log",
       "steward_roles",
       "rotation_schedule",
@@ -245,6 +260,9 @@ describe("S2-06 Admin & Steward Control Plane", () => {
       "users",
     ];
     await db.prepare("PRAGMA foreign_keys = OFF").run();
+    for (const trg of dropTriggers) {
+      await db.prepare(`DROP TRIGGER IF EXISTS ${trg}`).run();
+    }
     for (const t of dropTables) {
       await db.prepare(`DROP TABLE IF EXISTS ${t}`).run();
     }

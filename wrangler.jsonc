@@ -53,6 +53,10 @@
       {
         "binding": "HUB_SYNC_QUEUE",
         "queue": "swarmcns-hub-sync"
+      },
+      {
+        "binding": "HUB_OG_QUEUE",
+        "queue": "swarmcns-hub-og"
       }
     ],
     "consumers": [
@@ -60,7 +64,15 @@
         "queue": "swarmcns-hub-sync",
         "max_batch_size": 10,
         "max_batch_timeout": 5,
-        "max_retries": 3
+        "max_retries": 3,
+        "dead_letter_queue": "swarmcns-hub-sync-dlq"
+      },
+      {
+        "queue": "swarmcns-hub-og",
+        "max_batch_size": 5,
+        "max_batch_timeout": 10,
+        "max_retries": 3,
+        "dead_letter_queue": "swarmcns-hub-og-dlq"
       }
     ]
   },
@@ -73,6 +85,14 @@
       "namespace_id": "1001",
       "simple": {
         "limit": 60,
+        "period": 60
+      }
+    },
+    {
+      "name": "SEARCH_RATE_LIMITER",
+      "namespace_id": "1011",
+      "simple": {
+        "limit": 120,
         "period": 60
       }
     }
@@ -118,6 +138,10 @@
           {
             "binding": "HUB_SYNC_QUEUE",
             "queue": "swarmcns-hub-sync-staging"
+          },
+          {
+            "binding": "HUB_OG_QUEUE",
+            "queue": "swarmcns-hub-og-staging"
           }
         ],
         "consumers": [
@@ -125,7 +149,15 @@
             "queue": "swarmcns-hub-sync-staging",
             "max_batch_size": 10,
             "max_batch_timeout": 5,
-            "max_retries": 3
+            "max_retries": 3,
+            "dead_letter_queue": "swarmcns-hub-sync-dlq-staging"
+          },
+          {
+            "queue": "swarmcns-hub-og-staging",
+            "max_batch_size": 5,
+            "max_batch_timeout": 10,
+            "max_retries": 3,
+            "dead_letter_queue": "swarmcns-hub-og-dlq-staging"
           }
         ]
       },
@@ -140,6 +172,14 @@
             "limit": 120,
             "period": 60
           }
+        },
+        {
+          "name": "SEARCH_RATE_LIMITER",
+          "namespace_id": "1012",
+          "simple": {
+            "limit": 240,
+            "period": 60
+          }
         }
       ],
       "triggers": {
@@ -151,12 +191,14 @@
         "HUB_ALLOWED_ORGS": "swarmcns,swarmcns-arena",
         "HUB_ALLOW_PRIVATE_REPOS": "true",
         "HUB_TURNSTILE_TEST_MODE": "true",
-        "HUB_STAGING_GATE_REQUIRED": "true"
+        "HUB_STAGING_GATE_REQUIRED": "true",
+        "TURNSTILE_SITE_KEY": "1x00000000000000000000AA"
       }
     },
     // Isolated preview environment for pre-promotion smoke verification.
     "preview": {
       "name": "swarmcns-hub-preview",
+      "routes": [],
       "d1_databases": [
         {
           "binding": "DB",
@@ -176,6 +218,10 @@
           {
             "binding": "HUB_SYNC_QUEUE",
             "queue": "swarmcns-hub-sync-preview"
+          },
+          {
+            "binding": "HUB_OG_QUEUE",
+            "queue": "swarmcns-hub-og-preview"
           }
         ],
         "consumers": [
@@ -183,7 +229,15 @@
             "queue": "swarmcns-hub-sync-preview",
             "max_batch_size": 10,
             "max_batch_timeout": 5,
-            "max_retries": 3
+            "max_retries": 3,
+            "dead_letter_queue": "swarmcns-hub-sync-dlq-preview"
+          },
+          {
+            "queue": "swarmcns-hub-og-preview",
+            "max_batch_size": 5,
+            "max_batch_timeout": 10,
+            "max_retries": 3,
+            "dead_letter_queue": "swarmcns-hub-og-dlq-preview"
           }
         ]
       },
@@ -198,6 +252,14 @@
             "limit": 120,
             "period": 60
           }
+        },
+        {
+          "name": "SEARCH_RATE_LIMITER",
+          "namespace_id": "1013",
+          "simple": {
+            "limit": 240,
+            "period": 60
+          }
         }
       ],
       "triggers": {
@@ -208,7 +270,8 @@
         "HUB_ORIGIN": "https://preview-hub.swarmcns.ai",
         "HUB_ALLOW_PRIVATE_REPOS": "false",
         "HUB_TURNSTILE_TEST_MODE": "true",
-        "HUB_STAGING_GATE_REQUIRED": "false"
+        "HUB_STAGING_GATE_REQUIRED": "false",
+        "TURNSTILE_SITE_KEY": "1x00000000000000000000AA"
       }
     }
   }

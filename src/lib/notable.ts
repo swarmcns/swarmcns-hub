@@ -16,7 +16,8 @@ export type NotableKind =
 export interface NotableEnv {
   DB: D1Database;
   HUB_SYNC_QUEUE: Queue<HubQueueMessage>;
-  HUB_ORIGIN?: string;
+  HUB_OG_QUEUE?: Queue<HubQueueMessage> | undefined;
+  HUB_ORIGIN?: string | undefined;
 }
 
 export interface DetectNotableOptions {
@@ -128,7 +129,7 @@ async function isNumberOneRecord(
 /**
  * Automatically detect and idempotently record Notable Results for verified submissions ONLY.
  * Never fires for `provisional`, `unranked_self_hosted`, `disputed`, `refuted`, or `disqualified`.
- * Enqueues a `render_og_png` message onto `HUB_SYNC_QUEUE` for each newly created highlight.
+ * Enqueues a `render_og_png` message onto `HUB_OG_QUEUE` (falling back to `HUB_SYNC_QUEUE`) for each newly created highlight.
  */
 export async function detectAndRecordNotableResults(
   env: NotableEnv,
@@ -323,8 +324,9 @@ export async function detectAndRecordNotableResults(
 
     if ((insertRes.meta?.changes ?? 0) === 1) {
       let enqueuedOg = false;
-      if (env.HUB_SYNC_QUEUE && typeof env.HUB_SYNC_QUEUE.send === "function") {
-        await env.HUB_SYNC_QUEUE.send({
+      const ogQueue = env.HUB_OG_QUEUE ?? env.HUB_SYNC_QUEUE;
+      if (ogQueue && typeof ogQueue.send === "function") {
+        await ogQueue.send({
           kind: "render_og_png",
           swarm_id: sub.swarm_id,
           submission_id: sub.id,

@@ -10,18 +10,26 @@
  */
 
 import type { Env, HubQueueMessage } from "../types";
+import { coalesceCounterShards } from "./counters";
+import { purgeHubEdgeCache } from "./edgeCache";
 import { getCachedGitHubAppToken } from "./githubAppAuth";
 import { hubFetch, readResponseJsonBounded } from "./hubFetch";
 import {
   applyKillSwitch,
+  enqueueLayerBRetry,
   parseHubYaml,
   persistModerationVerdict,
+  retryLayerBModeration,
   runLayerBClassifier,
   scanRepositoryLayerA,
   verifyRepoManifest,
 } from "./moderation";
+import { finalizeGraduatedSubmission } from "./provisional";
+import { invalidateRollupWatermarks, refreshAllRollups } from "./rollups";
 
 export const GRAPHQL_BATCH_SIZE = 50;
+export const SYNC_FANOUT_MAX_REPOS_PER_TICK = 500;
+export const SYNC_FANOUT_PAGE_SIZE = 100;
 export const QUOTA_BACKOFF_THRESHOLD = 0.1;
 export const DEFAULT_BACKOFF_SECONDS = 300;
 export const MIN_BACKOFF_SECONDS = 60;
@@ -52,10 +60,21 @@ export interface ScheduledSyncResult {
   skippedReason?: string;
 }
 
+export interface PagedSyncFanoutResult {
+  scanned: number;
+  batchesEnqueued: number;
+  swarmIdsEnqueued: number;
+}
+
 export interface QueueSyncOptions {
   githubToken?: string;
   nowMs?: number;
 }
+
+type SyncEnv = Pick<
+  Env,
+  "DB" | "HUB_ENV" | "HUB_SYNC_QUEUE" | "GITHUB_APP_ID" | "GITHUB_APP_PRIVATE_KEY" | "GITHUB_SYNC_TOKEN"
+> & { HUB_ORIGIN?: string };
 
 /**
  * Mint (or return cached) short-lived GitHub App installation access token
@@ -228,31 +247,15 @@ function buildBatchGraphqlPayload(swarms: readonly SyncSwarmRow[]): {
 }
 
 /**
- * Cron-triggered 50-repo batched GitHub GraphQL sync.
- * Enforces `hub_opt_in: false` kill-switch, updates star counts / `synced_at`,
- * and enqueues Layer A/B re-scans when default-branch HEAD SHA drifts from `verified_scan_sha`.
+ * Shared 50-repo batched GitHub GraphQL sync executor used by both
+ * `runScheduledRepoSync` and the `sync_repo_batch` queue consumer.
  */
-export async function runScheduledRepoSync(
-  env: Pick<
-    Env,
-    "DB" | "HUB_ENV" | "HUB_SYNC_QUEUE" | "GITHUB_APP_ID" | "GITHUB_APP_PRIVATE_KEY" | "GITHUB_SYNC_TOKEN"
-  >,
+async function syncSwarmBatchGraphql(
+  swarms: readonly SyncSwarmRow[],
+  env: SyncEnv,
   options?: QueueSyncOptions,
 ): Promise<ScheduledSyncResult> {
   const nowMs = options?.nowMs ?? Date.now();
-  const rowsRes = await env.DB.prepare(
-    `SELECT id, slug, repo_full_name, default_branch, status,
-            github_etag, verified_scan_sha, github_stars, synced_at
-     FROM swarms
-     WHERE status IN ('active', 'judging', 'provisional', 'paused', 'needs_host')
-       AND repo_full_name IS NOT NULL
-     ORDER BY COALESCE(synced_at, 0) ASC
-     LIMIT ?`,
-  )
-    .bind(GRAPHQL_BATCH_SIZE)
-    .all<SyncSwarmRow>();
-
-  const swarms = rowsRes.results;
   if (swarms.length === 0) {
     return { synced: 0, notModified: 0, killSwitched: 0, reScanEnqueued: 0, backoffSeconds: null };
   }
@@ -314,7 +317,13 @@ export async function runScheduledRepoSync(
   const payload = await readResponseJsonBounded<GraphqlBatchResponse>(res, 1024 * 1024);
   const data = payload.data ?? {};
   const statements: D1PreparedStatement[] = [];
-  const killSwitchIds: Array<{ id: string; reason: string; summary: string }> = [];
+  const killSwitchIds: Array<{
+    id: string;
+    slug: string;
+    repoFullName: string;
+    reason: string;
+    summary: string;
+  }> = [];
   const reScanIds: string[] = [];
   let synced = 0;
 
@@ -325,6 +334,8 @@ export async function runScheduledRepoSync(
       if (swarm.status !== "paused" && swarm.status !== "removed" && swarm.status !== "quarantined") {
         killSwitchIds.push({
           id: swarm.id,
+          slug: swarm.slug,
+          repoFullName: swarm.repo_full_name,
           reason: "repo_missing_or_inaccessible",
           summary: "Repository is missing or inaccessible; listing paused automatically.",
         });
@@ -346,6 +357,8 @@ export async function runScheduledRepoSync(
               : "missing_hub_yaml";
         killSwitchIds.push({
           id: swarm.id,
+          slug: swarm.slug,
+          repoFullName: swarm.repo_full_name,
           reason,
           summary: `Listing paused automatically (${reason}).`,
         });
@@ -366,6 +379,8 @@ export async function runScheduledRepoSync(
       if (swarm.status !== "paused" && swarm.status !== "removed" && swarm.status !== "quarantined") {
         killSwitchIds.push({
           id: swarm.id,
+          slug: swarm.slug,
+          repoFullName: swarm.repo_full_name,
           reason: "hub_opt_in_false",
           summary: "Maintainer flipped hub_opt_in: false; listing hidden immediately.",
         });
@@ -407,6 +422,9 @@ export async function runScheduledRepoSync(
       reason: ks.reason,
       publicSummary: ks.summary,
       nowMs,
+      ...(env.HUB_ORIGIN ? { cacheEnv: { HUB_ORIGIN: env.HUB_ORIGIN } } : {}),
+      slug: ks.slug,
+      repoFullName: ks.repoFullName,
     });
   }
 
@@ -424,6 +442,102 @@ export async function runScheduledRepoSync(
     killSwitched: killSwitchIds.length,
     reScanEnqueued: reScanIds.length,
     backoffSeconds: immediateBackoff,
+  };
+}
+
+/**
+ * Cron-triggered 50-repo batched GitHub GraphQL sync.
+ * Enforces `hub_opt_in: false` kill-switch, updates star counts / `synced_at`,
+ * and enqueues Layer A/B re-scans when default-branch HEAD SHA drifts from `verified_scan_sha`.
+ */
+export async function runScheduledRepoSync(
+  env: SyncEnv,
+  options?: QueueSyncOptions,
+): Promise<ScheduledSyncResult> {
+  const rowsRes = await env.DB.prepare(
+    `SELECT id, slug, repo_full_name, default_branch, status,
+            github_etag, verified_scan_sha, github_stars, synced_at
+     FROM swarms
+     WHERE status IN ('active', 'judging', 'provisional', 'paused', 'needs_host')
+       AND repo_full_name IS NOT NULL
+     ORDER BY COALESCE(synced_at, 0) ASC
+     LIMIT ?`,
+  )
+    .bind(GRAPHQL_BATCH_SIZE)
+    .all<SyncSwarmRow>();
+
+  return syncSwarmBatchGraphql(rowsRes.results, env, options);
+}
+
+/**
+ * Keyset-paged background queue fan-out for up to `maxRepos` (default 500) stale
+ * repositories per cron tick, enqueuing 50-repo `sync_repo_batch` messages onto
+ * `HUB_SYNC_QUEUE`.
+ */
+export async function runPagedRepoSyncFanout(
+  env: Pick<Env, "DB" | "HUB_SYNC_QUEUE">,
+  options?: { maxRepos?: number; pageSize?: number; nowMs?: number },
+): Promise<PagedSyncFanoutResult> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const maxRepos = Math.max(
+    1,
+    Math.min(2_000, Math.floor(options?.maxRepos ?? SYNC_FANOUT_MAX_REPOS_PER_TICK)),
+  );
+  const pageSize = Math.max(
+    1,
+    Math.min(200, Math.floor(options?.pageSize ?? SYNC_FANOUT_PAGE_SIZE)),
+  );
+
+  const collectedIds: string[] = [];
+  let cursorSyncTs = -1;
+  let cursorId = "";
+
+  while (collectedIds.length < maxRepos) {
+    const remaining = maxRepos - collectedIds.length;
+    const limit = Math.min(pageSize, remaining);
+    const pageRes = await env.DB.prepare(
+      `SELECT id, COALESCE(synced_at, 0) AS sync_ts
+       FROM swarms
+       WHERE status IN ('active', 'judging', 'provisional', 'paused', 'needs_host')
+         AND repo_full_name IS NOT NULL
+         AND (
+           COALESCE(synced_at, 0) > ?
+           OR (COALESCE(synced_at, 0) = ? AND id > ?)
+         )
+       ORDER BY COALESCE(synced_at, 0) ASC, id ASC
+       LIMIT ?`,
+    )
+      .bind(cursorSyncTs, cursorSyncTs, cursorId, limit)
+      .all<{ id: string; sync_ts: number }>();
+
+    const rows = pageRes.results ?? [];
+    if (rows.length === 0) break;
+
+    for (const row of rows) {
+      collectedIds.push(row.id);
+    }
+    const last = rows[rows.length - 1];
+    if (!last || rows.length < limit) break;
+    cursorSyncTs = Number(last.sync_ts ?? 0);
+    cursorId = last.id;
+  }
+
+  let batchesEnqueued = 0;
+  for (let i = 0; i < collectedIds.length; i += GRAPHQL_BATCH_SIZE) {
+    const chunk = collectedIds.slice(i, i + GRAPHQL_BATCH_SIZE);
+    if (chunk.length === 0) continue;
+    await env.HUB_SYNC_QUEUE.send({
+      kind: "sync_repo_batch",
+      swarm_ids: chunk,
+      enqueued_at: nowMs,
+    });
+    batchesEnqueued += 1;
+  }
+
+  return {
+    scanned: collectedIds.length,
+    batchesEnqueued,
+    swarmIdsEnqueued: collectedIds.length,
   };
 }
 
@@ -451,7 +565,7 @@ export async function syncSingleRepoRest(
     | "GITHUB_APP_ID"
     | "GITHUB_APP_PRIVATE_KEY"
     | "GITHUB_SYNC_TOKEN"
-  >,
+  > & { HUB_ORIGIN?: string },
   options?: QueueSyncOptions,
 ): Promise<SingleRestSyncResult> {
   const nowMs = options?.nowMs ?? Date.now();
@@ -501,9 +615,6 @@ export async function syncSingleRepoRest(
     await env.DB.prepare("UPDATE swarms SET synced_at = ? WHERE id = ?")
       .bind(nowMs, swarm.id)
       .run();
-    if (backoff !== null) {
-      return { action: "retry", notModified: true, delaySeconds: backoff };
-    }
     return { action: "ack", notModified: true };
   }
 
@@ -514,6 +625,9 @@ export async function syncSingleRepoRest(
       reason: "missing_hub_yaml",
       publicSummary: "cns/hub.yaml removed from default branch; listing hidden immediately.",
       nowMs,
+      ...(env.HUB_ORIGIN ? { cacheEnv: { HUB_ORIGIN: env.HUB_ORIGIN } } : {}),
+      slug: swarm.slug,
+      repoFullName: swarm.repo_full_name,
     });
     return { action: "ack", killSwitched: true };
   }
@@ -531,6 +645,9 @@ export async function syncSingleRepoRest(
       reason: manifestCheck.reason ?? "hub_opt_in_false",
       publicSummary: "Maintainer disabled hub_opt_in; listing hidden immediately.",
       nowMs,
+      ...(env.HUB_ORIGIN ? { cacheEnv: { HUB_ORIGIN: env.HUB_ORIGIN } } : {}),
+      slug: swarm.slug,
+      repoFullName: swarm.repo_full_name,
     });
     return { action: "ack", killSwitched: true };
   }
@@ -543,10 +660,6 @@ export async function syncSingleRepoRest(
     )
       .bind(newEtag, stars, nowMs, nowMs, swarm.id)
       .run();
-
-    if (backoff !== null) {
-      return { action: "retry", delaySeconds: backoff };
-    }
   }
 
   return { action: "ack" };
@@ -567,19 +680,70 @@ export async function processSyncQueueBody(
       return syncSingleRepoRest(body.swarm_id, env, options);
     }
     const batchResult = await runScheduledRepoSync(env, options);
-    if (batchResult.backoffSeconds !== null) {
+    if (batchResult.synced === 0 && batchResult.killSwitched === 0 && batchResult.backoffSeconds !== null) {
       return { action: "retry", delaySeconds: batchResult.backoffSeconds };
     }
     return { action: "ack" };
   }
 
+  if (body.kind === "sync_repo_batch") {
+    const rawIds = Array.isArray(body.swarm_ids) ? body.swarm_ids : [];
+    const ids: string[] = [];
+    for (const item of rawIds) {
+      if (typeof item === "string" && item.trim().length > 0 && ids.length < GRAPHQL_BATCH_SIZE) {
+        const trimmed = item.trim();
+        if (!ids.includes(trimmed)) ids.push(trimmed);
+      }
+    }
+    if (ids.length === 0) {
+      return { action: "ack" };
+    }
+    const rowsRes = await env.DB.prepare(
+      `SELECT id, slug, repo_full_name, default_branch, status,
+              github_etag, verified_scan_sha, github_stars, synced_at
+       FROM swarms
+       WHERE id IN (SELECT value FROM json_each(?))
+         AND repo_full_name IS NOT NULL`,
+    )
+      .bind(JSON.stringify(ids))
+      .all<SyncSwarmRow>();
+    const batchResult = await syncSwarmBatchGraphql(rowsRes.results ?? [], env, options);
+    if (batchResult.synced === 0 && batchResult.killSwitched === 0 && batchResult.backoffSeconds !== null) {
+      return { action: "retry", delaySeconds: batchResult.backoffSeconds };
+    }
+    return { action: "ack" };
+  }
+
+  if (body.kind === "coalesce_counters") {
+    const coalesceOpts: { entityId?: string; nowMs?: number } = { nowMs };
+    if (body.swarm_id) coalesceOpts.entityId = body.swarm_id;
+    await coalesceCounterShards(env.DB, coalesceOpts);
+    return { action: "ack" };
+  }
+
+  if (body.kind === "refresh_rollups") {
+    await refreshAllRollups(env.DB, nowMs);
+    return { action: "ack" };
+  }
+
+  if (body.kind === "graduate_submission" && body.submission_id) {
+    await finalizeGraduatedSubmission(env, body.submission_id, nowMs);
+    return { action: "ack" };
+  }
+
+  if (body.kind === "retry_layer_b" && body.swarm_id) {
+    await retryLayerBModeration(env, body.swarm_id, body.attempt ?? 1, nowMs);
+    return { action: "ack" };
+  }
+
   if (body.kind === "moderate_listing" && body.swarm_id) {
     const swarm = await env.DB.prepare(
-      "SELECT id, repo_full_name, default_branch, title, summary, status FROM swarms WHERE id = ?",
+      "SELECT id, slug, repo_full_name, default_branch, title, summary, status FROM swarms WHERE id = ?",
     )
       .bind(body.swarm_id)
       .first<{
         id: string;
+        slug: string;
         repo_full_name: string | null;
         default_branch: string;
         title: string;
@@ -595,12 +759,32 @@ export async function processSyncQueueBody(
       return { action: "ack" };
     }
 
-    const scanOpts: Parameters<typeof scanRepositoryLayerA>[4] = {};
     const resolvedToken = await resolveSyncGitHubToken(env, {
       explicitToken: options?.githubToken,
       repoFullName: swarm.repo_full_name,
       nowMs,
     });
+
+    const manifestOpts: Parameters<typeof verifyRepoManifest>[3] = {
+      expectedDefaultBranch: swarm.default_branch,
+    };
+    if (resolvedToken.length > 0) manifestOpts.githubToken = resolvedToken;
+    const manifestCheck = await verifyRepoManifest(parsed.owner, parsed.repo, env, manifestOpts);
+    if (manifestCheck.killSwitch) {
+      await applyKillSwitch(env.DB, swarm.id, {
+        actorUserId: null,
+        actorType: "system",
+        reason: manifestCheck.reason ?? "hub_opt_in_false",
+        publicSummary: "Maintainer disabled hub_opt_in or removed manifest; listing hidden immediately.",
+        nowMs,
+        cacheEnv: env,
+        slug: swarm.slug,
+        repoFullName: swarm.repo_full_name,
+      });
+      return { action: "ack", killSwitched: true };
+    }
+
+    const scanOpts: Parameters<typeof scanRepositoryLayerA>[4] = {};
     if (resolvedToken.length > 0) scanOpts.githubToken = resolvedToken;
     const layerA = await scanRepositoryLayerA(parsed.owner, parsed.repo, swarm.default_branch, env, scanOpts);
     const layerB = await runLayerBClassifier(env, {
@@ -608,6 +792,10 @@ export async function processSyncQueueBody(
       summary: swarm.summary,
       repoFullName: swarm.repo_full_name,
     });
+    if (layerA.passed && layerB.transientError) {
+      await enqueueLayerBRetry(env, swarm.id, 0, nowMs);
+      return { action: "ack", reScanned: true };
+    }
     await persistModerationVerdict(env.DB, swarm.id, layerA, layerB, nowMs);
 
     if (!layerA.passed) {
@@ -616,10 +804,28 @@ export async function processSyncQueueBody(
       )
         .bind(nowMs, swarm.id)
         .run();
-    } else {
+      await purgeHubEdgeCache(env, {
+        swarmId: swarm.id,
+        slug: swarm.slug,
+        repoFullName: swarm.repo_full_name,
+      });
+      await invalidateRollupWatermarks(env.DB);
+    } else if (layerB.verdict === "PASS") {
       await env.DB.prepare("UPDATE swarms SET verified_scan_sha = ?, updated_at = ? WHERE id = ?")
         .bind(layerA.scannedSha, nowMs, swarm.id)
         .run();
+    } else {
+      await env.DB.prepare(
+        "UPDATE swarms SET status = 'moderating', verified_scan_sha = NULL, updated_at = ? WHERE id = ?",
+      )
+        .bind(nowMs, swarm.id)
+        .run();
+      await purgeHubEdgeCache(env, {
+        swarmId: swarm.id,
+        slug: swarm.slug,
+        repoFullName: swarm.repo_full_name,
+      });
+      await invalidateRollupWatermarks(env.DB);
     }
     return { action: "ack", reScanned: true };
   }

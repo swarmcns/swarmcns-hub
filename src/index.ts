@@ -21,8 +21,10 @@ import {
 } from "./lib/auth";
 import { buildPublicRuntimeStatus, checkAndTripBacklogCircuitBreaker } from "./lib/adminControl";
 import { compileWeeklyDigestBroadcast, reclaimExpiredBroadcastLeases } from "./lib/broadcasts";
+import { coalesceCounterShards } from "./lib/counters";
 import { runHorizonWatcherCron } from "./lib/horizon";
 import { runProvisionalGraduationCron } from "./lib/provisional";
+import { refreshAllRollups } from "./lib/rollups";
 import { runBiweeklyRotationCron, runHeroHealthGuard } from "./lib/rotation";
 import { handleAdminRoute } from "./routes/admin";
 import { handlePostAttestation } from "./routes/attestations";
@@ -33,8 +35,9 @@ import { handleGetReplay, handleMediaRequest, isMediaRoute } from "./routes/medi
 import { handleGetStatus } from "./routes/status";
 import { handleSwarmsRoute } from "./routes/swarms";
 import { handleUsersRoute } from "./routes/users";
+import { handleGitHubWebhook } from "./routes/webhooks";
 import { configureResvgWasm, processRenderOgQueueJob } from "./lib/ogRenderer";
-import { handleSyncQueueMessage, runScheduledRepoSync } from "./lib/sync";
+import { handleSyncQueueMessage, runPagedRepoSyncFanout } from "./lib/sync";
 import { handleOgRewriteRequest, isOgRewritePath } from "./lib/ogRewriter";
 import { HUB_VERSION } from "./version";
 import type { Env, HealthResponse, HubQueueMessage } from "./types";
@@ -70,6 +73,10 @@ async function handleAuthRequest(request: Request, env: Env, pathname: string): 
 }
 
 async function handleApiRequest(request: Request, env: Env, pathname: string): Promise<Response> {
+  if (pathname === "/api/v1/webhooks/github") {
+    return handleGitHubWebhook(request, env);
+  }
+
   if (pathname === "/api/v1/attestations") {
     return handlePostAttestation(request, env);
   }
@@ -181,10 +188,25 @@ async function handleApiRequest(request: Request, env: Env, pathname: string): P
 
 const KNOWN_QUEUE_KINDS = new Set<HubQueueMessage["kind"]>([
   "github_sync",
+  "sync_repo_batch",
   "moderate_listing",
+  "retry_layer_b",
+  "coalesce_counters",
+  "refresh_rollups",
+  "graduate_submission",
   "render_og_png",
   "duel_finalize",
   "horizon_check",
+]);
+
+const SYNC_QUEUE_KINDS = new Set<HubQueueMessage["kind"]>([
+  "github_sync",
+  "sync_repo_batch",
+  "moderate_listing",
+  "retry_layer_b",
+  "coalesce_counters",
+  "refresh_rollups",
+  "graduate_submission",
 ]);
 
 export default {
@@ -236,8 +258,20 @@ export default {
         message.ack();
         continue;
       }
-      if (body.kind === "github_sync" || body.kind === "moderate_listing") {
-        await handleSyncQueueMessage(message, env);
+      if (SYNC_QUEUE_KINDS.has(body.kind)) {
+        try {
+          await handleSyncQueueMessage(message, env);
+        } catch (err) {
+          const error = err instanceof Error ? err.message : "sync_queue_failed";
+          logEvent("error", "queue_sync_message_failed", {
+            env: env.HUB_ENV,
+            queue: batch.queue,
+            id: message.id,
+            kind: body.kind,
+            error,
+          });
+          message.retry({ delaySeconds: 30 });
+        }
         continue;
       }
       if (body.kind === "render_og_png") {
@@ -299,8 +333,10 @@ export default {
           purgeSummary = await purgeExpiredOperationalRows(env.DB, startedAtMs, {
             batchLimit: DEFAULT_PURGE_BATCH_LIMIT,
           });
-          await runScheduledRepoSync(env);
-          await runProvisionalGraduationCron(env);
+          await coalesceCounterShards(env.DB, { nowMs: startedAtMs });
+          await runPagedRepoSyncFanout(env, { nowMs: startedAtMs });
+          await runProvisionalGraduationCron(env, startedAtMs);
+          await refreshAllRollups(env.DB, startedAtMs);
           await reclaimExpiredBroadcastLeases(env);
           await runHeroHealthGuard(env);
           await checkAndTripBacklogCircuitBreaker(env);

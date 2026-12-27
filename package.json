@@ -1,6 +1,6 @@
 {
   "name": "swarmcns-hub",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "private": true,
   "description": "SwarmCNS Hub (hub.swarmcns.ai) — Open community registry of live joinable SwarmCNS swarms and Swarm Duels (Cloudflare Workers + D1 + R2, Apache-2.0).",
   "license": "Apache-2.0",
@@ -15,6 +15,7 @@
     "lint:invariants": "node scripts/lint-invariants.mjs",
     "test": "vitest run",
     "sim-lab": "node scripts/run-wave35-sim-lab.mjs",
+    "bench:tier-b": "node scripts/bench-tier-b.mjs",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:staging": "wrangler d1 migrations apply DB --env staging",
     "db:migrate:preview": "wrangler d1 migrations apply DB --env preview",

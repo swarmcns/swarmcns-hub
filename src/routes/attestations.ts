@@ -2,6 +2,10 @@
 
 import type { Env, VerifiedOidcClaims } from "../types";
 import { jsonWithHeaders, upsertOrClaimGitHubUser } from "../lib/auth";
+import {
+  buildIncrementCounterShardStatement,
+  enqueueCoalesceDebounced,
+} from "../lib/counters";
 import { settleSubmissionCred } from "../lib/cred";
 import {
   base64Decode,
@@ -120,7 +124,11 @@ interface AttestationEnvelope {
     oracle_audit_json: string | null;
     replay_r2_key: string | null;
     replay_sha256: string | null;
+    eval_mode: string | null;
+    ranked_eligible: boolean | null;
   } | null;
+  eval_mode: string | null;
+  ranked_eligible: boolean | null;
   replay_bytes: Uint8Array | null;
   rig_json: string;
   weight_class: string;
@@ -437,12 +445,37 @@ function parseEnvelope(rawBytes: Uint8Array): AttestationEnvelope {
       ? proofObj.auditor_model_family.trim().slice(0, 64)
       : null;
 
+  const topEvalMode =
+    typeof obj.eval_mode === "string" && obj.eval_mode.trim().length > 0
+      ? obj.eval_mode.trim().toLowerCase()
+      : null;
+  const topRankedEligible =
+    typeof obj.ranked_eligible === "boolean" ? obj.ranked_eligible : null;
+
   let evalOut: AttestationEnvelope["eval"] = null;
   if (obj.eval !== null && obj.eval !== undefined) {
     if (typeof obj.eval !== "object" || Array.isArray(obj.eval)) {
       throw new AttestationError(400, "invalid_envelope", "Invalid eval object");
     }
     const evalObj = obj.eval as Record<string, unknown>;
+    const evalMode =
+      typeof evalObj.eval_mode === "string" && evalObj.eval_mode.trim().length > 0
+        ? evalObj.eval_mode.trim().toLowerCase()
+        : null;
+    const evalRankedEligible =
+      typeof evalObj.ranked_eligible === "boolean" ? evalObj.ranked_eligible : null;
+    if (
+      evalMode === "fast_gate" ||
+      evalRankedEligible === false ||
+      topEvalMode === "fast_gate" ||
+      topRankedEligible === false
+    ) {
+      throw new AttestationError(
+        422,
+        "fast_gate_not_ranked_eligible",
+        "fast_gate smoke evaluations are not eligible for ranked attestation",
+      );
+    }
     const rawOracle =
       typeof evalObj.verification_oracle === "string"
         ? evalObj.verification_oracle.trim()
@@ -500,7 +533,15 @@ function parseEnvelope(rawBytes: Uint8Array): AttestationEnvelope {
       oracle_audit_json: oracleAuditJson,
       replay_r2_key: null,
       replay_sha256: replaySha256,
+      eval_mode: evalMode,
+      ranked_eligible: evalRankedEligible,
     };
+  } else if (topEvalMode === "fast_gate" || topRankedEligible === false) {
+    throw new AttestationError(
+      422,
+      "fast_gate_not_ranked_eligible",
+      "fast_gate smoke evaluations are not eligible for ranked attestation",
+    );
   }
 
   let replayBytes: Uint8Array | null = null;
@@ -548,6 +589,8 @@ function parseEnvelope(rawBytes: Uint8Array): AttestationEnvelope {
       acceptance_tampered: proofObj.acceptance_tampered === true,
     },
     eval: evalOut,
+    eval_mode: evalOut?.eval_mode ?? topEvalMode,
+    ranked_eligible: evalOut?.ranked_eligible ?? topRankedEligible,
     replay_bytes: replayBytes,
     rig_json: rigJson,
     weight_class: weightClass,
@@ -1341,7 +1384,7 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
     const verifiedInc = submissionStatus === "verified" ? 1 : 0;
 
     try {
-      await env.DB.batch([
+      const insertStmts: D1PreparedStatement[] = [
         env.DB.prepare(
           `INSERT INTO webhook_deliveries (
              delivery_key, source, repo_full_name, status, http_status, received_at, expires_at
@@ -1408,14 +1451,28 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
           verifiedAt,
           nowMs,
         ),
-        env.DB.prepare(
-          `UPDATE swarms
-           SET submission_count = submission_count + 1,
-               verified_submission_count = verified_submission_count + ?,
-               updated_at = ?
-           WHERE id = ?`,
-        ).bind(verifiedInc, nowMs, swarm.id),
-      ]);
+        buildIncrementCounterShardStatement(env.DB, {
+          entityType: "swarm",
+          entityId: swarm.id,
+          metric: "submission_count",
+          delta: 1,
+          shardKey: submissionId,
+          nowMs,
+        }),
+      ];
+      if (verifiedInc > 0) {
+        insertStmts.push(
+          buildIncrementCounterShardStatement(env.DB, {
+            entityType: "swarm",
+            entityId: swarm.id,
+            metric: "verified_submission_count",
+            delta: verifiedInc,
+            shardKey: submissionId,
+            nowMs,
+          }),
+        );
+      }
+      await env.DB.batch(insertStmts);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "";
       if (msg.includes("UNIQUE") || msg.includes("PRIMARY KEY")) {
@@ -1505,17 +1562,33 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
         }
       }
       try {
-        await env.DB.batch([
-          env.DB.prepare(
-            `UPDATE swarms
-             SET submission_count = MAX(0, submission_count - 1),
-                 verified_submission_count = MAX(0, verified_submission_count - ?),
-                 updated_at = ?
-             WHERE id = ? AND EXISTS (SELECT 1 FROM submissions WHERE id = ?)`,
-          ).bind(verifiedInc, nowMs, swarm.id, submissionId),
+        const rollbackStmts: D1PreparedStatement[] = [
+          buildIncrementCounterShardStatement(env.DB, {
+            entityType: "swarm",
+            entityId: swarm.id,
+            metric: "submission_count",
+            delta: -1,
+            shardKey: submissionId,
+            nowMs,
+          }),
+        ];
+        if (verifiedInc > 0) {
+          rollbackStmts.push(
+            buildIncrementCounterShardStatement(env.DB, {
+              entityType: "swarm",
+              entityId: swarm.id,
+              metric: "verified_submission_count",
+              delta: -verifiedInc,
+              shardKey: submissionId,
+              nowMs,
+            }),
+          );
+        }
+        rollbackStmts.push(
           env.DB.prepare("DELETE FROM submissions WHERE id = ?").bind(submissionId),
           env.DB.prepare("DELETE FROM webhook_deliveries WHERE delivery_key = ?").bind(deliveryKey),
-        ]);
+        );
+        await env.DB.batch(rollbackStmts);
       } catch (rollbackErr) {
         console.error(
           JSON.stringify({
@@ -1533,6 +1606,9 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
         "Failed to persist attestation artifact; please retry",
       );
     }
+
+    // 11b. Debounced background shard coalescing into swarms.submission_count / verified_submission_count.
+    await enqueueCoalesceDebounced(env, swarm.id, nowMs);
 
     // 12. For 0-day verified submissions, settle Cred and emit Notable Results (+ auto-enqueue broadcasts).
     let credAwarded = 0;

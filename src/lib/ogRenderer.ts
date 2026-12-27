@@ -7,8 +7,9 @@
  *     image/font network fetches, zero <script>/<foreignObject>/on*=).
  *   - `escapeXml()` strips ASCII control chars, XML-invalid chars, and Unicode
  *     BiDi overrides/isolates, and escapes &, <, >, ", ' (neutralizing ]]> too).
- *   - `renderSvgToPng()` runs strictly inside the `HUB_SYNC_QUEUE` consumer via
- *     `@cf-wasm/resvg` (`Resvg.async`), never synchronously on hot HTTP GET paths.
+ *   - `renderSvgToPng()` runs strictly inside the `HUB_OG_QUEUE` (or fallback
+ *     `HUB_SYNC_QUEUE`) consumer via `@cf-wasm/resvg` (`Resvg.async`), never
+ *     synchronously on hot HTTP GET paths.
  *   - Hot `GET /og/h/:id.png` cache misses return pre-baked `DEFAULT_OG_PNG_BYTES`
  *     (real 1200x630 Navy & Coral PNG, zero WASM invocation).
  */

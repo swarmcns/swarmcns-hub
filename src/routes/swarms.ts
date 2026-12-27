@@ -20,8 +20,27 @@ import {
   validateBountyInput,
 } from "../lib/bounties";
 import {
+  applySwarmCounterOverlay,
+  buildIncrementCounterShardStatement,
+  enqueueCoalesceDebounced,
+  readEffectiveSwarmCounters,
+} from "../lib/counters";
+import {
+  canonicalizePublicCacheUrl,
+  checkSearchMissRateLimit,
+  matchEdgeCache,
+  purgeHubEdgeCache,
+  putEdgeCache,
+} from "../lib/edgeCache";
+import {
+  buildSafeFtsQuery,
+  decodeOpaqueCursor,
+  encodeOpaqueCursor,
+} from "../lib/rollups";
+import {
   applyKillSwitch,
   checkStewardEscalationCooldown,
+  enqueueLayerBRetry,
   handleAbuseReport,
   persistModerationVerdict,
   runLayerBClassifier,
@@ -291,8 +310,295 @@ const VALID_SWARM_SORTS = new Set([
   "stars",
 ]);
 
+type SwarmSortSpec =
+  | "popular:asc" | "popular:desc"
+  | "bounty:asc" | "bounty:desc"
+  | "newest:asc" | "newest:desc"
+  | "updated:asc" | "updated:desc"
+  | "title:asc" | "title:desc"
+  | "mode:asc" | "mode:desc"
+  | "oracle:asc" | "oracle:desc"
+  | "progress:asc" | "progress:desc"
+  | "submissions:asc" | "submissions:desc"
+  | "stars:asc" | "stars:desc";
+
 const SWARM_ASC_DEFAULT_SORTS = new Set(["title", "mode", "oracle"]);
 const MAX_SEARCH_QUERY_LEN = 100;
+const MAX_OFFSET_FALLBACK = 1000;
+
+const SWARM_SELECT_COLS = `id, slug, repo_full_name, github_repo_id, default_branch, title, summary,
+  mode, status, editorial_lane, verification_oracle, evaluator_kind,
+  metric_name, metric_direction, auto_merge_mode, trust_tier,
+  weight_classes_json, cns_min_version, verified_scan_sha, has_bounty,
+  bounty_usd_cents, vote_count, ready_card_count, done_card_count,
+  submission_count, verified_submission_count, github_stars, tags_json,
+  duel_closes_at, creator_user_id, created_at, updated_at, synced_at`;
+
+const SWARM_PUBLIC_FILTER_WHERE = `status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
+  AND (? IS NULL OR status = ?)
+  AND (? IS NULL OR mode = ?)
+  AND (? IS NULL OR verification_oracle = ?)
+  AND (? IS NULL OR editorial_lane = ?)
+  AND (? IS NULL OR has_bounty = ?)
+  AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(swarms.weight_classes_json) WHERE value = ?))`;
+
+const SWARM_FTS_SELECT_COLS = `s.id, s.slug, s.repo_full_name, s.github_repo_id, s.default_branch, s.title, s.summary,
+  s.mode, s.status, s.editorial_lane, s.verification_oracle, s.evaluator_kind,
+  s.metric_name, s.metric_direction, s.auto_merge_mode, s.trust_tier,
+  s.weight_classes_json, s.cns_min_version, s.verified_scan_sha, s.has_bounty,
+  s.bounty_usd_cents, s.vote_count, s.ready_card_count, s.done_card_count,
+  s.submission_count, s.verified_submission_count, s.github_stars, s.tags_json,
+  s.duel_closes_at, s.creator_user_id, s.created_at, s.updated_at, s.synced_at`;
+
+const SWARM_FTS_FILTER_WHERE = `s.status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
+  AND (? IS NULL OR s.status = ?)
+  AND (? IS NULL OR s.mode = ?)
+  AND (? IS NULL OR s.verification_oracle = ?)
+  AND (? IS NULL OR s.editorial_lane = ?)
+  AND (? IS NULL OR s.has_bounty = ?)
+  AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(s.weight_classes_json) WHERE value = ?))
+  AND swarms_fts MATCH ?`;
+
+const SWARM_ORDER_CLAUSE_BY_SORT: Readonly<Record<SwarmSortSpec, string>> = Object.freeze({
+  "popular:asc": "vote_count ASC, created_at DESC, id ASC",
+  "popular:desc": "vote_count DESC, created_at DESC, id ASC",
+  "newest:asc": "created_at ASC, id ASC",
+  "newest:desc": "created_at DESC, id ASC",
+  "updated:asc": "updated_at ASC, created_at DESC, id ASC",
+  "updated:desc": "updated_at DESC, created_at DESC, id ASC",
+  "submissions:asc": "submission_count ASC, created_at DESC, id ASC",
+  "submissions:desc": "submission_count DESC, created_at DESC, id ASC",
+  "stars:asc": "github_stars ASC, created_at DESC, id ASC",
+  "stars:desc": "github_stars DESC, created_at DESC, id ASC",
+  "title:asc": "lower(title) ASC, created_at DESC, id ASC",
+  "title:desc": "lower(title) DESC, created_at DESC, id ASC",
+  "mode:asc": "mode ASC, created_at DESC, id ASC",
+  "mode:desc": "mode DESC, created_at DESC, id ASC",
+  "oracle:asc": "verification_oracle ASC, created_at DESC, id ASC",
+  "oracle:desc": "verification_oracle DESC, created_at DESC, id ASC",
+  "bounty:asc": "has_bounty DESC, bounty_usd_cents ASC, vote_count DESC, created_at DESC, id ASC",
+  "bounty:desc": "has_bounty DESC, bounty_usd_cents DESC, vote_count DESC, created_at DESC, id ASC",
+  "progress:asc": "(CASE WHEN (done_card_count + ready_card_count) > 0 THEN 0 ELSE 1 END) ASC, (CASE WHEN (done_card_count + ready_card_count) > 0 THEN CAST(done_card_count AS REAL) / (done_card_count + ready_card_count) ELSE 0.0 END) ASC, ready_card_count DESC, vote_count DESC, created_at DESC, id ASC",
+  "progress:desc": "(CASE WHEN (done_card_count + ready_card_count) > 0 THEN 0 ELSE 1 END) ASC, (CASE WHEN (done_card_count + ready_card_count) > 0 THEN CAST(done_card_count AS REAL) / (done_card_count + ready_card_count) ELSE 0.0 END) DESC, ready_card_count DESC, vote_count DESC, created_at DESC, id ASC",
+});
+
+const SWARM_FTS_ORDER_CLAUSE_BY_SORT: Readonly<Record<SwarmSortSpec, string>> = Object.freeze({
+  "popular:asc": "s.vote_count ASC, s.created_at DESC, s.id ASC",
+  "popular:desc": "s.vote_count DESC, s.created_at DESC, s.id ASC",
+  "newest:asc": "s.created_at ASC, s.id ASC",
+  "newest:desc": "s.created_at DESC, s.id ASC",
+  "updated:asc": "s.updated_at ASC, s.created_at DESC, s.id ASC",
+  "updated:desc": "s.updated_at DESC, s.created_at DESC, s.id ASC",
+  "submissions:asc": "s.submission_count ASC, s.created_at DESC, s.id ASC",
+  "submissions:desc": "s.submission_count DESC, s.created_at DESC, s.id ASC",
+  "stars:asc": "s.github_stars ASC, s.created_at DESC, s.id ASC",
+  "stars:desc": "s.github_stars DESC, s.created_at DESC, s.id ASC",
+  "title:asc": "lower(s.title) ASC, s.created_at DESC, s.id ASC",
+  "title:desc": "lower(s.title) DESC, s.created_at DESC, s.id ASC",
+  "mode:asc": "s.mode ASC, s.created_at DESC, s.id ASC",
+  "mode:desc": "s.mode DESC, s.created_at DESC, s.id ASC",
+  "oracle:asc": "s.verification_oracle ASC, s.created_at DESC, s.id ASC",
+  "oracle:desc": "s.verification_oracle DESC, s.created_at DESC, s.id ASC",
+  "bounty:asc": "s.has_bounty DESC, s.bounty_usd_cents ASC, s.vote_count DESC, s.created_at DESC, s.id ASC",
+  "bounty:desc": "s.has_bounty DESC, s.bounty_usd_cents DESC, s.vote_count DESC, s.created_at DESC, s.id ASC",
+  "progress:asc": "(CASE WHEN (s.done_card_count + s.ready_card_count) > 0 THEN 0 ELSE 1 END) ASC, (CASE WHEN (s.done_card_count + s.ready_card_count) > 0 THEN CAST(s.done_card_count AS REAL) / (s.done_card_count + s.ready_card_count) ELSE 0.0 END) ASC, s.ready_card_count DESC, s.vote_count DESC, s.created_at DESC, s.id ASC",
+  "progress:desc": "(CASE WHEN (s.done_card_count + s.ready_card_count) > 0 THEN 0 ELSE 1 END) ASC, (CASE WHEN (s.done_card_count + s.ready_card_count) > 0 THEN CAST(s.done_card_count AS REAL) / (s.done_card_count + s.ready_card_count) ELSE 0.0 END) DESC, s.ready_card_count DESC, s.vote_count DESC, s.created_at DESC, s.id ASC",
+});
+
+const SWARM_CURSOR_PRED_BY_SORT: Readonly<Record<SwarmSortSpec, string>> = Object.freeze({
+  "popular:asc": "(vote_count > ? OR (vote_count = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "popular:desc": "(vote_count < ? OR (vote_count = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "newest:asc": "(created_at > ? OR (created_at = ? AND id > ?))",
+  "newest:desc": "(created_at < ? OR (created_at = ? AND id > ?))",
+  "updated:asc": "(updated_at > ? OR (updated_at = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "updated:desc": "(updated_at < ? OR (updated_at = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "submissions:asc": "(submission_count > ? OR (submission_count = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "submissions:desc": "(submission_count < ? OR (submission_count = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "stars:asc": "(github_stars > ? OR (github_stars = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "stars:desc": "(github_stars < ? OR (github_stars = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "title:asc": "(lower(title) > ? OR (lower(title) = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "title:desc": "(lower(title) < ? OR (lower(title) = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "mode:asc": "(mode > ? OR (mode = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "mode:desc": "(mode < ? OR (mode = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "oracle:asc": "(verification_oracle > ? OR (verification_oracle = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "oracle:desc": "(verification_oracle < ? OR (verification_oracle = ? AND (created_at < ? OR (created_at = ? AND id > ?))))",
+  "bounty:asc": "(has_bounty < ? OR (has_bounty = ? AND (bounty_usd_cents > ? OR (bounty_usd_cents = ? AND (vote_count < ? OR (vote_count = ? AND (created_at < ? OR (created_at = ? AND id > ?))))))))",
+  "bounty:desc": "(has_bounty < ? OR (has_bounty = ? AND (bounty_usd_cents < ? OR (bounty_usd_cents = ? AND (vote_count < ? OR (vote_count = ? AND (created_at < ? OR (created_at = ? AND id > ?))))))))",
+  "progress:asc": "((CASE WHEN (done_card_count + ready_card_count) > 0 THEN 0 ELSE 1 END) > ? OR ((CASE WHEN (done_card_count + ready_card_count) > 0 THEN 0 ELSE 1 END) = ? AND (done_card_count * ? > ? * (done_card_count + ready_card_count) OR (done_card_count * ? = ? * (done_card_count + ready_card_count) AND (ready_card_count < ? OR (ready_card_count = ? AND (vote_count < ? OR (vote_count = ? AND (created_at < ? OR (created_at = ? AND id > ?))))))))))",
+  "progress:desc": "((CASE WHEN (done_card_count + ready_card_count) > 0 THEN 0 ELSE 1 END) > ? OR ((CASE WHEN (done_card_count + ready_card_count) > 0 THEN 0 ELSE 1 END) = ? AND (done_card_count * ? < ? * (done_card_count + ready_card_count) OR (done_card_count * ? = ? * (done_card_count + ready_card_count) AND (ready_card_count < ? OR (ready_card_count = ? AND (vote_count < ? OR (vote_count = ? AND (created_at < ? OR (created_at = ? AND id > ?))))))))))",
+});
+
+const SWARM_FTS_CURSOR_PRED_BY_SORT: Readonly<Record<SwarmSortSpec, string>> = Object.freeze({
+  "popular:asc": "(s.vote_count > ? OR (s.vote_count = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "popular:desc": "(s.vote_count < ? OR (s.vote_count = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "newest:asc": "(s.created_at > ? OR (s.created_at = ? AND s.id > ?))",
+  "newest:desc": "(s.created_at < ? OR (s.created_at = ? AND s.id > ?))",
+  "updated:asc": "(s.updated_at > ? OR (s.updated_at = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "updated:desc": "(s.updated_at < ? OR (s.updated_at = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "submissions:asc": "(s.submission_count > ? OR (s.submission_count = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "submissions:desc": "(s.submission_count < ? OR (s.submission_count = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "stars:asc": "(s.github_stars > ? OR (s.github_stars = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "stars:desc": "(s.github_stars < ? OR (s.github_stars = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "title:asc": "(lower(s.title) > ? OR (lower(s.title) = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "title:desc": "(lower(s.title) < ? OR (lower(s.title) = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "mode:asc": "(s.mode > ? OR (s.mode = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "mode:desc": "(s.mode < ? OR (s.mode = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "oracle:asc": "(s.verification_oracle > ? OR (s.verification_oracle = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "oracle:desc": "(s.verification_oracle < ? OR (s.verification_oracle = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))",
+  "bounty:asc": "(s.has_bounty < ? OR (s.has_bounty = ? AND (s.bounty_usd_cents > ? OR (s.bounty_usd_cents = ? AND (s.vote_count < ? OR (s.vote_count = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))))))",
+  "bounty:desc": "(s.has_bounty < ? OR (s.has_bounty = ? AND (s.bounty_usd_cents < ? OR (s.bounty_usd_cents = ? AND (s.vote_count < ? OR (s.vote_count = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))))))",
+  "progress:asc": "((CASE WHEN (s.done_card_count + s.ready_card_count) > 0 THEN 0 ELSE 1 END) > ? OR ((CASE WHEN (s.done_card_count + s.ready_card_count) > 0 THEN 0 ELSE 1 END) = ? AND (s.done_card_count * ? > ? * (s.done_card_count + s.ready_card_count) OR (s.done_card_count * ? = ? * (s.done_card_count + s.ready_card_count) AND (s.ready_card_count < ? OR (s.ready_card_count = ? AND (s.vote_count < ? OR (s.vote_count = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))))))))",
+  "progress:desc": "((CASE WHEN (s.done_card_count + s.ready_card_count) > 0 THEN 0 ELSE 1 END) > ? OR ((CASE WHEN (s.done_card_count + s.ready_card_count) > 0 THEN 0 ELSE 1 END) = ? AND (s.done_card_count * ? < ? * (s.done_card_count + s.ready_card_count) OR (s.done_card_count * ? = ? * (s.done_card_count + s.ready_card_count) AND (s.ready_card_count < ? OR (s.ready_card_count = ? AND (s.vote_count < ? OR (s.vote_count = ? AND (s.created_at < ? OR (s.created_at = ? AND s.id > ?))))))))))",
+});
+
+function buildSwarmSortSqlTable(
+  orderMap: Readonly<Record<SwarmSortSpec, string>>,
+  cursorMap: Readonly<Record<SwarmSortSpec, string>>,
+  useFts: boolean,
+  withCursor: boolean,
+): Readonly<Record<SwarmSortSpec, string>> {
+  const out = {} as Record<SwarmSortSpec, string>;
+  const selectCols = useFts ? SWARM_FTS_SELECT_COLS : SWARM_SELECT_COLS;
+  const fromClause = useFts
+    ? "FROM swarms s INNER JOIN swarms_fts f ON f.rowid = s.rowid"
+    : "FROM swarms";
+  const whereBase = useFts ? SWARM_FTS_FILTER_WHERE : SWARM_PUBLIC_FILTER_WHERE;
+  const tail = withCursor ? "LIMIT ?" : "LIMIT ? OFFSET ?";
+
+  for (const key of Object.keys(orderMap) as SwarmSortSpec[]) {
+    const whereClause = withCursor
+      ? `${whereBase} AND ${cursorMap[key]}`
+      : whereBase;
+    out[key] = `SELECT ${selectCols} ${fromClause} WHERE ${whereClause} ORDER BY ${orderMap[key]} ${tail}`;
+  }
+  return Object.freeze(out);
+}
+
+const SWARM_LIST_SQL_BY_SORT = buildSwarmSortSqlTable(
+  SWARM_ORDER_CLAUSE_BY_SORT,
+  SWARM_CURSOR_PRED_BY_SORT,
+  false,
+  false,
+);
+const SWARM_LIST_FTS_SQL_BY_SORT = buildSwarmSortSqlTable(
+  SWARM_FTS_ORDER_CLAUSE_BY_SORT,
+  SWARM_FTS_CURSOR_PRED_BY_SORT,
+  true,
+  false,
+);
+const SWARM_CURSOR_SQL_BY_SORT = buildSwarmSortSqlTable(
+  SWARM_ORDER_CLAUSE_BY_SORT,
+  SWARM_CURSOR_PRED_BY_SORT,
+  false,
+  true,
+);
+const SWARM_CURSOR_FTS_SQL_BY_SORT = buildSwarmSortSqlTable(
+  SWARM_FTS_ORDER_CLAUSE_BY_SORT,
+  SWARM_FTS_CURSOR_PRED_BY_SORT,
+  true,
+  true,
+);
+
+function buildSwarmCursorBindings(
+  sortSpec: SwarmSortSpec,
+  cursor: Record<string, unknown>,
+): Array<string | number> | null {
+  if (cursor.s !== sortSpec) return null;
+  if (typeof cursor.id !== "string" || cursor.id.length === 0) return null;
+  if (typeof cursor.c !== "number" || !Number.isFinite(cursor.c)) return null;
+  const id = cursor.id;
+  const c = cursor.c;
+
+  if (sortSpec === "newest:asc" || sortSpec === "newest:desc") {
+    return [c, c, id];
+  }
+  if (sortSpec === "bounty:asc" || sortSpec === "bounty:desc") {
+    if (
+      typeof cursor.hb !== "number" ||
+      typeof cursor.bc !== "number" ||
+      typeof cursor.vc !== "number"
+    ) {
+      return null;
+    }
+    return [cursor.hb, cursor.hb, cursor.bc, cursor.bc, cursor.vc, cursor.vc, c, c, id];
+  }
+  if (sortSpec === "progress:asc" || sortSpec === "progress:desc") {
+    if (
+      typeof cursor.np !== "number" ||
+      typeof cursor.dn !== "number" ||
+      typeof cursor.dm !== "number" ||
+      typeof cursor.rc !== "number" ||
+      typeof cursor.vc !== "number" ||
+      !Number.isInteger(cursor.dn) ||
+      !Number.isInteger(cursor.dm) ||
+      cursor.dn < 0 ||
+      cursor.dm < 0
+    ) {
+      return null;
+    }
+    return [
+      cursor.np, cursor.np,
+      cursor.dm, cursor.dn,
+      cursor.dm, cursor.dn,
+      cursor.rc, cursor.rc,
+      cursor.vc, cursor.vc,
+      c, c,
+      id,
+    ];
+  }
+  if (
+    sortSpec === "title:asc" || sortSpec === "title:desc" ||
+    sortSpec === "mode:asc" || sortSpec === "mode:desc" ||
+    sortSpec === "oracle:asc" || sortSpec === "oracle:desc"
+  ) {
+    if (typeof cursor.v !== "string") return null;
+    return [cursor.v, cursor.v, c, c, id];
+  }
+  if (typeof cursor.v !== "number" || !Number.isFinite(cursor.v)) return null;
+  return [cursor.v, cursor.v, c, c, id];
+}
+
+function toAsciiLower(value: string): string {
+  return value.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+}
+
+function encodeSwarmCursor(sortSpec: SwarmSortSpec, row: SwarmPublicRow): string {
+  if (sortSpec === "newest:asc" || sortSpec === "newest:desc") {
+    return encodeOpaqueCursor({ s: sortSpec, c: row.created_at, id: row.id });
+  }
+  if (sortSpec === "bounty:asc" || sortSpec === "bounty:desc") {
+    return encodeOpaqueCursor({
+      s: sortSpec,
+      hb: row.has_bounty,
+      bc: row.bounty_usd_cents,
+      vc: row.vote_count,
+      c: row.created_at,
+      id: row.id,
+    });
+  }
+  if (sortSpec === "progress:asc" || sortSpec === "progress:desc") {
+    const denom = row.done_card_count + row.ready_card_count;
+    const noProgress = denom > 0 ? 0 : 1;
+    return encodeOpaqueCursor({
+      s: sortSpec,
+      np: noProgress,
+      dn: row.done_card_count,
+      dm: denom,
+      rc: row.ready_card_count,
+      vc: row.vote_count,
+      c: row.created_at,
+      id: row.id,
+    });
+  }
+  let v: string | number = row.vote_count;
+  if (sortSpec === "updated:asc" || sortSpec === "updated:desc") v = row.updated_at;
+  else if (sortSpec === "submissions:asc" || sortSpec === "submissions:desc") v = row.submission_count;
+  else if (sortSpec === "stars:asc" || sortSpec === "stars:desc") v = row.github_stars;
+  else if (sortSpec === "title:asc" || sortSpec === "title:desc") v = toAsciiLower(row.title);
+  else if (sortSpec === "mode:asc" || sortSpec === "mode:desc") v = row.mode;
+  else if (sortSpec === "oracle:asc" || sortSpec === "oracle:desc") v = row.verification_oracle;
+  return encodeOpaqueCursor({ s: sortSpec, v, c: row.created_at, id: row.id });
+}
 
 async function handleListSwarms(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
@@ -303,6 +609,7 @@ async function handleListSwarms(request: Request, env: Env): Promise<Response> {
   const hasBountyParam = url.searchParams.get("has_bounty")?.trim().toLowerCase() ?? "";
   const weightClassParam = url.searchParams.get("weight_class")?.trim() ?? "";
   const rawQuery = (url.searchParams.get("q") ?? "").trim().slice(0, MAX_SEARCH_QUERY_LEN);
+  const rawCursor = url.searchParams.get("cursor")?.trim() ?? "";
   const rawSort = url.searchParams.get("sort")?.trim().toLowerCase() ?? "popular";
   const sortKey = VALID_SWARM_SORTS.has(rawSort) ? rawSort : "popular";
   const rawDir = url.searchParams.get("dir")?.trim().toLowerCase() ?? "";
@@ -312,12 +619,25 @@ async function handleListSwarms(request: Request, env: Env): Promise<Response> {
       : SWARM_ASC_DEFAULT_SORTS.has(sortKey)
         ? "asc"
         : "desc";
-  const sortSpec = `${sortKey === "votes" ? "popular" : sortKey}:${sortDir}`;
+  const sortSpec = `${sortKey === "votes" ? "popular" : sortKey}:${sortDir}` as SwarmSortSpec;
 
   const limitRaw = url.searchParams.get("limit") ?? "20";
   const offsetRaw = url.searchParams.get("offset") ?? "0";
   const limit = /^\d+$/.test(limitRaw) ? Math.min(50, Math.max(1, Number.parseInt(limitRaw, 10))) : 20;
   const offset = /^\d+$/.test(offsetRaw) ? Math.max(0, Number.parseInt(offsetRaw, 10)) : 0;
+
+  if (rawCursor.length === 0 && offset > MAX_OFFSET_FALLBACK) {
+    return jsonWithHeaders({ ok: false, error: "cursor_required" }, 400);
+  }
+
+  let cursorBindings: Array<string | number> | null = null;
+  if (rawCursor.length > 0) {
+    const decoded = decodeOpaqueCursor(rawCursor);
+    cursorBindings = decoded ? buildSwarmCursorBindings(sortSpec, decoded) : null;
+    if (!cursorBindings) {
+      return jsonWithHeaders({ ok: false, error: "invalid_cursor" }, 400);
+    }
+  }
 
   // Reject hidden/admin statuses on public browse.
   if (statusParam.length > 0 && !PUBLIC_BROWSE_STATUSES.has(statusParam)) {
@@ -336,6 +656,41 @@ async function handleListSwarms(request: Request, env: Env): Promise<Response> {
     return jsonWithHeaders({ ok: false, error: "invalid_weight_class_filter" }, 400);
   }
 
+  // Edge SWR cache check on canonicalized URL.
+  const canCache = request.method === "GET";
+  const cacheUrl = canCache ? canonicalizePublicCacheUrl(request.url) : "";
+  if (canCache) {
+    const cached = await matchEdgeCache(cacheUrl);
+    if (cached) return cached;
+    if (rawQuery.length > 0) {
+      const rl = await checkSearchMissRateLimit(request, env);
+      if (!rl.allowed) {
+        return jsonWithHeaders({ ok: false, error: "search_rate_limited" }, 429);
+      }
+    }
+  }
+
+  const ftsQuery = rawQuery.length > 0 ? buildSafeFtsQuery(rawQuery) : null;
+  if (rawQuery.length > 0 && ftsQuery === null) {
+    const emptyRes = jsonWithHeaders(
+      {
+        ok: true,
+        swarms: [],
+        total: 0,
+        has_more: false,
+        next_cursor: null,
+        limit,
+        offset: cursorBindings ? 0 : offset,
+        sort: sortKey,
+        dir: sortDir,
+      },
+      200,
+      "public, max-age=30, stale-while-revalidate=60",
+    );
+    if (canCache) await putEdgeCache(cacheUrl, emptyRes, 30);
+    return emptyRes;
+  }
+
   const statusFilter: string | null = statusParam.length > 0 ? statusParam : null;
   const modeFilter: string | null = modeParam.length > 0 ? modeParam : null;
   const oracleFilter: string | null = oracleParam.length > 0 ? oracleParam : null;
@@ -347,114 +702,107 @@ async function handleListSwarms(request: Request, env: Env): Promise<Response> {
         ? 0
         : null;
   const weightClassFilter: string | null = weightClassParam.length > 0 ? weightClassParam : null;
-  const qLower: string | null = rawQuery.length > 0 ? rawQuery.toLowerCase() : null;
 
-  const filterBindings = [
+  const baseFilterBindings = [
     statusFilter, statusFilter,
     modeFilter, modeFilter,
     oracleFilter, oracleFilter,
     laneFilter, laneFilter,
     hasBountyFilter, hasBountyFilter,
     weightClassFilter, weightClassFilter,
-    qLower, qLower, qLower, qLower, qLower, qLower,
   ];
 
-  const countRow = await env.DB.prepare(
-    `SELECT COUNT(*) AS cnt
-     FROM swarms
-     WHERE status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
-       AND (? IS NULL OR status = ?)
-       AND (? IS NULL OR mode = ?)
-       AND (? IS NULL OR verification_oracle = ?)
-       AND (? IS NULL OR editorial_lane = ?)
-       AND (? IS NULL OR has_bounty = ?)
-       AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(swarms.weight_classes_json) WHERE value = ?))
-       AND (
-         ? IS NULL
-         OR instr(lower(title), ?) > 0
-         OR instr(lower(summary), ?) > 0
-         OR instr(lower(slug), ?) > 0
-         OR instr(lower(COALESCE(repo_full_name, '')), ?) > 0
-         OR instr(lower(COALESCE(tags_json, '')), ?) > 0
-       )`,
-  )
-    .bind(...filterBindings)
-    .first<{ cnt: number }>();
+  const countRow =
+    ftsQuery !== null
+      ? await env.DB.prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM swarms s
+           INNER JOIN swarms_fts f ON f.rowid = s.rowid
+           WHERE s.status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
+             AND (? IS NULL OR s.status = ?)
+             AND (? IS NULL OR s.mode = ?)
+             AND (? IS NULL OR s.verification_oracle = ?)
+             AND (? IS NULL OR s.editorial_lane = ?)
+             AND (? IS NULL OR s.has_bounty = ?)
+             AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(s.weight_classes_json) WHERE value = ?))
+             AND swarms_fts MATCH ?`,
+        )
+          .bind(...baseFilterBindings, ftsQuery)
+          .first<{ cnt: number }>()
+      : await env.DB.prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM swarms
+           WHERE status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
+             AND (? IS NULL OR status = ?)
+             AND (? IS NULL OR mode = ?)
+             AND (? IS NULL OR verification_oracle = ?)
+             AND (? IS NULL OR editorial_lane = ?)
+             AND (? IS NULL OR has_bounty = ?)
+             AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(swarms.weight_classes_json) WHERE value = ?))`,
+        )
+          .bind(...baseFilterBindings)
+          .first<{ cnt: number }>();
 
   const total = Number(countRow?.cnt) || 0;
 
-  const sortBindings = Array.from({ length: 23 }, () => sortSpec);
-  const queryRes = await env.DB.prepare(
-    `SELECT id, slug, repo_full_name, github_repo_id, default_branch, title, summary,
-            mode, status, editorial_lane, verification_oracle, evaluator_kind,
-            metric_name, metric_direction, auto_merge_mode, trust_tier,
-            weight_classes_json, cns_min_version, verified_scan_sha, has_bounty,
-            bounty_usd_cents, vote_count, ready_card_count, done_card_count,
-            submission_count, verified_submission_count, github_stars, tags_json,
-            duel_closes_at, creator_user_id, created_at, updated_at, synced_at
-     FROM swarms
-     WHERE status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
-       AND (? IS NULL OR status = ?)
-       AND (? IS NULL OR mode = ?)
-       AND (? IS NULL OR verification_oracle = ?)
-       AND (? IS NULL OR editorial_lane = ?)
-       AND (? IS NULL OR has_bounty = ?)
-       AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(swarms.weight_classes_json) WHERE value = ?))
-       AND (
-         ? IS NULL
-         OR instr(lower(title), ?) > 0
-         OR instr(lower(summary), ?) > 0
-         OR instr(lower(slug), ?) > 0
-         OR instr(lower(COALESCE(repo_full_name, '')), ?) > 0
-         OR instr(lower(COALESCE(tags_json, '')), ?) > 0
-       )
-     ORDER BY
-       CASE WHEN ? IN ('bounty:asc', 'bounty:desc') THEN has_bounty END DESC,
-       CASE WHEN ? = 'bounty:desc' THEN bounty_usd_cents END DESC,
-       CASE WHEN ? = 'bounty:asc' THEN bounty_usd_cents END ASC,
-       CASE WHEN ? = 'title:asc' THEN lower(title) END ASC,
-       CASE WHEN ? = 'title:desc' THEN lower(title) END DESC,
-       CASE WHEN ? = 'mode:asc' THEN mode END ASC,
-       CASE WHEN ? = 'mode:desc' THEN mode END DESC,
-       CASE WHEN ? = 'oracle:asc' THEN verification_oracle END ASC,
-       CASE WHEN ? = 'oracle:desc' THEN verification_oracle END DESC,
-       CASE WHEN ? IN ('progress:asc', 'progress:desc') THEN (CASE WHEN (done_card_count + ready_card_count) > 0 THEN 0 ELSE 1 END) END ASC,
-       CASE WHEN ? = 'progress:asc' THEN (CASE WHEN (done_card_count + ready_card_count) > 0 THEN CAST(done_card_count AS REAL) / (done_card_count + ready_card_count) ELSE 0.0 END) END ASC,
-       CASE WHEN ? = 'progress:desc' THEN (CASE WHEN (done_card_count + ready_card_count) > 0 THEN CAST(done_card_count AS REAL) / (done_card_count + ready_card_count) ELSE 0.0 END) END DESC,
-       CASE WHEN ? IN ('progress:asc', 'progress:desc') THEN ready_card_count END DESC,
-       CASE WHEN ? = 'submissions:asc' THEN submission_count END ASC,
-       CASE WHEN ? = 'submissions:desc' THEN submission_count END DESC,
-       CASE WHEN ? = 'stars:asc' THEN github_stars END ASC,
-       CASE WHEN ? = 'stars:desc' THEN github_stars END DESC,
-       CASE WHEN ? = 'popular:asc' THEN vote_count END ASC,
-       CASE WHEN ? = 'popular:desc' THEN vote_count END DESC,
-       CASE WHEN ? = 'newest:asc' THEN created_at END ASC,
-       CASE WHEN ? = 'newest:desc' THEN created_at END DESC,
-       CASE WHEN ? = 'updated:asc' THEN updated_at END ASC,
-       CASE WHEN ? = 'updated:desc' THEN updated_at END DESC,
-       vote_count DESC,
-       created_at DESC,
-       id ASC
-     LIMIT ? OFFSET ?`,
-  )
-    .bind(...filterBindings, ...sortBindings, limit, offset)
-    .all<SwarmPublicRow>();
+  let queryRes: D1Result<SwarmPublicRow>;
+  if (cursorBindings !== null) {
+    if (ftsQuery !== null) {
+      queryRes = await env.DB.prepare(SWARM_CURSOR_FTS_SQL_BY_SORT[sortSpec])
+        .bind(...baseFilterBindings, ftsQuery, ...cursorBindings, limit + 1)
+        .all<SwarmPublicRow>();
+    } else {
+      queryRes = await env.DB.prepare(SWARM_CURSOR_SQL_BY_SORT[sortSpec])
+        .bind(...baseFilterBindings, ...cursorBindings, limit + 1)
+        .all<SwarmPublicRow>();
+    }
+  } else if (ftsQuery !== null) {
+    queryRes = await env.DB.prepare(SWARM_LIST_FTS_SQL_BY_SORT[sortSpec])
+      .bind(...baseFilterBindings, ftsQuery, limit + 1, offset)
+      .all<SwarmPublicRow>();
+  } else {
+    queryRes = await env.DB.prepare(SWARM_LIST_SQL_BY_SORT[sortSpec])
+      .bind(...baseFilterBindings, limit + 1, offset)
+      .all<SwarmPublicRow>();
+  }
 
-  const swarms = queryRes.results.map(toPublicSwarm);
-  return jsonWithHeaders(
+  const hasMore = queryRes.results.length > limit;
+  const pageRows = hasMore ? queryRes.results.slice(0, limit) : queryRes.results;
+  const shardDeltas = await readEffectiveSwarmCounters(
+    env.DB,
+    pageRows.map((r) => r.id),
+  );
+  const swarms = pageRows.map((row) => {
+    const eff = applySwarmCounterOverlay(row, shardDeltas.get(row.id));
+    return toPublicSwarm({
+      ...row,
+      vote_count: eff.vote_count,
+      submission_count: eff.submission_count,
+      verified_submission_count: eff.verified_submission_count,
+    });
+  });
+  const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : undefined;
+  const nextCursor = hasMore && lastRow ? encodeSwarmCursor(sortSpec, lastRow) : null;
+
+  const response = jsonWithHeaders(
     {
       ok: true,
       swarms,
       total,
-      has_more: offset + swarms.length < total,
+      has_more: hasMore,
+      next_cursor: nextCursor,
       limit,
-      offset,
+      offset: cursorBindings ? 0 : offset,
       sort: sortKey,
       dir: sortDir,
     },
     200,
     "public, max-age=30, stale-while-revalidate=60",
   );
+  if (canCache) {
+    await putEdgeCache(cacheUrl, response, 30);
+  }
+  return response;
 }
 
 async function handleGetSwarmDetail(env: Env, key: string): Promise<Response> {
@@ -500,10 +848,18 @@ async function handleGetSwarmDetail(env: Env, key: string): Promise<Response> {
     .bind(swarm.id)
     .all<RecentSubmissionRow>();
 
+  const shardDeltas = await readEffectiveSwarmCounters(env.DB, [swarm.id]);
+  const eff = applySwarmCounterOverlay(swarm, shardDeltas.get(swarm.id));
+
   return jsonWithHeaders(
     {
       ok: true,
-      swarm: toPublicSwarm(swarm),
+      swarm: toPublicSwarm({
+        ...swarm,
+        vote_count: eff.vote_count,
+        submission_count: eff.submission_count,
+        verified_submission_count: eff.verified_submission_count,
+      }),
       moderation_log: modLogRes.results,
       bounties: bountiesRes.results.map(buildBountyPublicView),
       recent_submissions: subsRes.results.map((r) => ({
@@ -941,6 +1297,18 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
   }
 
   await persistModerationVerdict(env.DB, swarmId, layerA, layerB, nowMs);
+  if (layerB.transientError === true) {
+    try {
+      await enqueueLayerBRetry(env, swarmId, 0, nowMs);
+    } catch {
+      // Non-fatal: steward can still review the moderating listing.
+    }
+  }
+  await purgeHubEdgeCache(env, {
+    swarmId,
+    slug: slugCandidate,
+    ...(repoRaw !== null ? { repoFullName: repoRaw } : {}),
+  });
 
   const responseStatus = layerB.verdict === "PASS" ? 201 : 202;
   return jsonWithHeaders(
@@ -1002,12 +1370,14 @@ async function handleVoteSwarm(request: Request, env: Env, swarmKey: string): Pr
     .first<{ created_at: number }>();
 
   if (existingVote) {
+    const deltas = await readEffectiveSwarmCounters(env.DB, [swarm.id]);
+    const eff = applySwarmCounterOverlay(swarm, deltas.get(swarm.id));
     return jsonWithHeaders({
       ok: true,
       already_voted: true,
       swarm_id: swarm.id,
       status: swarm.status,
-      vote_count: swarm.vote_count,
+      vote_count: eff.vote_count,
     });
   }
 
@@ -1021,21 +1391,46 @@ async function handleVoteSwarm(request: Request, env: Env, swarmKey: string): Pr
     return jsonWithHeaders({ ok: false, error: "daily_vote_limit_reached" }, 429);
   }
 
-  // Atomic vote insert + count recompute + Path A (active) vs Path B (needs_host) promotion at >=25 votes.
+  const voteInsert = await env.DB.prepare(
+    "INSERT OR IGNORE INTO swarm_votes (swarm_id, user_id, created_at) VALUES (?, ?, ?)",
+  )
+    .bind(swarm.id, user.id, nowMs)
+    .run();
+
+  if ((voteInsert.meta?.changes ?? 0) === 0) {
+    const deltas = await readEffectiveSwarmCounters(env.DB, [swarm.id]);
+    const eff = applySwarmCounterOverlay(swarm, deltas.get(swarm.id));
+    return jsonWithHeaders({
+      ok: true,
+      already_voted: true,
+      swarm_id: swarm.id,
+      status: swarm.status,
+      vote_count: eff.vote_count,
+    });
+  }
+
+  // Atomic sharded vote increment + Path A (active) vs Path B (needs_host) promotion at >=25 effective votes.
   await env.DB.batch([
-    env.DB.prepare(
-      "INSERT OR IGNORE INTO swarm_votes (swarm_id, user_id, created_at) VALUES (?, ?, ?)",
-    ).bind(swarm.id, user.id, nowMs),
-    env.DB.prepare(
-      "UPDATE swarms SET vote_count = (SELECT COUNT(*) FROM swarm_votes WHERE swarm_id = ?), updated_at = ? WHERE id = ?",
-    ).bind(swarm.id, nowMs, swarm.id),
+    buildIncrementCounterShardStatement(env.DB, {
+      entityType: "swarm",
+      entityId: swarm.id,
+      metric: "vote_count",
+      delta: 1,
+      shardKey: user.id,
+      nowMs,
+    }),
     env.DB.prepare(
       `UPDATE swarms
        SET status = 'active', updated_at = ?
        WHERE id = ?
          AND status = 'proposed'
          AND repo_full_name IS NOT NULL
-         AND (SELECT COUNT(*) FROM swarm_votes WHERE swarm_id = ?) >= ?`,
+         AND (
+           vote_count + COALESCE((
+             SELECT SUM(delta) FROM counter_shards
+             WHERE entity_type = 'swarm' AND entity_id = ? AND metric = 'vote_count'
+           ), 0)
+         ) >= ?`,
     ).bind(nowMs, swarm.id, swarm.id, PROMOTION_VOTE_THRESHOLD),
     env.DB.prepare(
       `UPDATE swarms
@@ -1043,22 +1438,42 @@ async function handleVoteSwarm(request: Request, env: Env, swarmKey: string): Pr
        WHERE id = ?
          AND status = 'proposed'
          AND repo_full_name IS NULL
-         AND (SELECT COUNT(*) FROM swarm_votes WHERE swarm_id = ?) >= ?`,
+         AND (
+           vote_count + COALESCE((
+             SELECT SUM(delta) FROM counter_shards
+             WHERE entity_type = 'swarm' AND entity_id = ? AND metric = 'vote_count'
+           ), 0)
+         ) >= ?`,
     ).bind(nowMs, swarm.id, swarm.id, PROMOTION_VOTE_THRESHOLD),
   ]);
 
-  const updated = await env.DB.prepare(
-    "SELECT status, vote_count FROM swarms WHERE id = ?",
-  )
-    .bind(swarm.id)
-    .first<{ status: string; vote_count: number }>();
+  await enqueueCoalesceDebounced(env, swarm.id, nowMs);
+
+  const [updated, shardDeltas] = await Promise.all([
+    env.DB.prepare(
+      "SELECT status, vote_count, submission_count, verified_submission_count FROM swarms WHERE id = ?",
+    )
+      .bind(swarm.id)
+      .first<{
+        status: string;
+        vote_count: number;
+        submission_count: number;
+        verified_submission_count: number;
+      }>(),
+    readEffectiveSwarmCounters(env.DB, [swarm.id]),
+  ]);
+
+  const eff = applySwarmCounterOverlay(
+    updated ?? swarm,
+    shardDeltas.get(swarm.id),
+  );
 
   return jsonWithHeaders({
     ok: true,
     already_voted: false,
     swarm_id: swarm.id,
     status: updated?.status ?? swarm.status,
-    vote_count: updated?.vote_count ?? swarm.vote_count + 1,
+    vote_count: eff.vote_count,
     promoted: swarm.status === "proposed" && updated !== null && updated.status !== "proposed",
   });
 }
@@ -1086,6 +1501,13 @@ async function handleReportSwarm(request: Request, env: Env, swarmKey: string): 
   const result = await handleAbuseReport(env.DB, swarm.id, guard.session.user, reason, Date.now());
   if (!result.ok) {
     return jsonWithHeaders({ ok: false, error: result.error }, result.status);
+  }
+  if (result.quarantined === true) {
+    await purgeHubEdgeCache(env, {
+      swarmId: swarm.id,
+      slug: swarm.slug,
+      ...(swarm.repo_full_name !== null ? { repoFullName: swarm.repo_full_name } : {}),
+    });
   }
   return jsonWithHeaders(result, result.duplicate ? 200 : 201);
 }
@@ -1121,6 +1543,9 @@ async function handlePauseSwarm(request: Request, env: Env, swarmKey: string): P
     publicSummary: "Swarm paused by maintainer.",
     targetStatus: "paused",
     nowMs: Date.now(),
+    cacheEnv: env,
+    slug: swarm.slug,
+    repoFullName: swarm.repo_full_name,
   });
 
   return jsonWithHeaders({ ok: true, swarm_id: swarm.id, status: "paused" });
@@ -1208,7 +1633,14 @@ async function handleGetSwarmStatus(env: Env, key: string): Promise<Response> {
   if (!swarm || HIDDEN_STATUSES.has(swarm.status)) {
     return jsonWithHeaders({ ok: false, error: "swarm_not_found" }, 404);
   }
-  const publicSwarm = toPublicSwarm(swarm);
+  const shardDeltas = await readEffectiveSwarmCounters(env.DB, [swarm.id]);
+  const eff = applySwarmCounterOverlay(swarm, shardDeltas.get(swarm.id));
+  const publicSwarm = toPublicSwarm({
+    ...swarm,
+    vote_count: eff.vote_count,
+    submission_count: eff.submission_count,
+    verified_submission_count: eff.verified_submission_count,
+  });
   return jsonWithHeaders(
     {
       ok: true,
@@ -1221,9 +1653,9 @@ async function handleGetSwarmStatus(env: Env, key: string): Promise<Response> {
       verification_oracle: swarm.verification_oracle,
       evaluator_kind: swarm.evaluator_kind,
       auto_merge_mode: swarm.auto_merge_mode,
-      submission_count: swarm.submission_count,
-      verified_submission_count: swarm.verified_submission_count,
-      vote_count: swarm.vote_count,
+      submission_count: eff.submission_count,
+      verified_submission_count: eff.verified_submission_count,
+      vote_count: eff.vote_count,
       ready_card_count: swarm.ready_card_count,
       done_card_count: swarm.done_card_count,
       has_bounty: swarm.has_bounty === 1,
