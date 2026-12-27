@@ -5,7 +5,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import * as dbClient from "../src/db/client";
+import * as oidcMod from "../src/lib/oidc";
+import * as spendGuard from "../src/lib/spendGuard";
+import { handlePostSwarmLens } from "../src/routes/swarms";
+import type { VerifiedOidcClaims } from "../src/types";
 import { scanRepository } from "../scripts/lint-invariants.mjs";
 import {
   isSafeLensUrl,
@@ -219,6 +224,297 @@ describe("EPIC_067_LNS/S3-03 Live Mission Lenses (static & validator unit tests)
     expect(errRes.status).toBe(503);
     const errJson = (await errRes.json()) as { error: string };
     expect(errJson.error).toBe("lens_storage_unavailable");
+  });
+
+  describe("handlePostSwarmLens OIDC trust-boundary & spend/rate guards", () => {
+    const PINNED_SHA = "a".repeat(40);
+    const baseClaims = (overrides: Partial<VerifiedOidcClaims> = {}): VerifiedOidcClaims => ({
+      iss: "https://token.actions.githubusercontent.com",
+      aud: "https://hub.swarmcns.ai",
+      sub: "repo:swarmcns/demo-lean:ref:refs/heads/main",
+      jti: "jti-lens-r2-1",
+      iat: 1_700_000_000,
+      exp: 1_700_000_300,
+      repository: "swarmcns/demo-lean",
+      repository_id: 4242,
+      repository_owner: "swarmcns",
+      repository_owner_id: 1001,
+      repository_visibility: "public",
+      ref: "refs/heads/main",
+      sha: "b".repeat(40),
+      workflow_ref: "swarmcns/demo-lean/.github/workflows/cns-hub.yml@refs/heads/main",
+      job_workflow_ref: "swarmcns/demo-lean/.github/workflows/cns-hub.yml@refs/heads/main",
+      job_workflow_sha: PINNED_SHA,
+      run_id: 777,
+      run_attempt: 1,
+      runner_environment: "github-hosted",
+      ...overrides,
+    });
+
+    interface FakeSwarmRow {
+      id: string;
+      slug: string;
+      repo_full_name: string | null;
+      github_repo_id: number | null;
+      default_branch: string | null;
+      status: string;
+      pinned_workflow_sha: string | null;
+    }
+
+    function makeMockEnv(options: {
+      swarmRow?: FakeSwarmRow | null;
+      rateLimitResult?: (key: string) => boolean;
+      envOverrides?: Partial<Env>;
+      r2PutSpy?: ReturnType<typeof vi.fn>;
+    } = {}): Env {
+      const swarmRow: FakeSwarmRow | null =
+        options.swarmRow === undefined
+          ? {
+              id: "sw-1",
+              slug: "demo-lean",
+              repo_full_name: "swarmcns/demo-lean",
+              github_repo_id: 4242,
+              default_branch: "main",
+              status: "active",
+              pinned_workflow_sha: PINNED_SHA,
+            }
+          : options.swarmRow;
+      const r2Put = options.r2PutSpy ?? vi.fn(async () => undefined);
+      const db = {
+        prepare: (sql: string) => ({
+          bind: (..._args: unknown[]) => ({
+            first: async () => {
+              if (sql.includes("FROM swarms")) return swarmRow;
+              if (sql.includes("FROM webhook_deliveries")) return null;
+              return null;
+            },
+            run: async () => ({ success: true, meta: { changes: 1 } }),
+          }),
+        }),
+        batch: async () => [],
+      } as unknown as D1Database;
+      return {
+        DB: db,
+        ARTIFACTS: { put: r2Put } as unknown as R2Bucket,
+        RATE_LIMITER: {
+          limit: async ({ key }: { key: string }) => ({
+            success: options.rateLimitResult ? options.rateLimitResult(key) : true,
+          }),
+        },
+        HUB_ENV: "production",
+        HUB_ALLOW_PRIVATE_REPOS: "false",
+        ...options.envOverrides,
+      } as unknown as Env;
+    }
+
+    function makeLensReq(headers: Record<string, string> = {}): Request {
+      return new Request("https://hub.swarmcns.ai/api/v1/swarms/demo-lean/lens", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer fake.oidc.jwt",
+          "CF-Connecting-IP": "198.51.100.7",
+          ...headers,
+        },
+        body: JSON.stringify(buildSampleLens()),
+      });
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("rejects self-hosted runners with 403 self_hosted_runner_forbidden", async () => {
+      vi.spyOn(dbClient, "loadSystemFlags").mockResolvedValue({
+        read_only_mode: false,
+      } as Awaited<ReturnType<typeof dbClient.loadSystemFlags>>);
+      vi.spyOn(oidcMod, "verifyGitHubOidcJwt").mockResolvedValue(
+        baseClaims({ runner_environment: "self-hosted" }),
+      );
+      const r2Put = vi.fn(async () => undefined);
+      const res = await handlePostSwarmLens(makeLensReq(), makeMockEnv({ r2PutSpy: r2Put }), "demo-lean");
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { error: string }).error).toBe("self_hosted_runner_forbidden");
+      expect(r2Put).not.toHaveBeenCalled();
+    });
+
+    it("rejects non-default branch / PR OIDC refs with 403 ref_not_default_branch", async () => {
+      vi.spyOn(dbClient, "loadSystemFlags").mockResolvedValue({
+        read_only_mode: false,
+      } as Awaited<ReturnType<typeof dbClient.loadSystemFlags>>);
+      vi.spyOn(oidcMod, "verifyGitHubOidcJwt").mockResolvedValue(
+        baseClaims({ ref: "refs/pull/99/merge" }),
+      );
+      const r2Put = vi.fn(async () => undefined);
+      const res = await handlePostSwarmLens(makeLensReq(), makeMockEnv({ r2PutSpy: r2Put }), "demo-lean");
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { error: string }).error).toBe("ref_not_default_branch");
+      expect(r2Put).not.toHaveBeenCalled();
+    });
+
+    it("enforces staging HUB_ALLOWED_ORGS allowlist for private repositories", async () => {
+      vi.spyOn(dbClient, "loadSystemFlags").mockResolvedValue({
+        read_only_mode: false,
+      } as Awaited<ReturnType<typeof dbClient.loadSystemFlags>>);
+      vi.spyOn(oidcMod, "verifyGitHubOidcJwt").mockResolvedValue(
+        baseClaims({ repository_visibility: "private", repository_owner: "evil-org", repository: "evil-org/demo-lean" }),
+      );
+      const env = makeMockEnv({
+        envOverrides: {
+          HUB_ENV: "staging",
+          HUB_ALLOW_PRIVATE_REPOS: "true",
+          HUB_ALLOWED_ORGS: "swarmcns,trusted-lab",
+        },
+      });
+      const res = await handlePostSwarmLens(makeLensReq(), env, "demo-lean");
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { error: string }).error).toBe("private_repo_forbidden");
+
+      expect(() =>
+        oidcMod.enforceRepoVisibilityPolicy(
+          { repository_visibility: "private", repository_owner: "Trusted-Lab" },
+          {
+            HUB_ENV: "staging",
+            HUB_ALLOW_PRIVATE_REPOS: "true",
+            HUB_ALLOWED_ORGS: "swarmcns,trusted-lab",
+          },
+        ),
+      ).not.toThrow();
+    });
+
+    it("enforces case-insensitive repo_full_name match when github_repo_id is null", async () => {
+      vi.spyOn(dbClient, "loadSystemFlags").mockResolvedValue({
+        read_only_mode: false,
+      } as Awaited<ReturnType<typeof dbClient.loadSystemFlags>>);
+      vi.spyOn(oidcMod, "verifyGitHubOidcJwt").mockResolvedValue(
+        baseClaims({ repository: "attacker/demo-lean" }),
+      );
+      const res = await handlePostSwarmLens(
+        makeLensReq(),
+        makeMockEnv({
+          swarmRow: {
+            id: "sw-null-id",
+            slug: "demo-lean",
+            repo_full_name: "SwarmCNS/Demo-Lean",
+            github_repo_id: null,
+            default_branch: "main",
+            status: "active",
+            pinned_workflow_sha: PINNED_SHA,
+          },
+        }),
+        "demo-lean",
+      );
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { error: string }).error).toBe("repo_id_mismatch");
+
+      vi.spyOn(oidcMod, "verifyGitHubOidcJwt").mockResolvedValue(
+        baseClaims({ repository: "swarmcns/demo-lean" }),
+      );
+      vi.spyOn(spendGuard, "checkAttestationVolumeCap").mockResolvedValue({
+        ok: false,
+        status: 429,
+        error: "swarm_daily_volume_cap_exceeded",
+        tripped_read_only: false,
+        global_24h: 100,
+        swarm_24h: 100,
+        cap: 100,
+        config: {} as never,
+      });
+      const matchRes = await handlePostSwarmLens(
+        makeLensReq(),
+        makeMockEnv({
+          swarmRow: {
+            id: "sw-null-id",
+            slug: "demo-lean",
+            repo_full_name: "SwarmCNS/Demo-Lean",
+            github_repo_id: null,
+            default_branch: "main",
+            status: "active",
+            pinned_workflow_sha: PINNED_SHA,
+          },
+        }),
+        "demo-lean",
+      );
+      expect(matchRes.status).toBe(429);
+      expect(((await matchRes.json()) as { error: string }).error).toBe("swarm_daily_volume_cap_exceeded");
+    });
+
+    it("enforces RATE_LIMITER pre-auth and post-auth, budget ceiling 429, and volume cap before writes", async () => {
+      vi.spyOn(dbClient, "loadSystemFlags").mockResolvedValue({
+        read_only_mode: true,
+      } as Awaited<ReturnType<typeof dbClient.loadSystemFlags>>);
+      vi.spyOn(spendGuard, "getActiveBudgetCeilingBlock").mockResolvedValue({
+        ok: false,
+        status: 429,
+        error: "monthly_budget_ceiling_reached",
+        tier: "tier_200",
+        tripped_read_only: false,
+        retry_after_seconds: 3600,
+        guidance: "Self-host or upgrade",
+        estimated_monthly_usd: 20,
+        monthly_budget_ceiling_usd: 10,
+        budget: {} as never,
+      });
+      const ceilingRes = await handlePostSwarmLens(makeLensReq(), makeMockEnv(), "demo-lean");
+      expect(ceilingRes.status).toBe(429);
+      expect(ceilingRes.headers.get("Retry-After")).toBe("3600");
+      expect(((await ceilingRes.json()) as { error: string }).error).toBe("monthly_budget_ceiling_reached");
+
+      vi.spyOn(spendGuard, "getActiveBudgetCeilingBlock").mockResolvedValue(null);
+      const roRes = await handlePostSwarmLens(makeLensReq(), makeMockEnv(), "demo-lean");
+      expect(roRes.status).toBe(503);
+
+      vi.spyOn(dbClient, "loadSystemFlags").mockResolvedValue({
+        read_only_mode: false,
+      } as Awaited<ReturnType<typeof dbClient.loadSystemFlags>>);
+      const seenKeys: string[] = [];
+      const unauthRlRes = await handlePostSwarmLens(
+        makeLensReq({ Authorization: "" }),
+        makeMockEnv({
+          rateLimitResult: (key) => {
+            seenKeys.push(key);
+            return false;
+          },
+        }),
+        "demo-lean",
+      );
+      expect(unauthRlRes.status).toBe(429);
+      expect(seenKeys).toEqual(["lens:unauth:198.51.100.7"]);
+
+      vi.spyOn(oidcMod, "verifyGitHubOidcJwt").mockResolvedValue(baseClaims());
+      const postSeen: string[] = [];
+      const postRlRes = await handlePostSwarmLens(
+        makeLensReq(),
+        makeMockEnv({
+          rateLimitResult: (key) => {
+            postSeen.push(key);
+            return key !== "lens:4242";
+          },
+        }),
+        "demo-lean",
+      );
+      expect(postRlRes.status).toBe(429);
+      expect(postSeen).toEqual(["lens:4242"]);
+
+      const r2Put = vi.fn(async () => undefined);
+      vi.spyOn(spendGuard, "checkAttestationVolumeCap").mockResolvedValue({
+        ok: false,
+        status: 429,
+        error: "budget_soft_throttle_outlier_swarm",
+        tripped_read_only: false,
+        global_24h: 500,
+        swarm_24h: 400,
+        cap: 50,
+        retry_after_seconds: 900,
+        tier: "tier_150",
+        guidance: "Back off",
+        config: {} as never,
+      });
+      const volRes = await handlePostSwarmLens(makeLensReq(), makeMockEnv({ r2PutSpy: r2Put }), "demo-lean");
+      expect(volRes.status).toBe(429);
+      expect(volRes.headers.get("Retry-After")).toBe("900");
+      expect(r2Put).not.toHaveBeenCalled();
+    });
   });
 });
 

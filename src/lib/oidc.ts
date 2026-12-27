@@ -721,3 +721,43 @@ export async function readBoundedAttestationBody(request: Request): Promise<{
     wasGzipped: true,
   };
 }
+
+function getAllowedPrivateOrgs(raw: string | undefined): Set<string> {
+  const out = new Set<string>();
+  if (!raw) return out;
+  for (const item of raw.split(",")) {
+    const cleaned = item.trim().toLowerCase();
+    if (cleaned.length > 0) {
+      out.add(cleaned);
+    }
+  }
+  return out;
+}
+
+/**
+ * Enforce repository visibility policy for GitHub OIDC callers.
+ * Production accepts public repos only; staging accepts private/internal repos
+ * strictly when `HUB_ALLOW_PRIVATE_REPOS === "true"` AND the owner org appears
+ * in `HUB_ALLOWED_ORGS`.
+ */
+export function enforceRepoVisibilityPolicy(
+  claims: Pick<VerifiedOidcClaims, "repository_visibility" | "repository_owner">,
+  env: Pick<Env, "HUB_ENV" | "HUB_ALLOW_PRIVATE_REPOS" | "HUB_ALLOWED_ORGS">,
+): void {
+  if (claims.repository_visibility === "public") {
+    return;
+  }
+  const allowPrivate =
+    env.HUB_ENV === "staging" && env.HUB_ALLOW_PRIVATE_REPOS === "true";
+  if (allowPrivate) {
+    const allowedOrgs = getAllowedPrivateOrgs(env.HUB_ALLOWED_ORGS);
+    if (allowedOrgs.has(claims.repository_owner.toLowerCase())) {
+      return;
+    }
+  }
+  throw new AttestationError(
+    403,
+    "private_repo_forbidden",
+    "Private or internal repositories are not allowed in this environment",
+  );
+}

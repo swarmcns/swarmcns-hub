@@ -31,6 +31,7 @@ import {
 } from "../lib/oracles";
 import {
   AttestationError,
+  enforceRepoVisibilityPolicy,
   readBoundedAttestationBody,
   verifyGitHubOidcJwt,
 } from "../lib/oidc";
@@ -189,37 +190,6 @@ interface GitHubAttestationsResponse {
       };
     };
   }>;
-}
-
-function getAllowedPrivateOrgs(raw: string | undefined): Set<string> {
-  const out = new Set<string>();
-  if (!raw) return out;
-  for (const item of raw.split(",")) {
-    const cleaned = item.trim().toLowerCase();
-    if (cleaned.length > 0) {
-      out.add(cleaned);
-    }
-  }
-  return out;
-}
-
-function enforceRepoVisibilityPolicy(claims: VerifiedOidcClaims, env: Env): void {
-  if (claims.repository_visibility === "public") {
-    return;
-  }
-  const allowPrivate =
-    env.HUB_ENV === "staging" && env.HUB_ALLOW_PRIVATE_REPOS === "true";
-  if (allowPrivate) {
-    const allowedOrgs = getAllowedPrivateOrgs(env.HUB_ALLOWED_ORGS);
-    if (allowedOrgs.has(claims.repository_owner.toLowerCase())) {
-      return;
-    }
-  }
-  throw new AttestationError(
-    403,
-    "private_repo_forbidden",
-    "Private or internal repositories are not allowed for attestations in this environment",
-  );
 }
 
 function isSafeRepoPath(rawPath: string): string {

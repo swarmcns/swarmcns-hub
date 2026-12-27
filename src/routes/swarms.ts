@@ -52,6 +52,7 @@ import {
   verifyRepoManifest,
 } from "../lib/moderation";
 import {
+  checkAttestationVolumeCap,
   checkGlobalWriteBudgetGuard,
   getActiveBudgetCeilingBlock,
 } from "../lib/spendGuard";
@@ -64,9 +65,10 @@ import {
 } from "../lib/missionLens";
 import {
   AttestationError,
+  enforceRepoVisibilityPolicy,
   verifyGitHubOidcJwt,
 } from "../lib/oidc";
-import type { Env } from "../types";
+import type { Env, VerifiedOidcClaims } from "../types";
 
 export const PROMOTION_VOTE_THRESHOLD = 25;
 export const MAX_DAILY_VOTES = 10;
@@ -1790,7 +1792,7 @@ async function handleGetSwarmLens(
 const HEX40_LENS_RE = /^[0-9a-f]{40}$/i;
 const LENS_DELIVERY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
-async function handlePostSwarmLens(
+export async function handlePostSwarmLens(
   request: Request,
   env: Env,
   key: string,
@@ -1799,28 +1801,77 @@ async function handlePostSwarmLens(
     const nowMs = Date.now();
     const flags = await loadSystemFlags(env.DB);
     if (flags.read_only_mode) {
+      const ceilingBlock = await getActiveBudgetCeilingBlock(env, nowMs);
+      if (ceilingBlock) {
+        return jsonWithHeaders(
+          {
+            ok: false,
+            error: ceilingBlock.error,
+            tier: ceilingBlock.tier,
+            tripped_read_only: ceilingBlock.tripped_read_only,
+            retry_after_seconds: ceilingBlock.retry_after_seconds,
+            guidance: ceilingBlock.guidance,
+            estimated_monthly_usd: ceilingBlock.estimated_monthly_usd,
+            monthly_budget_ceiling_usd: ceilingBlock.monthly_budget_ceiling_usd,
+          },
+          429,
+          "no-store",
+          { "Retry-After": String(ceilingBlock.retry_after_seconds) },
+        );
+      }
       return jsonWithHeaders({ ok: false, error: "read_only_mode" }, 503);
     }
+
+    const ipKey = request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
+    const hasRateLimiter = Boolean(env.RATE_LIMITER && typeof env.RATE_LIMITER.limit === "function");
 
     const authHeader = request.headers.get("Authorization")?.trim() ?? "";
     const bearerMatch = /^Bearer\s+(\S+)$/i.exec(authHeader);
     const bearerToken = bearerMatch?.[1] ?? null;
     if (!bearerToken) {
+      if (hasRateLimiter) {
+        const rl = await env.RATE_LIMITER.limit({ key: `lens:unauth:${ipKey}` });
+        if (!rl.success) {
+          return jsonWithHeaders({ ok: false, error: "rate_limited" }, 429);
+        }
+      }
       return jsonWithHeaders({ ok: false, error: "missing_oidc_token" }, 401);
     }
 
-    const oidc = await verifyGitHubOidcJwt(bearerToken, env, nowMs);
-    const allowPrivate =
-      env.HUB_ENV === "staging" && env.HUB_ALLOW_PRIVATE_REPOS === "true";
-    if (oidc.repository_visibility !== "public" && !allowPrivate) {
-      return jsonWithHeaders({ ok: false, error: "private_repo_forbidden" }, 403);
+    let oidc: VerifiedOidcClaims;
+    try {
+      oidc = await verifyGitHubOidcJwt(bearerToken, env, nowMs);
+    } catch (authErr) {
+      if (authErr instanceof AttestationError && authErr.status === 401 && hasRateLimiter) {
+        const rl = await env.RATE_LIMITER.limit({ key: `lens:unauth:${ipKey}` });
+        if (!rl.success) {
+          return jsonWithHeaders({ ok: false, error: "rate_limited" }, 429);
+        }
+      }
+      throw authErr;
+    }
+
+    enforceRepoVisibilityPolicy(oidc, env);
+    if ((oidc.runner_environment ?? "").trim().toLowerCase() !== "github-hosted") {
+      throw new AttestationError(
+        403,
+        "self_hosted_runner_forbidden",
+        "Only github-hosted runners may update public Mission Lenses",
+      );
+    }
+
+    if (hasRateLimiter) {
+      const rl = await env.RATE_LIMITER.limit({ key: `lens:${oidc.repository_id}` });
+      if (!rl.success) {
+        return jsonWithHeaders({ ok: false, error: "rate_limited" }, 429);
+      }
     }
 
     const rawBytes = await readBoundedLensRequestBody(request);
     const validated = await validateHubLensBytes(rawBytes);
 
     const swarmRow = await env.DB.prepare(
-      `SELECT id, slug, repo_full_name, github_repo_id, status, pinned_workflow_sha
+      `SELECT id, slug, repo_full_name, github_repo_id, default_branch, status, pinned_workflow_sha
        FROM swarms
        WHERE id = ? OR slug = ? COLLATE NOCASE OR repo_full_name = ? COLLATE NOCASE
        LIMIT 1`,
@@ -1831,6 +1882,7 @@ async function handlePostSwarmLens(
         slug: string;
         repo_full_name: string | null;
         github_repo_id: number | null;
+        default_branch: string | null;
         status: string;
         pinned_workflow_sha: string | null;
       }>();
@@ -1843,6 +1895,16 @@ async function handlePostSwarmLens(
       swarmRow.github_repo_id !== oidc.repository_id
     ) {
       return jsonWithHeaders({ ok: false, error: "repo_id_mismatch" }, 403);
+    }
+    if (
+      swarmRow.github_repo_id === null &&
+      (swarmRow.repo_full_name?.toLowerCase() ?? "") !== oidc.repository.toLowerCase()
+    ) {
+      return jsonWithHeaders({ ok: false, error: "repo_id_mismatch" }, 403);
+    }
+    const defaultBranch = (swarmRow.default_branch ?? "").trim();
+    if (!defaultBranch || oidc.ref !== `refs/heads/${defaultBranch}`) {
+      return jsonWithHeaders({ ok: false, error: "ref_not_default_branch" }, 403);
     }
     if (
       !swarmRow.pinned_workflow_sha ||
@@ -1860,6 +1922,39 @@ async function handlePostSwarmLens(
       .first<{ delivery_key: string }>();
     if (existingDelivery) {
       return jsonWithHeaders({ ok: true, status: "idempotent_replay", jti: oidc.jti }, 200);
+    }
+
+    const volCheck = await checkAttestationVolumeCap(env, swarmRow.id, {
+      incrementCount: 1,
+      nowMs,
+    });
+    if (!volCheck.ok) {
+      const retryHeaders =
+        volCheck.retry_after_seconds !== undefined
+          ? { "Retry-After": String(volCheck.retry_after_seconds) }
+          : undefined;
+      return jsonWithHeaders(
+        {
+          ok: false,
+          error: volCheck.error,
+          tripped_read_only: volCheck.tripped_read_only,
+          cap: volCheck.cap,
+          ...(volCheck.tier ? { tier: volCheck.tier } : {}),
+          ...(volCheck.retry_after_seconds !== undefined
+            ? { retry_after_seconds: volCheck.retry_after_seconds }
+            : {}),
+          ...(volCheck.guidance ? { guidance: volCheck.guidance } : {}),
+          ...(volCheck.estimated_monthly_usd !== undefined
+            ? { estimated_monthly_usd: volCheck.estimated_monthly_usd }
+            : {}),
+          ...(volCheck.monthly_budget_ceiling_usd !== undefined
+            ? { monthly_budget_ceiling_usd: volCheck.monthly_budget_ceiling_usd }
+            : {}),
+        },
+        429,
+        "no-store",
+        retryHeaders,
+      );
     }
 
     await env.DB.prepare(
