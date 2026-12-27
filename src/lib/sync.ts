@@ -10,7 +10,7 @@
  */
 
 import type { Env, HubQueueMessage } from "../types";
-import { base64Decode, base64UrlEncode, encodeUtf8, toArrayBuffer } from "./crypto";
+import { getCachedGitHubAppToken } from "./githubAppAuth";
 import { hubFetch, readResponseJsonBounded } from "./hubFetch";
 import {
   applyKillSwitch,
@@ -57,105 +57,18 @@ export interface QueueSyncOptions {
   nowMs?: number;
 }
 
-function pemToPkcs8Bytes(pem: string): Uint8Array {
-  const cleaned = pem
-    .replace(/-----BEGIN [A-Z ]+-----/g, "")
-    .replace(/-----END [A-Z ]+-----/g, "")
-    .replace(/\s+/g, "");
-  return base64Decode(cleaned);
-}
-
 /**
- * Mint a short-lived GitHub App RS256 JWT and exchange it for an installation access token
- * using Web Crypto (`crypto.subtle`) and allowlisted `hubFetch`.
+ * Mint (or return cached) short-lived GitHub App installation access token
+ * using the shared `githubAppAuth` helper with fallback to `/app/installations?per_page=1`.
  */
 export async function mintGitHubAppInstallationToken(
   env: Pick<Env, "HUB_ENV" | "GITHUB_APP_ID" | "GITHUB_APP_PRIVATE_KEY">,
   options: { repoFullName?: string; nowMs?: number } = {},
 ): Promise<string | null> {
-  const appId = env.GITHUB_APP_ID?.trim() ?? "";
-  const privateKeyPem = env.GITHUB_APP_PRIVATE_KEY?.trim() ?? "";
-  if (appId.length === 0 || privateKeyPem.length === 0) {
-    return null;
-  }
-
-  const nowMs = options.nowMs ?? Date.now();
-  const nowSec = Math.floor(nowMs / 1000);
-  const jwtHeader = base64UrlEncode(encodeUtf8(JSON.stringify({ alg: "RS256", typ: "JWT" })));
-  const jwtPayload = base64UrlEncode(
-    encodeUtf8(JSON.stringify({ iat: nowSec - 60, exp: nowSec + 540, iss: appId })),
-  );
-  const signingInput = `${jwtHeader}.${jwtPayload}`;
-
-  const key = await crypto.subtle.importKey(
-    "pkcs8",
-    toArrayBuffer(pemToPkcs8Bytes(privateKeyPem)),
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const sig = await crypto.subtle.sign(
-    "RSASSA-PKCS1-v1_5",
-    key,
-    toArrayBuffer(encodeUtf8(signingInput)),
-  );
-  const appJwt = `${signingInput}.${base64UrlEncode(new Uint8Array(sig))}`;
-
-  const appHeaders = {
-    Authorization: `Bearer ${appJwt}`,
-    Accept: "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
-  };
-
-  let installationId: number | null = null;
-  if (options.repoFullName && splitOwnerRepo(options.repoFullName)) {
-    const repoInstallRes = await hubFetch(
-      `${GITHUB_API_BASE}/repos/${options.repoFullName}/installation`,
-      { method: "GET", headers: appHeaders },
-      env,
-      { maxBytes: 64 * 1024 },
-    );
-    if (repoInstallRes.ok) {
-      const installData = await readResponseJsonBounded<{ id?: number }>(repoInstallRes, 64 * 1024);
-      if (typeof installData.id === "number" && Number.isSafeInteger(installData.id)) {
-        installationId = installData.id;
-      }
-    }
-  }
-
-  if (installationId === null) {
-    const listRes = await hubFetch(
-      `${GITHUB_API_BASE}/app/installations?per_page=1`,
-      { method: "GET", headers: appHeaders },
-      env,
-      { maxBytes: 64 * 1024 },
-    );
-    if (!listRes.ok) {
-      return null;
-    }
-    const listData = await readResponseJsonBounded<Array<{ id?: number }>>(listRes, 64 * 1024);
-    const firstId = Array.isArray(listData) ? listData[0]?.id : undefined;
-    if (typeof firstId === "number" && Number.isSafeInteger(firstId)) {
-      installationId = firstId;
-    }
-  }
-
-  if (installationId === null) {
-    return null;
-  }
-
-  const tokRes = await hubFetch(
-    `${GITHUB_API_BASE}/app/installations/${installationId}/access_tokens`,
-    { method: "POST", headers: appHeaders },
-    env,
-    { maxBytes: 64 * 1024 },
-  );
-  if (!tokRes.ok) {
-    return null;
-  }
-  const tokData = await readResponseJsonBounded<{ token?: string }>(tokRes, 64 * 1024);
-  const minted = typeof tokData.token === "string" ? tokData.token.trim() : "";
-  return minted.length > 0 ? minted : null;
+  return getCachedGitHubAppToken(env, {
+    ...options,
+    allowFallbackFirstInstallation: true,
+  });
 }
 
 async function resolveSyncGitHubToken(
@@ -683,7 +596,12 @@ export async function processSyncQueueBody(
     }
 
     const scanOpts: Parameters<typeof scanRepositoryLayerA>[4] = {};
-    if (options?.githubToken !== undefined) scanOpts.githubToken = options.githubToken;
+    const resolvedToken = await resolveSyncGitHubToken(env, {
+      explicitToken: options?.githubToken,
+      repoFullName: swarm.repo_full_name,
+      nowMs,
+    });
+    if (resolvedToken.length > 0) scanOpts.githubToken = resolvedToken;
     const layerA = await scanRepositoryLayerA(parsed.owner, parsed.repo, swarm.default_branch, env, scanOpts);
     const layerB = await runLayerBClassifier(env, {
       title: swarm.title,

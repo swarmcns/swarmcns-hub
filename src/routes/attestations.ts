@@ -5,12 +5,12 @@ import { jsonWithHeaders, upsertOrClaimGitHubUser } from "../lib/auth";
 import { settleSubmissionCred } from "../lib/cred";
 import {
   base64Decode,
-  base64UrlEncode,
   decodeUtf8Strict,
   encodeUtf8,
   sha256Hex,
   toArrayBuffer,
 } from "../lib/crypto";
+import { getCachedGitHubAppToken } from "../lib/githubAppAuth";
 import { hubFetch, readResponseJsonBounded } from "../lib/hubFetch";
 import { detectAndRecordNotableResults } from "../lib/notable";
 import {
@@ -554,12 +554,18 @@ function parseEnvelope(rawBytes: Uint8Array): AttestationEnvelope {
   };
 }
 
-function pemToPkcs8Bytes(pem: string): Uint8Array {
-  const cleaned = pem
-    .replace(/-----BEGIN [A-Z ]+-----/g, "")
-    .replace(/-----END [A-Z ]+-----/g, "")
-    .replace(/\s+/g, "");
-  return base64Decode(cleaned);
+function peekPrNumber(rawBytes: Uint8Array): number | null {
+  try {
+    const parsed: unknown = JSON.parse(decodeUtf8Strict(rawBytes));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rawPr = (parsed as Record<string, unknown>).pr_number;
+    if (typeof rawPr === "number" && Number.isSafeInteger(rawPr) && rawPr > 0) {
+      return rawPr;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 async function resolveGitHubReaderHeaders(
@@ -586,71 +592,25 @@ async function resolveGitHubReaderHeaders(
     );
   }
 
-  // Mint short-lived RS256 GitHub App JWT and exchange for installation token.
-  const nowSec = Math.floor(nowMs / 1000);
-  const jwtHeader = base64UrlEncode(encodeUtf8(JSON.stringify({ alg: "RS256", typ: "JWT" })));
-  const jwtPayload = base64UrlEncode(
-    encodeUtf8(JSON.stringify({ iat: nowSec - 60, exp: nowSec + 540, iss: appId })),
-  );
-  const signingInput = `${jwtHeader}.${jwtPayload}`;
-
-  const key = await crypto.subtle.importKey(
-    "pkcs8",
-    toArrayBuffer(pemToPkcs8Bytes(privateKeyPem)),
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const sig = await crypto.subtle.sign(
-    "RSASSA-PKCS1-v1_5",
-    key,
-    toArrayBuffer(encodeUtf8(signingInput)),
-  );
-  const appJwt = `${signingInput}.${base64UrlEncode(new Uint8Array(sig))}`;
-
-  const installRes = await hubFetch(
-    `${GITHUB_API_BASE}/repos/${repoFullName}/installation`,
-    {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${appJwt}`,
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-      },
-    },
-    env,
-    { maxBytes: 64 * 1024 },
-  );
-  if (!installRes.ok) {
-    throw new AttestationError(502, "github_app_install_error", "Failed to locate GitHub App installation");
-  }
-  const installData = await readResponseJsonBounded<{ id?: number }>(installRes, 64 * 1024);
-  if (typeof installData.id !== "number" || !Number.isSafeInteger(installData.id)) {
-    throw new AttestationError(502, "github_app_install_error", "Invalid GitHub App installation id");
-  }
-
-  const tokRes = await hubFetch(
-    `${GITHUB_API_BASE}/app/installations/${installData.id}/access_tokens`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${appJwt}`,
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-      },
-    },
-    env,
-    { maxBytes: 64 * 1024 },
-  );
-  if (!tokRes.ok) {
+  let token: string | null;
+  try {
+    token = await getCachedGitHubAppToken(env, {
+      repoFullName,
+      nowMs,
+      allowFallbackFirstInstallation: false,
+    });
+  } catch {
     throw new AttestationError(502, "github_app_token_error", "Failed to mint GitHub App token");
   }
-  const tokData = await readResponseJsonBounded<{ token?: string }>(tokRes, 64 * 1024);
-  if (typeof tokData.token !== "string" || tokData.token.trim().length === 0) {
-    throw new AttestationError(502, "github_app_token_error", "Missing GitHub App installation token");
+  if (!token) {
+    throw new AttestationError(
+      502,
+      "github_app_token_error",
+      "Failed to locate GitHub App installation or mint access token",
+    );
   }
 
-  headers.set("Authorization", `Bearer ${tokData.token.trim()}`);
+  headers.set("Authorization", `Bearer ${token}`);
   return headers;
 }
 
@@ -905,29 +865,56 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
   }
 
   try {
-    // Rate limit by connecting IP when RATE_LIMITER binding is available.
-    if (env.RATE_LIMITER && typeof env.RATE_LIMITER.limit === "function") {
-      const ipKey = request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
-      const rl = await env.RATE_LIMITER.limit({ key: `attest:${ipKey}` });
+    const nowMs = Date.now();
+    const ipKey = request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
+    const hasRateLimiter = Boolean(env.RATE_LIMITER && typeof env.RATE_LIMITER.limit === "function");
+
+    // 1. Extract Bearer OIDC JWT and verify RS256 signature BEFORE reading/decompressing
+    //    the body or charging any `(repository_id, pr_number)` bucket, preventing spoofed-JWT
+    //    victim-PR 429 DoS, rate-limit bypass, and pre-auth gzip amplification.
+    const authHeader = request.headers.get("Authorization")?.trim() ?? "";
+    const bearerMatch = /^Bearer\s+(\S+)$/i.exec(authHeader);
+    const bearerToken = bearerMatch?.[1] ?? null;
+    if (!bearerToken) {
+      if (hasRateLimiter) {
+        const rl = await env.RATE_LIMITER.limit({ key: `attest:unauth:${ipKey}` });
+        if (!rl.success) {
+          return jsonWithHeaders({ ok: false, error: "rate_limited" }, 429);
+        }
+      }
+      throw new AttestationError(401, "missing_oidc_token", "Missing Bearer OIDC JWT");
+    }
+
+    let oidc: VerifiedOidcClaims;
+    try {
+      oidc = await verifyGitHubOidcJwt(bearerToken, env, nowMs);
+    } catch (authErr) {
+      if (authErr instanceof AttestationError && authErr.status === 401 && hasRateLimiter) {
+        const rl = await env.RATE_LIMITER.limit({ key: `attest:unauth:${ipKey}` });
+        if (!rl.success) {
+          return jsonWithHeaders({ ok: false, error: "rate_limited" }, 429);
+        }
+      }
+      throw authErr;
+    }
+
+    // 2. Enforce repository visibility policy (public in prod; staging opt-in org allowlist).
+    enforceRepoVisibilityPolicy(oidc, env);
+
+    // 3. Read bounded body (<=256 KiB gz / <=768 KiB raw) and rate-limit strictly on
+    //    cryptographically verified `(repository_id, pr_number)` so GitHub Actions runners
+    //    sharing Azure NAT egress IPs never collide across repos/PRs.
+    const { rawBytes } = await readBoundedAttestationBody(request);
+    if (hasRateLimiter) {
+      const prNumber = peekPrNumber(rawBytes);
+      const rl = await env.RATE_LIMITER.limit({
+        key: `attest:${oidc.repository_id}:${prNumber ?? "malformed"}`,
+      });
       if (!rl.success) {
         return jsonWithHeaders({ ok: false, error: "rate_limited" }, 429);
       }
     }
 
-    // 1. Extract and verify RS256 GitHub Actions OIDC JWT.
-    const authHeader = request.headers.get("Authorization")?.trim() ?? "";
-    const bearerMatch = /^Bearer\s+(\S+)$/i.exec(authHeader);
-    if (!bearerMatch || !bearerMatch[1]) {
-      throw new AttestationError(401, "missing_oidc_token", "Missing Bearer OIDC JWT");
-    }
-    const nowMs = Date.now();
-    const oidc = await verifyGitHubOidcJwt(bearerMatch[1], env, nowMs);
-
-    // 2. Enforce repository visibility policy (public in prod; staging opt-in org allowlist).
-    enforceRepoVisibilityPolicy(oidc, env);
-
-    // 3. Read bounded JSON or gzip-compressed body (<=256 KiB gz / <=768 KiB raw).
-    const { rawBytes } = await readBoundedAttestationBody(request);
     const bodySha256 = await sha256Hex(rawBytes);
     const envelope = parseEnvelope(rawBytes);
 
@@ -998,7 +985,12 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
     if (!swarm) {
       throw new AttestationError(404, "swarm_not_found", "Swarm is not registered on Hub");
     }
-    if (swarm.status === "quarantined" || swarm.status === "removed") {
+    if (
+      swarm.status === "moderating" ||
+      swarm.status === "paused" ||
+      swarm.status === "quarantined" ||
+      swarm.status === "removed"
+    ) {
       throw new AttestationError(403, "swarm_unavailable", "Swarm is not accepting attestations");
     }
     if (swarm.github_repo_id !== null && swarm.github_repo_id !== oidc.repository_id) {
@@ -1328,32 +1320,15 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
       }
     }
 
-    // 10. Persist sanitized proof payload (and optional validated replay) to R2 ARTIFACTS.
+    // 10. Atomic D1 batch FIRST: webhook_deliveries (replay defense) + submission + swarm counter.
+    //     R2 ARTIFACTS.put executes strictly after D1 succeeds so raced/replayed requests never orphan blobs.
     const submissionId = crypto.randomUUID();
     const r2ProofKey = `submissions/${swarm.id}/${oidc.run_id}-${oidc.run_attempt}-${envelope.head_sha}/proof.json`;
-    await env.ARTIFACTS.put(r2ProofKey, toArrayBuffer(rawBytes), {
-      httpMetadata: { contentType: "application/json" },
-      customMetadata: {
-        sha256: bodySha256,
-        swarm_id: swarm.id,
-        oidc_jti: oidc.jti,
-      },
-    });
+    const replayR2Key =
+      envelope.replay_bytes !== null && replaySha256 !== null
+        ? `replays/${swarm.slug}/${submissionId}.json`
+        : null;
 
-    let replayR2Key: string | null = null;
-    if (envelope.replay_bytes !== null && replaySha256 !== null) {
-      replayR2Key = `replays/${swarm.slug}/${submissionId}.json`;
-      await env.ARTIFACTS.put(replayR2Key, toArrayBuffer(envelope.replay_bytes), {
-        httpMetadata: { contentType: "application/json" },
-        customMetadata: {
-          sha256: replaySha256,
-          swarm_id: swarm.id,
-          submission_id: submissionId,
-        },
-      });
-    }
-
-    // 11. Atomic D1 batch: webhook_deliveries FIRST (replay defense) + submission + swarm counter.
     const telemetryTrust = envelope.eval?.telemetry_trust ?? "none";
     const effectiveWeightClass = resolveVerifiedWeightClass({
       requestedWeightClass: envelope.weight_class,
@@ -1476,6 +1451,87 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
         }
       }
       throw err;
+    }
+
+    // 11. Persist sanitized proof payload (and optional validated replay) to R2 ARTIFACTS.
+    //     Track each key BEFORE calling put() so even ambiguous timeouts clean up cleanly,
+    //     then roll back D1 rows and counters atomically and fail loudly (503).
+    const attemptedR2Keys: string[] = [];
+    try {
+      attemptedR2Keys.push(r2ProofKey);
+      await env.ARTIFACTS.put(r2ProofKey, toArrayBuffer(rawBytes), {
+        httpMetadata: { contentType: "application/json" },
+        customMetadata: {
+          sha256: bodySha256,
+          swarm_id: swarm.id,
+          oidc_jti: oidc.jti,
+        },
+      });
+
+      if (replayR2Key !== null && envelope.replay_bytes !== null && replaySha256 !== null) {
+        attemptedR2Keys.push(replayR2Key);
+        await env.ARTIFACTS.put(replayR2Key, toArrayBuffer(envelope.replay_bytes), {
+          httpMetadata: { contentType: "application/json" },
+          customMetadata: {
+            sha256: replaySha256,
+            swarm_id: swarm.id,
+            submission_id: submissionId,
+          },
+        });
+      }
+    } catch (r2Err) {
+      console.error(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          level: "error",
+          event: "attestation_r2_put_failed",
+          submission_id: submissionId,
+          error: r2Err instanceof Error ? r2Err.message : "unknown_r2_error",
+        }),
+      );
+      if (attemptedR2Keys.length > 0 && typeof env.ARTIFACTS.delete === "function") {
+        try {
+          await Promise.all(attemptedR2Keys.map((key) => env.ARTIFACTS.delete(key)));
+        } catch (delErr) {
+          console.error(
+            JSON.stringify({
+              ts: new Date().toISOString(),
+              level: "error",
+              event: "attestation_r2_cleanup_failed",
+              submission_id: submissionId,
+              error: delErr instanceof Error ? delErr.message : "unknown_r2_delete_error",
+            }),
+          );
+        }
+      }
+      try {
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE swarms
+             SET submission_count = MAX(0, submission_count - 1),
+                 verified_submission_count = MAX(0, verified_submission_count - ?),
+                 updated_at = ?
+             WHERE id = ? AND EXISTS (SELECT 1 FROM submissions WHERE id = ?)`,
+          ).bind(verifiedInc, nowMs, swarm.id, submissionId),
+          env.DB.prepare("DELETE FROM submissions WHERE id = ?").bind(submissionId),
+          env.DB.prepare("DELETE FROM webhook_deliveries WHERE delivery_key = ?").bind(deliveryKey),
+        ]);
+      } catch (rollbackErr) {
+        console.error(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            level: "error",
+            event: "attestation_r2_rollback_failed",
+            submission_id: submissionId,
+            error: rollbackErr instanceof Error ? rollbackErr.message : "unknown_rollback_error",
+          }),
+        );
+      }
+      throw new AttestationError(
+        503,
+        "artifact_storage_unavailable",
+        "Failed to persist attestation artifact; please retry",
+      );
     }
 
     // 12. For 0-day verified submissions, settle Cred and emit Notable Results (+ auto-enqueue broadcasts).

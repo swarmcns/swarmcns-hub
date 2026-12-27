@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { execFileSync } from "node:child_process";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { purgeExpiredOperationalRows } from "../src/db/client";
 import { scanSourceText } from "../scripts/lint-invariants.mjs";
 import { bundleWorkerWithWasm } from "./helpers/bundleWorker";
+import { applyAllMigrations } from "./helpers/migrations";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
-const MIGRATION_PATH = path.join(REPO_ROOT, "migrations", "0001_init.sql");
 const PUBLIC_DIR = path.join(REPO_ROOT, "public");
 
 const EXPECTED_TABLES = [
@@ -102,46 +102,32 @@ const COMPOSITE_INDEX_CHECKS: Array<{ index: string; sql: string }> = [
     index: "idx_prov_chal_sub",
     sql: "SELECT id FROM provisional_challenges WHERE submission_id = 'sub1' AND status = 'open'",
   },
+  // Wave 1 composite covering indexes (migrations/0002_wave1_indexes_and_uniqueness.sql)
+  {
+    index: "idx_cred_user_bucket_state_axis",
+    sql: "SELECT axis, SUM(delta) FROM cred_ledger WHERE user_id = 'u1' AND bucket = 'ranked' AND settlement_state = 'settled' GROUP BY axis",
+  },
+  {
+    index: "idx_cred_user_swarm_axis_created",
+    sql: "SELECT id FROM cred_ledger WHERE user_id = 'u1' AND swarm_id = 'sw1' AND axis = 'duelist' ORDER BY created_at DESC LIMIT 50",
+  },
+  {
+    index: "idx_sub_swarm_status_user",
+    sql: "SELECT user_id FROM submissions WHERE swarm_id = 'sw1' AND status = 'verified' ORDER BY user_id ASC LIMIT 50",
+  },
+  {
+    index: "idx_sub_user_status",
+    sql: "SELECT id FROM submissions WHERE user_id = 'u1' AND status = 'verified' LIMIT 50",
+  },
+  {
+    index: "idx_swarm_votes_user_created",
+    sql: "SELECT swarm_id FROM swarm_votes WHERE user_id = 'u1' ORDER BY created_at DESC LIMIT 50",
+  },
+  {
+    index: "idx_swarms_creator_status_created",
+    sql: "SELECT id FROM swarms WHERE creator_user_id = 'u1' AND status = 'moderating' AND created_at >= 1000 ORDER BY created_at DESC LIMIT 20",
+  },
 ];
-
-/**
- * Split SQL migration text into top-level executable statements while keeping
- * `CREATE TRIGGER ... BEGIN ... END;` blocks intact.
- */
-function splitSqlStatements(sql: string): string[] {
-  const statements: string[] = [];
-  let current = "";
-  let inTriggerBody = false;
-
-  for (const rawLine of sql.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith("--") || trimmed.length === 0) {
-      continue;
-    }
-    current += rawLine + "\n";
-
-    if (/^BEGIN\b/i.test(trimmed)) {
-      inTriggerBody = true;
-      continue;
-    }
-    if (inTriggerBody) {
-      if (/^END\s*;/i.test(trimmed)) {
-        inTriggerBody = false;
-        statements.push(current.trim());
-        current = "";
-      }
-      continue;
-    }
-    if (trimmed.endsWith(";")) {
-      statements.push(current.trim());
-      current = "";
-    }
-  }
-  if (current.trim().length > 0) {
-    statements.push(current.trim());
-  }
-  return statements;
-}
 
 describe("swarmcns-hub bootstrap (real Miniflare D1 + R2)", () => {
   let mf: Miniflare;
@@ -199,11 +185,9 @@ describe("swarmcns-hub bootstrap (real Miniflare D1 + R2)", () => {
     db = await mf.getD1Database("DB");
     r2 = await mf.getR2Bucket("ARTIFACTS");
 
-    const migrationSql = fs.readFileSync(MIGRATION_PATH, "utf8");
-    for (const stmt of splitSqlStatements(migrationSql)) {
-      await db.prepare(stmt).run();
-    }
-    await db.prepare("PRAGMA foreign_keys = ON").run();
+    const applied = await applyAllMigrations(db, REPO_ROOT);
+    expect(applied).toContain("0001_init.sql");
+    expect(applied).toContain("0002_wave1_indexes_and_uniqueness.sql");
   });
 
   afterAll(async () => {
@@ -309,6 +293,160 @@ describe("swarmcns-hub bootstrap (real Miniflare D1 + R2)", () => {
       expect(forcedDetails, `Expected ${check.index} in forced plan for: ${forcedSql}`).toContain(check.index);
       expect(forcedDetails, `Unexpected TEMP B-TREE with ${check.index}: ${forcedSql}`).not.toContain("TEMP B-TREE");
     }
+
+    expect(idxNames, "Missing partial unique index: idx_modlog_abuse_report_unique").toContain(
+      "idx_modlog_abuse_report_unique",
+    );
+  });
+
+  it("enforces idx_modlog_abuse_report_unique only for non-null abuse_report actors", async () => {
+    await db.batch([
+      db
+        .prepare("INSERT OR IGNORE INTO users (id, github_id, handle, created_at, updated_at) VALUES (?, ?, ?, 1, 1)")
+        .bind("u-mod-1", 2001, "ModActorOne"),
+      db
+        .prepare("INSERT OR IGNORE INTO users (id, github_id, handle, created_at, updated_at) VALUES (?, ?, ?, 1, 1)")
+        .bind("u-mod-2", 2002, "ModActorTwo"),
+    ]);
+
+    // First abuse_report by u-mod-1 on sw-uniq-1 succeeds
+    await db
+      .prepare(
+        "INSERT INTO moderation_log (id, target_type, target_id, action, actor_type, actor_user_id, created_at) VALUES (?, 'swarm', 'sw-uniq-1', 'abuse_report', 'user', ?, 1)",
+      )
+      .bind("ml-ar-1", "u-mod-1")
+      .run();
+
+    // Duplicate abuse_report by same actor on same target is rejected
+    await expect(
+      db
+        .prepare(
+          "INSERT INTO moderation_log (id, target_type, target_id, action, actor_type, actor_user_id, created_at) VALUES (?, 'swarm', 'sw-uniq-1', 'abuse_report', 'user', ?, 2)",
+        )
+        .bind("ml-ar-dup", "u-mod-1")
+        .run(),
+    ).rejects.toThrow(/UNIQUE/i);
+
+    // Different actor on same target succeeds
+    await db
+      .prepare(
+        "INSERT INTO moderation_log (id, target_type, target_id, action, actor_type, actor_user_id, created_at) VALUES (?, 'swarm', 'sw-uniq-1', 'abuse_report', 'user', ?, 3)",
+      )
+      .bind("ml-ar-2", "u-mod-2")
+      .run();
+
+    // Multiple NULL actor_user_id abuse_report rows are allowed
+    await db
+      .prepare(
+        "INSERT INTO moderation_log (id, target_type, target_id, action, actor_type, actor_user_id, created_at) VALUES (?, 'swarm', 'sw-uniq-1', 'abuse_report', 'system', NULL, 4)",
+      )
+      .bind("ml-ar-null-1")
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO moderation_log (id, target_type, target_id, action, actor_type, actor_user_id, created_at) VALUES (?, 'swarm', 'sw-uniq-1', 'abuse_report', 'system', NULL, 5)",
+      )
+      .bind("ml-ar-null-2")
+      .run();
+
+    // Multiple non-abuse_report actions by the same actor on the same target are allowed
+    await db.batch([
+      db
+        .prepare(
+          "INSERT INTO moderation_log (id, target_type, target_id, action, actor_type, actor_user_id, created_at) VALUES (?, 'swarm', 'sw-uniq-1', 'approve', 'steward', ?, 6)",
+        )
+        .bind("ml-ap-1", "u-mod-1"),
+      db
+        .prepare(
+          "INSERT INTO moderation_log (id, target_type, target_id, action, actor_type, actor_user_id, created_at) VALUES (?, 'swarm', 'sw-uniq-1', 'approve', 'steward', ?, 7)",
+        )
+        .bind("ml-ap-2", "u-mod-1"),
+      db
+        .prepare(
+          "INSERT INTO moderation_log (id, target_type, target_id, action, actor_type, actor_user_id, created_at) VALUES (?, 'swarm', 'sw-uniq-1', 'ai_flag', 'system', ?, 8)",
+        )
+        .bind("ml-ai-1", "u-mod-1"),
+      db
+        .prepare(
+          "INSERT INTO moderation_log (id, target_type, target_id, action, actor_type, actor_user_id, created_at) VALUES (?, 'swarm', 'sw-uniq-1', 'ai_flag', 'system', ?, 9)",
+        )
+        .bind("ml-ai-2", "u-mod-1"),
+    ]);
+  });
+
+  it("purges expired sessions and webhook_deliveries in bounded batches while preserving unexpired rows", async () => {
+    const nowMs = 1_700_000_000_000;
+    await db
+      .prepare("INSERT OR IGNORE INTO users (id, github_id, handle, created_at, updated_at) VALUES (?, ?, ?, 1, 1)")
+      .bind("u-purge-1", 3001, "PurgeUser")
+      .run();
+
+    await db.batch([
+      db
+        .prepare(
+          "INSERT INTO sessions (token_hash, user_id, csrf_secret_hash, created_at, last_seen_at, expires_at) VALUES (?, 'u-purge-1', 'c1', 1, 1, ?)",
+        )
+        .bind("s-exp-1", nowMs - 2_000),
+      db
+        .prepare(
+          "INSERT INTO sessions (token_hash, user_id, csrf_secret_hash, created_at, last_seen_at, expires_at) VALUES (?, 'u-purge-1', 'c2', 1, 1, ?)",
+        )
+        .bind("s-exp-2", nowMs - 1_000),
+      db
+        .prepare(
+          "INSERT INTO sessions (token_hash, user_id, csrf_secret_hash, created_at, last_seen_at, expires_at) VALUES (?, 'u-purge-1', 'c3', 1, 1, ?)",
+        )
+        .bind("s-exp-boundary", nowMs),
+      db
+        .prepare(
+          "INSERT INTO sessions (token_hash, user_id, csrf_secret_hash, created_at, last_seen_at, expires_at) VALUES (?, 'u-purge-1', 'c4', 1, 1, ?)",
+        )
+        .bind("s-live-1", nowMs + 60_000),
+      db
+        .prepare(
+          "INSERT INTO webhook_deliveries (delivery_key, source, status, received_at, expires_at) VALUES (?, 'oidc', 'ok', 1, ?)",
+        )
+        .bind("wh-exp-1", nowMs - 2_000),
+      db
+        .prepare(
+          "INSERT INTO webhook_deliveries (delivery_key, source, status, received_at, expires_at) VALUES (?, 'oidc', 'ok', 1, ?)",
+        )
+        .bind("wh-exp-2", nowMs - 1_000),
+      db
+        .prepare(
+          "INSERT INTO webhook_deliveries (delivery_key, source, status, received_at, expires_at) VALUES (?, 'github', 'ok', 1, ?)",
+        )
+        .bind("wh-exp-boundary", nowMs),
+      db
+        .prepare(
+          "INSERT INTO webhook_deliveries (delivery_key, source, status, received_at, expires_at) VALUES (?, 'github', 'ok', 1, ?)",
+        )
+        .bind("wh-live-1", nowMs + 60_000),
+    ]);
+
+    const firstBatch = await purgeExpiredOperationalRows(db, nowMs, { batchLimit: 2 });
+    expect(firstBatch).toEqual({
+      expired_sessions_deleted: 2,
+      expired_webhook_deliveries_deleted: 2,
+    });
+
+    const secondBatch = await purgeExpiredOperationalRows(db, nowMs, { batchLimit: 10 });
+    expect(secondBatch).toEqual({
+      expired_sessions_deleted: 1,
+      expired_webhook_deliveries_deleted: 1,
+    });
+
+    const remainingSessions = await db
+      .prepare("SELECT token_hash FROM sessions ORDER BY token_hash ASC")
+      .all<{ token_hash: string }>();
+    expect(remainingSessions.results.map((r) => r.token_hash)).toEqual(["s-live-1"]);
+
+    const remainingWebhooks = await db
+      .prepare("SELECT delivery_key FROM webhook_deliveries ORDER BY delivery_key ASC")
+      .all<{ delivery_key: string }>();
+    expect(remainingWebhooks.results.map((r) => r.delivery_key)).toEqual(["wh-live-1"]);
+
+    await expect(purgeExpiredOperationalRows(db, nowMs, { batchLimit: 0 })).rejects.toThrow(/batchLimit/i);
   });
 
   it("stores and reads artifacts in real local R2", async () => {

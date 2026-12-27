@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { scanRepository } from "../scripts/lint-invariants.mjs";
+import { applyAllMigrations } from "./helpers/migrations";
 import { bundleWorkerWithWasm } from "./helpers/bundleWorker";
 import {
   escapeHtmlAttr,
@@ -16,43 +17,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
-const MIGRATION_PATH = path.join(REPO_ROOT, "migrations", "0001_init.sql");
 const PUBLIC_DIR = path.join(REPO_ROOT, "public");
-
-function splitSqlStatements(sql: string): string[] {
-  const statements: string[] = [];
-  let current = "";
-  let inTriggerBody = false;
-
-  for (const rawLine of sql.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith("--") || trimmed.length === 0) {
-      continue;
-    }
-    current += rawLine + "\n";
-
-    if (/^BEGIN\b/i.test(trimmed)) {
-      inTriggerBody = true;
-      continue;
-    }
-    if (inTriggerBody) {
-      if (/^END\s*;/i.test(trimmed)) {
-        inTriggerBody = false;
-        statements.push(current.trim());
-        current = "";
-      }
-      continue;
-    }
-    if (trimmed.endsWith(";")) {
-      statements.push(current.trim());
-      current = "";
-    }
-  }
-  if (current.trim().length > 0) {
-    statements.push(current.trim());
-  }
-  return statements;
-}
 
 describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
   let mf: Miniflare;
@@ -107,11 +72,7 @@ describe("S3-01 HTMLRewriter OG tags, CSP & zero-XSS static UI", () => {
     });
 
     db = await mf.getD1Database("DB");
-    const migrationSql = fs.readFileSync(MIGRATION_PATH, "utf8");
-    for (const stmt of splitSqlStatements(migrationSql)) {
-      await db.prepare(stmt).run();
-    }
-    await db.prepare("PRAGMA foreign_keys = ON").run();
+    await applyAllMigrations(db, REPO_ROOT);
 
     // Seed clean user, suspended user, clean swarm, hostile XSS swarm, quarantined swarm, and highlight.
     const now = 1_760_000_000_000;

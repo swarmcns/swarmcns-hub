@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { Miniflare, Response as MfResponse } from "miniflare";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { bundleWorkerWithWasm, type BundledWorkerWithWasm } from "./helpers/bundleWorker";
+import { applyAllMigrations } from "./helpers/migrations";
+import { clearGitHubAppTokenCache } from "../src/lib/githubAppAuth";
+import { clearJwksCache } from "../src/lib/oidc";
 import {
   buildCspHeader,
   computePkceChallenge,
@@ -29,7 +31,6 @@ import { resolveVerifiedWeightClass } from "../src/routes/attestations";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
-const MIGRATION_PATH = path.join(REPO_ROOT, "migrations", "0001_init.sql");
 const PUBLIC_DIR = path.join(REPO_ROOT, "public");
 
 const HUB_ORIGIN = "http://127.0.0.1:8787";
@@ -42,40 +43,6 @@ const ALT_WF_SHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const HEAD_SHA = "1111111111111111111111111111111111111111";
 const WRONG_HEAD_SHA = "2222222222222222222222222222222222222222";
 const STAGE1_WF_PATH = ".github/workflows/cns-hub-eval.yml";
-
-function splitSqlStatements(sql: string): string[] {
-  const statements: string[] = [];
-  let current = "";
-  let inTriggerBody = false;
-
-  for (const rawLine of sql.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith("--") || trimmed.length === 0) {
-      continue;
-    }
-    current += rawLine + "\n";
-    if (/^BEGIN\b/i.test(trimmed)) {
-      inTriggerBody = true;
-      continue;
-    }
-    if (inTriggerBody) {
-      if (/^END\s*;/i.test(trimmed)) {
-        inTriggerBody = false;
-        statements.push(current.trim());
-        current = "";
-      }
-      continue;
-    }
-    if (trimmed.endsWith(";")) {
-      statements.push(current.trim());
-      current = "";
-    }
-  }
-  if (current.trim().length > 0) {
-    statements.push(current.trim());
-  }
-  return statements;
-}
 
 function b64url(input: Buffer | string): string {
   const buf = typeof input === "string" ? Buffer.from(input, "utf8") : input;
@@ -612,11 +579,7 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
 
     db = await mf.getD1Database("DB");
     r2 = await mf.getR2Bucket("ARTIFACTS");
-    const sql = fs.readFileSync(MIGRATION_PATH, "utf8");
-    for (const stmt of splitSqlStatements(sql)) {
-      await db.prepare(stmt).run();
-    }
-    await db.prepare("PRAGMA foreign_keys = ON").run();
+    await applyAllMigrations(db, REPO_ROOT);
   });
 
   afterAll(async () => {
@@ -624,6 +587,8 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
   });
 
   beforeEach(async () => {
+    clearJwksCache();
+    clearGitHubAppTokenCache();
     mock = defaultMockState();
     await db.exec("PRAGMA foreign_keys = OFF;");
     await db.exec("DROP TRIGGER IF EXISTS trg_cred_ledger_no_delete;");
@@ -1230,11 +1195,7 @@ describe("S2-02 Auth, CSRF/Turnstile, Staging Gate & RS256 OIDC Pipeline (real M
 
     try {
       const sdb = await stagingMf.getD1Database("DB");
-      const sql = fs.readFileSync(MIGRATION_PATH, "utf8");
-      for (const stmt of splitSqlStatements(sql)) {
-        await sdb.prepare(stmt).run();
-      }
-      await sdb.prepare("PRAGMA foreign_keys = ON").run();
+      await applyAllMigrations(sdb, REPO_ROOT);
 
       // Health exempt from staging gate
       const health = await stagingMf.dispatchFetch(`${HUB_ORIGIN}/api/v1/health`);

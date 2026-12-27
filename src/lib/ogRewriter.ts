@@ -132,7 +132,7 @@ function formatUsdCents(cents: number): string {
   return Number.isInteger(dollars) ? `$${dollars}` : `$${dollars.toFixed(2)}`;
 }
 
-async function resolveOgMetadata(
+export async function resolveOgMetadata(
   db: D1Database,
   origin: string,
   pathname: string,
@@ -149,7 +149,7 @@ async function resolveOgMetadata(
                 has_bounty, bounty_usd_cents
          FROM swarms
          WHERE (slug = ? COLLATE NOCASE OR repo_full_name = ? COLLATE NOCASE)
-           AND status NOT IN ('paused', 'quarantined', 'removed')
+           AND status NOT IN ('moderating', 'paused', 'quarantined', 'removed')
          LIMIT 1`,
       )
       .bind(slug, slug)
@@ -198,7 +198,7 @@ async function resolveOgMetadata(
          FROM notable_results n
          INNER JOIN swarms w ON w.id = n.swarm_id
          WHERE n.id = ?
-           AND w.status NOT IN ('quarantined', 'removed')
+           AND w.status NOT IN ('moderating', 'paused', 'quarantined', 'removed')
          LIMIT 1`,
       )
       .bind(id)

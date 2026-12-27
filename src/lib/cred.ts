@@ -313,7 +313,7 @@ export async function computeCredEntryHash(params: {
   return sha256Hex(canonical);
 }
 
-function buildRecomputeUserBalanceStatement(
+export function buildRecomputeUserBalanceStatement(
   db: D1Database,
   userId: string,
   nowMs: number,
@@ -351,7 +351,7 @@ function buildRecomputeUserBalanceStatement(
     .bind(userId, userId, userId, userId, userId, userId, nowMs, userId);
 }
 
-function buildPromoteRankedEligibleStatement(
+export function buildPromoteRankedEligibleStatement(
   db: D1Database,
   userId: string,
   nowMs: number,
@@ -403,18 +403,12 @@ function buildInsertLedgerStatement(
 }
 
 /**
- * Atomically recompute and persist a user's derived Cred balances from the append-only ledger.
+ * Read a user's persisted derived Cred balances in a single SELECT without correlated subqueries.
  */
-export async function recomputeUserCredBalances(
+export async function readUserCredBalances(
   db: D1Database,
   userId: string,
-  nowMs: number = Date.now(),
 ): Promise<RecomputedUserBalances> {
-  await db.batch([
-    buildRecomputeUserBalanceStatement(db, userId, nowMs),
-    buildPromoteRankedEligibleStatement(db, userId, nowMs),
-  ]);
-
   const row = await db
     .prepare(
       `SELECT id, duelist_cred, builder_cred, skeptic_cred, host_cred, total_cred, community_cred
@@ -444,6 +438,22 @@ export async function recomputeUserCredBalances(
     total_cred: row.total_cred,
     community_cred: row.community_cred,
   };
+}
+
+/**
+ * Atomically recompute and persist a user's derived Cred balances from the append-only ledger.
+ */
+export async function recomputeUserCredBalances(
+  db: D1Database,
+  userId: string,
+  nowMs: number = Date.now(),
+): Promise<RecomputedUserBalances> {
+  await db.batch([
+    buildRecomputeUserBalanceStatement(db, userId, nowMs),
+    buildPromoteRankedEligibleStatement(db, userId, nowMs),
+  ]);
+
+  return readUserCredBalances(db, userId);
 }
 
 function parseParCostFromExternalRefs(externalRefsJson: string): number | null {
@@ -1322,7 +1332,7 @@ export async function revokeCredEntry(
     .first<{ id: string }>();
 
   if (existingRevocation) {
-    const balances = await recomputeUserCredBalances(env.DB, original.user_id, nowMs);
+    const balances = await readUserCredBalances(env.DB, original.user_id);
     return {
       ok: true,
       revoked_entry_id: original.id,
@@ -1375,6 +1385,7 @@ export async function revokeCredEntry(
   const statements: D1PreparedStatement[] = [
     buildInsertLedgerStatement(env.DB, compEntry, original.id),
     buildRecomputeUserBalanceStatement(env.DB, original.user_id, nowMs),
+    buildPromoteRankedEligibleStatement(env.DB, original.user_id, nowMs),
     env.DB.prepare(
       `INSERT INTO moderation_log (
          id, target_type, target_id, action, visibility, public_summary,
@@ -1395,7 +1406,7 @@ export async function revokeCredEntry(
 
   const batchResults = await env.DB.batch(statements);
   const inserted = (batchResults[0]?.meta?.changes ?? 0) === 1;
-  const balances = await recomputeUserCredBalances(env.DB, original.user_id, nowMs);
+  const balances = await readUserCredBalances(env.DB, original.user_id);
 
   return {
     ok: true,
@@ -1467,7 +1478,7 @@ export async function applySlopPenalty(
   }
 
   if (existingIdem) {
-    const balances = await recomputeUserCredBalances(env.DB, params.userId, nowMs);
+    const balances = await readUserCredBalances(env.DB, params.userId);
     return {
       ok: true,
       ledger_entry_id: existingIdem.id,
@@ -1578,24 +1589,46 @@ export async function applySlopPenalty(
 
   const batchResults = await env.DB.batch(statements);
   const inserted = (batchResults[0]?.meta?.changes ?? 0) === 1;
-  const balances = await recomputeUserCredBalances(env.DB, params.userId, nowMs);
 
   const refreshed = await env.DB.prepare(
-    "SELECT slop_flags_30d, challenge_cooldown_until, eligibility_tier FROM users WHERE id = ?",
+    `SELECT id, duelist_cred, builder_cred, skeptic_cred, host_cred, total_cred, community_cred,
+            slop_flags_30d, challenge_cooldown_until, eligibility_tier
+     FROM users WHERE id = ?`,
   )
     .bind(params.userId)
     .first<{
+      id: string;
+      duelist_cred: number;
+      builder_cred: number;
+      skeptic_cred: number;
+      host_cred: number;
+      total_cred: number;
+      community_cred: number;
       slop_flags_30d: number;
       challenge_cooldown_until: number | null;
       eligibility_tier: string;
     }>();
 
+  if (!refreshed) {
+    throw new Error(`User not found during Cred recomputation: ${params.userId}`);
+  }
+
+  const balances: RecomputedUserBalances = {
+    user_id: refreshed.id,
+    duelist_cred: refreshed.duelist_cred,
+    builder_cred: refreshed.builder_cred,
+    skeptic_cred: refreshed.skeptic_cred,
+    host_cred: refreshed.host_cred,
+    total_cred: refreshed.total_cred,
+    community_cred: refreshed.community_cred,
+  };
+
   return {
     ok: true,
     ledger_entry_id: inserted ? entryId : null,
-    slop_flags_30d: refreshed?.slop_flags_30d ?? nextFlags,
-    challenge_cooldown_until: refreshed?.challenge_cooldown_until ?? cooldownUntil,
-    verified_oss_suspended: (refreshed?.eligibility_tier ?? "") === "suspended",
+    slop_flags_30d: refreshed.slop_flags_30d,
+    challenge_cooldown_until: refreshed.challenge_cooldown_until,
+    verified_oss_suspended: refreshed.eligibility_tier === "suspended",
     duplicate: !inserted,
     balances,
   };

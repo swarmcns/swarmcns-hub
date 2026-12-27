@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Miniflare, Response as MfResponse } from "miniflare";
@@ -14,14 +13,24 @@ import {
   recordBountyAttributionReceipt,
   validateBountyInput,
 } from "../src/lib/bounties";
+import { clearGitHubAppTokenCache } from "../src/lib/githubAppAuth";
 import { setTestHubFetch } from "../src/lib/hubFetch";
 import {
+  checkStewardEscalationCooldown,
+  clearLayerAScanCache,
   fenceUntrustedListing,
   handleAbuseReport,
+  MAX_MODERATION_REASON_CHARS,
+  MAX_PUBLIC_MODERATION_SUMMARY_CHARS,
   parseHubYaml,
+  persistModerationVerdict,
   runLayerAScan,
   runLayerBClassifier,
+  sanitizePublicModerationSummary,
+  scanRepositoryLayerA,
   scanTextForHazards,
+  STEWARD_ESCALATION_MAX_PER_WINDOW,
+  STEWARD_ESCALATION_WINDOW_MS,
   verifyRepoManifest,
 } from "../src/lib/moderation";
 import {
@@ -32,46 +41,16 @@ import {
 } from "../src/lib/sync";
 import { handleSwarmsRoute } from "../src/routes/swarms";
 import type { Env, HubQueueMessage } from "../src/types";
+import { applyAllMigrations } from "./helpers/migrations";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
-const MIGRATION_PATH = path.join(REPO_ROOT, "migrations", "0001_init.sql");
 
 const HUB_ORIGIN = "http://127.0.0.1:8787";
 const SIGNING_KEY = "test-session-signing-key-32-bytes-minimum!!";
 const TURNSTILE_PASS = "1x00000000000000000000AA";
 const HEAD_SHA = "1111111111111111111111111111111111111111";
 const NEW_HEAD_SHA = "2222222222222222222222222222222222222222";
-
-function splitSqlStatements(sql: string): string[] {
-  const statements: string[] = [];
-  let current = "";
-  let inTriggerBody = false;
-
-  for (const rawLine of sql.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith("--") || trimmed.length === 0) continue;
-    current += rawLine + "\n";
-    if (/^BEGIN\b/i.test(trimmed)) {
-      inTriggerBody = true;
-      continue;
-    }
-    if (inTriggerBody) {
-      if (/^END\s*;/i.test(trimmed)) {
-        inTriggerBody = false;
-        statements.push(current.trim());
-        current = "";
-      }
-      continue;
-    }
-    if (trimmed.endsWith(";")) {
-      statements.push(current.trim());
-      current = "";
-    }
-  }
-  if (current.trim().length > 0) statements.push(current.trim());
-  return statements;
-}
 
 function b64(text: string): string {
   return Buffer.from(text, "utf8").toString("base64");
@@ -120,10 +99,7 @@ describe("S2-03 Moderation, Voting, GraphQL/ETag Sync & Non-Custodial Bounties",
     db = await mf.getD1Database("DB");
     artifacts = await mf.getR2Bucket("ARTIFACTS");
 
-    const migrationSql = fs.readFileSync(MIGRATION_PATH, "utf8");
-    for (const stmt of splitSqlStatements(migrationSql)) {
-      await db.prepare(stmt).run();
-    }
+    await applyAllMigrations(db, REPO_ROOT);
   });
 
   afterAll(async () => {
@@ -133,6 +109,8 @@ describe("S2-03 Moderation, Voting, GraphQL/ETag Sync & Non-Custodial Bounties",
 
   beforeEach(async () => {
     setTestHubFetch(null);
+    clearGitHubAppTokenCache();
+    clearLayerAScanCache();
     const tables = [
       "bounties",
       "moderation_log",
@@ -872,5 +850,333 @@ join_policy:
       expect(stored.non_custodial_disclaimer).toBe(NON_CUSTODIAL_DISCLAIMER);
       expect(stored.winner_handle).toBe("winner");
     }
+  });
+
+  it("Layer A fails closed on treeData.truncated === true and caches immutable headSha scans", async () => {
+    const directTruncated = runLayerAScan({
+      headSha: HEAD_SHA,
+      files: {},
+      treeEntries: [{ path: "cns/hub.yaml", mode: "100644", type: "blob" }],
+      treeTruncated: true,
+    });
+    expect(directTruncated.passed).toBe(false);
+    expect(directTruncated.findings.some((f) => f.code === "git_tree_truncated" && f.severity === "block")).toBe(true);
+
+    let treeFetches = 0;
+    let contentFetches = 0;
+    setTestHubFetch(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/git/trees/")) {
+        treeFetches += 1;
+        return new MfResponse(
+          JSON.stringify({
+            truncated: true,
+            tree: [{ path: "README.md", mode: "100644", type: "blob" }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/contents/")) {
+        contentFetches += 1;
+        return new MfResponse(
+          JSON.stringify({ type: "file", encoding: "base64", content: b64("ok") }),
+          { status: 200 },
+        );
+      }
+      return new MfResponse("unexpected", { status: 404 });
+    });
+
+    const now = Date.now();
+    const truncScan = await scanRepositoryLayerA("acme", "monorepo", "main", env, {
+      headSha: HEAD_SHA,
+      nowMs: now,
+    });
+    expect(truncScan.passed).toBe(false);
+    expect(truncScan.findings.some((f) => f.code === "git_tree_truncated")).toBe(true);
+    expect(treeFetches).toBe(1);
+    expect(contentFetches).toBe(0);
+
+    // Mutate returned copy and verify second call hits immutable headSha cache with defensive clone.
+    truncScan.findings.length = 0;
+    truncScan.trapSurfacePathsPresent.push("poisoned");
+    const cachedTrunc = await scanRepositoryLayerA("acme", "monorepo", "main", env, {
+      headSha: HEAD_SHA,
+      nowMs: now + 1000,
+    });
+    expect(treeFetches).toBe(1);
+    expect(cachedTrunc.passed).toBe(false);
+    expect(cachedTrunc.findings.some((f) => f.code === "git_tree_truncated")).toBe(true);
+    expect(cachedTrunc.trapSurfacePathsPresent).toEqual([]);
+
+    // Non-truncated clean scan caches by headSha and avoids duplicate fetches.
+    clearLayerAScanCache();
+    let cleanTreeFetches = 0;
+    let cleanFileFetches = 0;
+    setTestHubFetch(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/git/trees/")) {
+        cleanTreeFetches += 1;
+        return new MfResponse(
+          JSON.stringify({
+            truncated: false,
+            tree: [{ path: "README.md", mode: "100644", type: "blob" }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/contents/README.md")) {
+        cleanFileFetches += 1;
+        return new MfResponse(
+          JSON.stringify({
+            type: "file",
+            encoding: "base64",
+            content: b64("# Clean Repo\nOpen benchmark.\n"),
+          }),
+          { status: 200 },
+        );
+      }
+      return new MfResponse("unexpected", { status: 404 });
+    });
+
+    const firstClean = await scanRepositoryLayerA("acme", "clean", "main", env, {
+      headSha: NEW_HEAD_SHA,
+      nowMs: now,
+    });
+    const secondClean = await scanRepositoryLayerA("acme", "clean", "main", env, {
+      headSha: NEW_HEAD_SHA,
+      nowMs: now + 5_000,
+    });
+    expect(firstClean.passed).toBe(true);
+    expect(secondClean.passed).toBe(true);
+    expect(cleanTreeFetches).toBe(1);
+    expect(cleanFileFetches).toBe(1);
+  });
+
+  it("handles concurrent duplicate abuse reports atomically with a single quarantine log row", async () => {
+    const now = Date.now();
+    await db
+      .prepare(
+        `INSERT INTO swarms (id, slug, repo_full_name, title, summary, mode, status, created_at, updated_at)
+         VALUES ('sw-race', 'race-swarm', 'acme/race', 'Race Test', 'Concurrent abuse report test swarm', 'open_build', 'active', ?, ?)`,
+      )
+      .bind(now, now)
+      .run();
+
+    await seedUser({ id: "race-u1", githubId: 7101, handle: "raceu1", tier: "voter_eligible" });
+    await seedUser({ id: "race-u2", githubId: 7102, handle: "raceu2", tier: "voter_eligible" });
+    await seedUser({ id: "race-u3", githubId: 7103, handle: "raceu3", tier: "ranked_eligible" });
+    await seedUser({ id: "race-u4", githubId: 7104, handle: "raceu4", tier: "ranked_eligible" });
+
+    // Concurrent duplicate reports from same reporter collapse to 1 row.
+    const dupRace = await Promise.all([
+      handleAbuseReport(db, "sw-race", { id: "race-u1", eligibility_tier: "voter_eligible", account_state: "active" }, "First", now),
+      handleAbuseReport(db, "sw-race", { id: "race-u1", eligibility_tier: "voter_eligible", account_state: "active" }, "Duplicate", now),
+    ]);
+    expect(dupRace.every((r) => r.ok)).toBe(true);
+    const okDup = dupRace.filter((r): r is Extract<typeof r, { ok: true }> => r.ok);
+    expect(okDup.filter((r) => !r.duplicate)).toHaveLength(1);
+    expect(okDup.filter((r) => r.duplicate)).toHaveLength(1);
+    expect(okDup[0]?.report_id).toBe(okDup[1]?.report_id);
+
+    await handleAbuseReport(db, "sw-race", { id: "race-u2", eligibility_tier: "voter_eligible", account_state: "active" }, "Second", now);
+
+    // Concurrent threshold-crossing reports from u3 and u4 produce exactly 1 quarantine log entry.
+    const thresholdRace = await Promise.all([
+      handleAbuseReport(db, "sw-race", { id: "race-u3", eligibility_tier: "ranked_eligible", account_state: "active" }, "Third", now),
+      handleAbuseReport(db, "sw-race", { id: "race-u4", eligibility_tier: "ranked_eligible", account_state: "active" }, "Fourth", now),
+    ]);
+    expect(thresholdRace.every((r) => r.ok && r.quarantined)).toBe(true);
+
+    const abuseRows = await db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM moderation_log WHERE target_type = 'swarm' AND target_id = 'sw-race' AND action = 'abuse_report'",
+      )
+      .first<{ cnt: number }>();
+    const quarantineRows = await db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM moderation_log WHERE target_type = 'swarm' AND target_id = 'sw-race' AND action = 'quarantine'",
+      )
+      .first<{ cnt: number }>();
+    expect(abuseRows?.cnt).toBe(4);
+    expect(quarantineRows?.cnt).toBe(1);
+  });
+
+  it("redacts hostile LLM rationale from public_summary and sanitizes/clamps reason", async () => {
+    const now = Date.now();
+    await db
+      .prepare(
+        `INSERT INTO swarms (id, slug, repo_full_name, title, summary, mode, status, created_at, updated_at)
+         VALUES ('sw-redact', 'redact-swarm', 'acme/redact', 'Redact Test', 'Summary for redaction test', 'open_build', 'moderating', ?, ?)`,
+      )
+      .bind(now, now)
+      .run();
+
+    const hostileRationale = `LEAKED_SECRET_PAYLOAD \u202E<script>alert(1)</script> https://phish.example/steal ${"x".repeat(450)}`;
+    const cleanLayerA = {
+      passed: true,
+      scannedSha: HEAD_SHA,
+      trapSurfacePathsPresent: [],
+      findings: [],
+      summary: "Layer A PASS",
+    };
+    const hostileLayerB = {
+      verdict: "NEEDS_EDIT" as const,
+      classesFlagged: ["spam_or_scams" as const],
+      rationale: hostileRationale,
+      editChecklist: ["Never expose this publicly"],
+      aiUnavailable: false,
+    };
+
+    const publicSummary = sanitizePublicModerationSummary(cleanLayerA, hostileLayerB);
+    expect(publicSummary.length).toBeLessThanOrEqual(MAX_PUBLIC_MODERATION_SUMMARY_CHARS);
+    expect(publicSummary).toContain("NEEDS_EDIT");
+    expect(publicSummary).toContain("spam_or_scams");
+    expect(publicSummary).not.toContain("LEAKED_SECRET_PAYLOAD");
+    expect(publicSummary).not.toContain("<script>");
+    expect(publicSummary).not.toContain("phish.example");
+
+    await persistModerationVerdict(db, "sw-redact", cleanLayerA, hostileLayerB, now);
+    const stored = await db
+      .prepare(
+        "SELECT visibility, public_summary, reason FROM moderation_log WHERE target_type = 'swarm' AND target_id = 'sw-redact' LIMIT 1",
+      )
+      .first<{ visibility: string; public_summary: string; reason: string }>();
+    expect(stored?.visibility).toBe("public");
+    expect(stored?.public_summary).toBe(publicSummary);
+    expect(stored?.public_summary).not.toContain("LEAKED_SECRET_PAYLOAD");
+    expect((stored?.reason ?? "").length).toBeLessThanOrEqual(MAX_MODERATION_REASON_CHARS);
+    expect(stored?.reason).not.toMatch(/[\u202A-\u202E\u2066-\u2069\u061C]/u);
+  });
+
+  it("enforces per-actor steward escalation cooldown and returns HTTP 429 with Retry-After", async () => {
+    const now = Date.now();
+    const actorSess = await seedUser({
+      id: "flood-actor",
+      githubId: 8801,
+      handle: "flooder",
+      tier: "voter_eligible",
+    });
+
+    // Force AI unavailable so every Path B proposal escalates into status = 'moderating'.
+    await db
+      .prepare("UPDATE system_flags SET value_json = 'true' WHERE key = 'ai_moderation_paused'")
+      .run();
+
+    for (let i = 1; i <= STEWARD_ESCALATION_MAX_PER_WINDOW; i += 1) {
+      const res = await handleSwarmsRoute(
+        makeAuthedPost(
+          "/api/v1/swarms",
+          {
+            slug: `flood-idea-${i}`,
+            title: `Flood Idea Number ${i}`,
+            summary: `Community idea proposal number ${i} for testing escalation cooldown.`,
+            mode: "open_build",
+            verification_oracle: "deterministic_sandbox",
+          },
+          actorSess,
+        ),
+        env,
+        "/api/v1/swarms",
+      );
+      expect(res.status).toBe(202);
+      const body = (await res.json()) as { status: string };
+      expect(body.status).toBe("moderating");
+    }
+
+    const cooldown = await checkStewardEscalationCooldown(db, "flood-actor", now);
+    expect(cooldown.allowed).toBe(false);
+    expect(cooldown.count).toBe(STEWARD_ESCALATION_MAX_PER_WINDOW);
+    expect(cooldown.retryAfterSeconds).toBeGreaterThan(0);
+
+    // Direct runLayerBClassifier call short-circuits with rateLimited metadata.
+    const directRes = await runLayerBClassifier(
+      env,
+      { title: "Blocked", summary: "Blocked by per-actor cooldown." },
+      { actorUserId: "flood-actor", nowMs: now },
+    );
+    expect(directRes.rateLimited).toBe(true);
+    expect(directRes.retryAfterSeconds).toBeGreaterThan(0);
+
+    // 4th HTTP POST returns 429 steward_escalation_rate_limited with Retry-After header.
+    const blockedRes = await handleSwarmsRoute(
+      makeAuthedPost(
+        "/api/v1/swarms",
+        {
+          slug: "flood-idea-4",
+          title: "Flood Idea Number 4",
+          summary: "Should be rate limited before inserting a fourth moderating swarm.",
+          mode: "open_build",
+          verification_oracle: "deterministic_sandbox",
+        },
+        actorSess,
+      ),
+      env,
+      "/api/v1/swarms",
+    );
+    expect(blockedRes.status).toBe(429);
+    const retryAfterHeader = blockedRes.headers.get("Retry-After");
+    expect(retryAfterHeader).not.toBeNull();
+    expect(Number.parseInt(retryAfterHeader ?? "0", 10)).toBeGreaterThan(0);
+    const blockedBody = (await blockedRes.json()) as { ok: boolean; error: string };
+    expect(blockedBody.ok).toBe(false);
+    expect(blockedBody.error).toBe("steward_escalation_rate_limited");
+
+    // After cooldown window expires, actor is allowed again.
+    const afterWindow = await checkStewardEscalationCooldown(
+      db,
+      "flood-actor",
+      now + STEWARD_ESCALATION_WINDOW_MS + 1_000,
+    );
+    expect(afterWindow.allowed).toBe(true);
+    expect(afterWindow.count).toBe(0);
+
+    // Retry-After uses the (limit - 1)-th newest row (not MIN(created_at)) when > limit rows exist.
+    const burstNow = now + 10 * 60 * 1000;
+    const burstActor = await seedUser({
+      id: "burst-actor",
+      githubId: 8802,
+      handle: "burstactor",
+      tier: "voter_eligible",
+    });
+    const tsRows = [
+      burstNow - 14 * 60 * 1000, // oldest (4th newest)
+      burstNow - 10 * 60 * 1000, // 3rd newest (limit - 1)
+      burstNow - 5 * 60 * 1000,  // 2nd newest
+      burstNow - 1 * 60 * 1000,  // newest
+    ];
+    for (let i = 0; i < tsRows.length; i += 1) {
+      await db
+        .prepare(
+          `INSERT INTO swarms (id, slug, repo_full_name, title, summary, mode, status, creator_user_id, created_at, updated_at)
+           VALUES (?, ?, NULL, ?, 'Burst moderating swarm', 'open_build', 'moderating', ?, ?, ?)`,
+        )
+        .bind(`burst-${i}`, `burst-idea-${i}`, `Burst Idea ${i}`, "burst-actor", tsRows[i]!, tsRows[i]!)
+        .run();
+    }
+    const burstCooldown = await checkStewardEscalationCooldown(db, "burst-actor", burstNow);
+    expect(burstCooldown.allowed).toBe(false);
+    expect(burstCooldown.count).toBe(4);
+    // 3rd-newest is at burstNow - 10m, so 5m (300s) remain in the 15m window.
+    expect(burstCooldown.retryAfterSeconds).toBe(300);
+
+    // Unapproved 'moderating' swarms return 404 on public detail, status, and vote routes.
+    const modDetail = await handleSwarmsRoute(
+      new Request(`${HUB_ORIGIN}/api/v1/swarms/burst-idea-0`),
+      env,
+      "/api/v1/swarms/burst-idea-0",
+    );
+    expect(modDetail.status).toBe(404);
+    const modStatus = await handleSwarmsRoute(
+      new Request(`${HUB_ORIGIN}/api/v1/swarms/burst-idea-0/status`),
+      env,
+      "/api/v1/swarms/burst-idea-0/status",
+    );
+    expect(modStatus.status).toBe(404);
+    const modVote = await handleSwarmsRoute(
+      makeAuthedPost("/api/v1/swarms/burst-idea-0/votes", {}, burstActor),
+      env,
+      "/api/v1/swarms/burst-idea-0/votes",
+    );
+    expect(modVote.status).toBe(404);
   });
 });

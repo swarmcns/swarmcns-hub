@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import "@cf-wasm/resvg/node";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { scanRepository } from "../scripts/lint-invariants.mjs";
+import { applyAllMigrations } from "./helpers/migrations";
 import {
   buildDefaultOgSvg,
   buildHighlightOgSvg,
@@ -31,43 +31,7 @@ import { bundleWorkerWithWasm } from "./helpers/bundleWorker";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
-const MIGRATION_PATH = path.join(REPO_ROOT, "migrations", "0001_init.sql");
 const PUBLIC_DIR = path.join(REPO_ROOT, "public");
-
-function splitSqlStatements(sql: string): string[] {
-  const statements: string[] = [];
-  let current = "";
-  let inTriggerBody = false;
-
-  for (const rawLine of sql.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith("--") || trimmed.length === 0) {
-      continue;
-    }
-    current += rawLine + "\n";
-
-    if (/^BEGIN\b/i.test(trimmed)) {
-      inTriggerBody = true;
-      continue;
-    }
-    if (inTriggerBody) {
-      if (/^END\s*;/i.test(trimmed)) {
-        inTriggerBody = false;
-        statements.push(current.trim());
-        current = "";
-      }
-      continue;
-    }
-    if (trimmed.endsWith(";")) {
-      statements.push(current.trim());
-      current = "";
-    }
-  }
-  if (current.trim().length > 0) {
-    statements.push(current.trim());
-  }
-  return statements;
-}
 
 describe("S3-02 Highlights OG PNG renderer, README SVG badges & Atom feeds", () => {
   let mf: Miniflare;
@@ -130,11 +94,7 @@ describe("S3-02 Highlights OG PNG renderer, README SVG badges & Atom feeds", () 
 
     db = await mf.getD1Database("DB");
     r2 = await mf.getR2Bucket("ARTIFACTS");
-    const migrationSql = fs.readFileSync(MIGRATION_PATH, "utf8");
-    for (const stmt of splitSqlStatements(migrationSql)) {
-      await db.prepare(stmt).run();
-    }
-    await db.prepare("PRAGMA foreign_keys = ON").run();
+    await applyAllMigrations(db, REPO_ROOT);
 
     await db.batch([
       // Active user with 4-axis Cred and receipt-attested Rig badges.

@@ -7,7 +7,7 @@
  *   1. Local isolated staging simulation (default): boots a zero-mock Miniflare
  *      instance configured identically to `wrangler.jsonc` `env.staging`
  *      (`HUB_ENV=staging`, `HUB_STAGING_GATE_REQUIRED=true`, `HUB_ALLOW_PRIVATE_REPOS=true`,
- *      `HUB_TURNSTILE_TEST_MODE=true`), real D1 (`migrations/0001_init.sql`), real R2,
+ *      `HUB_TURNSTILE_TEST_MODE=true`), real D1 (`migrations/*.sql`), real R2,
  *      real `@cf-wasm/resvg` WASM, and runs:
  *        - Honest Multi-Rig Agents (Season 0 manifests, real CTF replay -> R2 -> GET /api/v1/replays/:id,
  *          real Lean 4 provisional -> graduation, real Notable Result + Broadcast Queue + OG PNG)
@@ -34,8 +34,19 @@ const HUB_ROOT = path.resolve(__dirname, "..");
 const EVAL_ROOT = path.resolve(HUB_ROOT, "..", "hub-evaluator");
 const OPS_ROOT = path.resolve(HUB_ROOT, "..", "hub-ops");
 
-const MIGRATION_SQL = fs.readFileSync(path.join(HUB_ROOT, "migrations", "0001_init.sql"), "utf8");
+const MIGRATIONS_DIR = path.join(HUB_ROOT, "migrations");
 const RESVG_WASM = fs.readFileSync(path.join(HUB_ROOT, "node_modules/@cf-wasm/resvg/dist/lib/resvg.wasm"));
+
+function loadSortedMigrations(dir) {
+  return fs
+    .readdirSync(dir)
+    .filter((name) => name.endsWith(".sql"))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .map((name) => ({
+      name,
+      sql: fs.readFileSync(path.join(dir, name), "utf8"),
+    }));
+}
 
 function splitSql(sql) {
   const out = [];
@@ -45,19 +56,20 @@ function splitSql(sql) {
     const t = line.trim();
     if (!t || t.startsWith("--")) continue;
     cur += line + "\n";
-    if (/^BEGIN\b/i.test(t)) {
+    const scan = t.replace(/'(?:''|[^'])*'/g, "''").replace(/--.*$/, "").trim();
+    if (!inTrig && (/\bBEGIN$/i.test(scan) || /^BEGIN\b/i.test(scan))) {
       inTrig = true;
       continue;
     }
     if (inTrig) {
-      if (/^END\s*;/i.test(t)) {
+      if (/\bEND\s*;$/i.test(scan)) {
         inTrig = false;
         out.push(cur.trim());
         cur = "";
       }
       continue;
     }
-    if (t.endsWith(";")) {
+    if (scan.endsWith(";")) {
       out.push(cur.trim());
       cur = "";
     }
@@ -374,9 +386,12 @@ async function runLocalStagingSimLab() {
 
   try {
     const db = await mf.getD1Database("DB");
-    for (const stmt of splitSql(MIGRATION_SQL)) {
-      await db.prepare(stmt).run();
+    for (const mig of loadSortedMigrations(MIGRATIONS_DIR)) {
+      for (const stmt of splitSql(mig.sql)) {
+        await db.prepare(stmt).run();
+      }
     }
+    await db.prepare("PRAGMA foreign_keys = ON").run();
     const liveUrl = (await mf.ready).toString().replace(/\/+$/, "");
 
     // Seed ONLY the 2 real Season 0 challenge definitions (read from real hub-evaluator manifests, ZERO fake users/submissions!)

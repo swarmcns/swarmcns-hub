@@ -3,7 +3,11 @@
 import { resvgWasmModule } from "@cf-wasm/resvg/workerd";
 import {
   checkDatabaseHealth,
+  DAILY_PURGE_BATCH_LIMIT,
+  DEFAULT_PURGE_BATCH_LIMIT,
+  purgeExpiredOperationalRows,
   recordCronRun,
+  type PurgeExpiredRowsResult,
 } from "./db/client";
 import {
   applySecurityHeaders,
@@ -290,13 +294,20 @@ export default {
     const task = (async () => {
       try {
         await checkDatabaseHealth(env.DB);
+        let purgeSummary: PurgeExpiredRowsResult | null = null;
         if (controller.cron === "*/15 * * * *") {
+          purgeSummary = await purgeExpiredOperationalRows(env.DB, startedAtMs, {
+            batchLimit: DEFAULT_PURGE_BATCH_LIMIT,
+          });
           await runScheduledRepoSync(env);
           await runProvisionalGraduationCron(env);
           await reclaimExpiredBroadcastLeases(env);
           await runHeroHealthGuard(env);
           await checkAndTripBacklogCircuitBreaker(env);
         } else if (controller.cron === "0 3 * * *") {
+          purgeSummary = await purgeExpiredOperationalRows(env.DB, startedAtMs, {
+            batchLimit: DAILY_PURGE_BATCH_LIMIT,
+          });
           await runHorizonWatcherCron(env);
           await compileWeeklyDigestBroadcast(env);
           await runBiweeklyRotationCron(env);
@@ -311,6 +322,7 @@ export default {
           env: env.HUB_ENV,
           cron: controller.cron,
           scheduled_time: controller.scheduledTime,
+          ...(purgeSummary ?? {}),
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : "cron_failed";

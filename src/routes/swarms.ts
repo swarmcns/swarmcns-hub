@@ -21,11 +21,14 @@ import {
 } from "../lib/bounties";
 import {
   applyKillSwitch,
+  checkStewardEscalationCooldown,
   handleAbuseReport,
   persistModerationVerdict,
   runLayerBClassifier,
   scanRepositoryLayerA,
   scanTextForHazards,
+  STEWARD_ESCALATION_MAX_PER_WINDOW,
+  STEWARD_ESCALATION_WINDOW_MS,
   verifyRepoManifest,
 } from "../lib/moderation";
 import type { Env } from "../types";
@@ -45,7 +48,7 @@ const PUBLIC_BROWSE_STATUSES = new Set([
   "resolved_externally",
 ]);
 
-const HIDDEN_STATUSES = new Set(["paused", "quarantined", "removed"]);
+const HIDDEN_STATUSES = new Set(["moderating", "paused", "quarantined", "removed"]);
 
 const VALID_MODES = new Set([
   "duel",
@@ -729,7 +732,26 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
     repoFullName: repoRaw,
   };
   if (readmeSnippet !== undefined) classifierInput.readmeSnippet = readmeSnippet;
-  const layerB = await runLayerBClassifier(env, classifierInput);
+  const layerB = await runLayerBClassifier(env, classifierInput, {
+    actorUserId: user.id,
+    nowMs,
+  });
+  if (layerB.rateLimited === true) {
+    const retryAfter = Math.max(
+      1,
+      layerB.retryAfterSeconds ?? Math.ceil(STEWARD_ESCALATION_WINDOW_MS / 1000),
+    );
+    return jsonWithHeaders(
+      {
+        ok: false,
+        error: "steward_escalation_rate_limited",
+        retry_after_seconds: retryAfter,
+      },
+      429,
+      "no-store",
+      { "Retry-After": String(retryAfter) },
+    );
+  }
   const initialStatus = layerB.verdict === "PASS" ? "proposed" : "moderating";
 
   const swarmId = crypto.randomUUID();
@@ -737,85 +759,185 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
   const bountyCents =
     validatedBounty && validatedBounty.ok ? validatedBounty.bounty.amount_usd_cents : 0;
 
-  const stmts: D1PreparedStatement[] = [
-    env.DB.prepare(
-      `INSERT INTO swarms (
-         id, slug, repo_full_name, github_repo_id, default_branch, title, summary,
-         mode, status, editorial_lane, verification_oracle, evaluator_kind,
-         metric_name, metric_direction, auto_merge_mode, locked_statement_sha256,
-         pinned_workflow_sha, continuous_frontier, provisional_window_days,
-         trust_tier, weight_classes_json, creator_user_id, verified_scan_sha, cns_min_version,
-         has_bounty, bounty_usd_cents, github_stars, github_etag, tags_json,
-         created_at, updated_at, synced_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind(
-      swarmId,
-      slugCandidate,
-      repoRaw,
-      githubRepoId,
-      defaultBranch,
-      title,
-      summary,
-      mode,
-      initialStatus,
-      oracle,
-      evaluatorKind,
-      metricName,
-      metricDirection,
-      autoMergeMode,
-      lockedStatementSha256,
-      pinnedWorkflowSha,
-      continuousFrontier,
-      provisionalWindowDays,
-      JSON.stringify(weightClasses),
-      user.id,
-      isPathA ? verifiedScanSha : null,
-      cnsMinVersion,
-      hasBounty,
-      bountyCents,
-      githubStars,
-      githubEtag,
-      JSON.stringify(tags),
-      nowMs,
-      nowMs,
-      isPathA ? nowMs : null,
-    ),
-  ];
+  const insertSwarmStmt =
+    initialStatus === "moderating"
+      ? env.DB.prepare(
+          `INSERT INTO swarms (
+             id, slug, repo_full_name, github_repo_id, default_branch, title, summary,
+             mode, status, editorial_lane, verification_oracle, evaluator_kind,
+             metric_name, metric_direction, auto_merge_mode, locked_statement_sha256,
+             pinned_workflow_sha, continuous_frontier, provisional_window_days,
+             trust_tier, weight_classes_json, creator_user_id, verified_scan_sha, cns_min_version,
+             has_bounty, bounty_usd_cents, github_stars, github_etag, tags_json,
+             created_at, updated_at, synced_at
+           )
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE (
+             SELECT COUNT(*)
+             FROM swarms
+             WHERE creator_user_id = ?
+               AND status = 'moderating'
+               AND created_at >= ?
+           ) < ?`,
+        ).bind(
+          swarmId,
+          slugCandidate,
+          repoRaw,
+          githubRepoId,
+          defaultBranch,
+          title,
+          summary,
+          mode,
+          initialStatus,
+          oracle,
+          evaluatorKind,
+          metricName,
+          metricDirection,
+          autoMergeMode,
+          lockedStatementSha256,
+          pinnedWorkflowSha,
+          continuousFrontier,
+          provisionalWindowDays,
+          JSON.stringify(weightClasses),
+          user.id,
+          isPathA ? verifiedScanSha : null,
+          cnsMinVersion,
+          hasBounty,
+          bountyCents,
+          githubStars,
+          githubEtag,
+          JSON.stringify(tags),
+          nowMs,
+          nowMs,
+          isPathA ? nowMs : null,
+          user.id,
+          nowMs - STEWARD_ESCALATION_WINDOW_MS,
+          STEWARD_ESCALATION_MAX_PER_WINDOW,
+        )
+      : env.DB.prepare(
+          `INSERT INTO swarms (
+             id, slug, repo_full_name, github_repo_id, default_branch, title, summary,
+             mode, status, editorial_lane, verification_oracle, evaluator_kind,
+             metric_name, metric_direction, auto_merge_mode, locked_statement_sha256,
+             pinned_workflow_sha, continuous_frontier, provisional_window_days,
+             trust_tier, weight_classes_json, creator_user_id, verified_scan_sha, cns_min_version,
+             has_bounty, bounty_usd_cents, github_stars, github_etag, tags_json,
+             created_at, updated_at, synced_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).bind(
+          swarmId,
+          slugCandidate,
+          repoRaw,
+          githubRepoId,
+          defaultBranch,
+          title,
+          summary,
+          mode,
+          initialStatus,
+          oracle,
+          evaluatorKind,
+          metricName,
+          metricDirection,
+          autoMergeMode,
+          lockedStatementSha256,
+          pinnedWorkflowSha,
+          continuousFrontier,
+          provisionalWindowDays,
+          JSON.stringify(weightClasses),
+          user.id,
+          isPathA ? verifiedScanSha : null,
+          cnsMinVersion,
+          hasBounty,
+          bountyCents,
+          githubStars,
+          githubEtag,
+          JSON.stringify(tags),
+          nowMs,
+          nowMs,
+          isPathA ? nowMs : null,
+        );
+
+  const stmts: D1PreparedStatement[] = [insertSwarmStmt];
 
   if (validatedBounty && validatedBounty.ok) {
     const b = validatedBounty.bounty;
     stmts.push(
-      env.DB.prepare(
-        `INSERT INTO bounties (
-           id, swarm_id, sponsor_user_id, sponsor_name, sponsor_verified_org,
-           amount_display, amount_usd_cents, currency, payout_rail, payout_url,
-           terms_url, attribution_status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
-      ).bind(
-        crypto.randomUUID(),
-        swarmId,
-        user.id,
-        b.sponsor_name,
-        b.amount_display,
-        b.amount_usd_cents,
-        b.currency,
-        b.payout_rail,
-        b.payout_url,
-        b.terms_url,
-        nowMs,
-        nowMs,
-      ),
+      initialStatus === "moderating"
+        ? env.DB.prepare(
+            `INSERT INTO bounties (
+               id, swarm_id, sponsor_user_id, sponsor_name, sponsor_verified_org,
+               amount_display, amount_usd_cents, currency, payout_rail, payout_url,
+               terms_url, attribution_status, created_at, updated_at
+             )
+             SELECT ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 'open', ?, ?
+             WHERE EXISTS (SELECT 1 FROM swarms WHERE id = ?)`,
+          ).bind(
+            crypto.randomUUID(),
+            swarmId,
+            user.id,
+            b.sponsor_name,
+            b.amount_display,
+            b.amount_usd_cents,
+            b.currency,
+            b.payout_rail,
+            b.payout_url,
+            b.terms_url,
+            nowMs,
+            nowMs,
+            swarmId,
+          )
+        : env.DB.prepare(
+            `INSERT INTO bounties (
+               id, swarm_id, sponsor_user_id, sponsor_name, sponsor_verified_org,
+               amount_display, amount_usd_cents, currency, payout_rail, payout_url,
+               terms_url, attribution_status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+          ).bind(
+            crypto.randomUUID(),
+            swarmId,
+            user.id,
+            b.sponsor_name,
+            b.amount_display,
+            b.amount_usd_cents,
+            b.currency,
+            b.payout_rail,
+            b.payout_url,
+            b.terms_url,
+            nowMs,
+            nowMs,
+          ),
     );
   }
 
+  let batchResults: D1Result<unknown>[];
   try {
-    await env.DB.batch(stmts);
+    batchResults = await env.DB.batch(stmts);
   } catch (err) {
     const msg = err instanceof Error ? err.message : "";
     if (msg.includes("UNIQUE")) {
       return jsonWithHeaders({ ok: false, error: "slug_already_exists" }, 409);
     }
     return jsonWithHeaders({ ok: false, error: "swarm_create_failed" }, 500);
+  }
+
+  if (initialStatus === "moderating" && (batchResults[0]?.meta?.changes ?? 0) === 0) {
+    const cooldown = await checkStewardEscalationCooldown(env.DB, user.id, nowMs);
+    const retryAfter = Math.max(
+      1,
+      cooldown.retryAfterSeconds > 0
+        ? cooldown.retryAfterSeconds
+        : Math.ceil(STEWARD_ESCALATION_WINDOW_MS / 1000),
+    );
+    return jsonWithHeaders(
+      {
+        ok: false,
+        error: "steward_escalation_rate_limited",
+        retry_after_seconds: retryAfter,
+      },
+      429,
+      "no-store",
+      { "Retry-After": String(retryAfter) },
+    );
   }
 
   await persistModerationVerdict(env.DB, swarmId, layerA, layerB, nowMs);

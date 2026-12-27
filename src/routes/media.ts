@@ -402,7 +402,7 @@ async function handleAtomFeed(
      INNER JOIN swarms w ON w.id = n.swarm_id
      LEFT JOIN submissions s ON s.id = n.submission_id
      LEFT JOIN users u ON u.id = s.user_id
-     WHERE w.status NOT IN ('paused', 'quarantined', 'removed')
+     WHERE w.status NOT IN ('moderating', 'paused', 'quarantined', 'removed')
        AND (n.submission_id IS NULL OR s.status = 'verified')
        AND (u.id IS NULL OR u.account_state != 'suspended')
        AND n.created_at >= ?
@@ -497,7 +497,7 @@ export async function handleGetReplay(
      INNER JOIN swarms sw ON sw.id = sub.swarm_id
      WHERE sub.id = ?
        AND sub.status NOT IN ('refuted', 'disqualified')
-       AND sw.status NOT IN ('paused', 'quarantined', 'removed')
+       AND sw.status NOT IN ('moderating', 'paused', 'quarantined', 'removed')
        AND sub.replay_r2_key IS NOT NULL
      LIMIT 1`,
   )

@@ -19,6 +19,15 @@ const MAX_AI_INPUT_CHARS = 8_000;
 
 export const ABUSE_QUARANTINE_THRESHOLD = 3;
 export const AI_MODERATION_MODEL = "@cf/meta/llama-3.1-8b-instruct";
+export const LAYER_A_CACHE_TTL_MS = 30 * 60 * 1000;
+export const LAYER_A_CACHE_MAX_ENTRIES = 256;
+export const STEWARD_ESCALATION_MAX_PER_WINDOW = 3;
+export const STEWARD_ESCALATION_WINDOW_MS = 15 * 60 * 1000;
+export const MAX_PUBLIC_MODERATION_SUMMARY_CHARS = 200;
+export const MAX_MODERATION_REASON_CHARS = 300;
+
+const HEX40_SHA_RE = /^[0-9a-f]{40}$/i;
+const CONTROL_AND_BIDI_RE = /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069\u061C\u{E0000}-\u{E007F}]/gu;
 
 export const SCAN_DOC_PATHS: readonly string[] = Object.freeze([
   "cns/hub.yaml",
@@ -116,7 +125,28 @@ export type StaticFindingCode =
   | "package_install_hook"
   | "setup_py_exec_trap"
   | "symlink_trap"
-  | "submodule_on_sensitive_path";
+  | "submodule_on_sensitive_path"
+  | "git_tree_truncated";
+
+const KNOWN_STATIC_FINDING_CODES: ReadonlySet<StaticFindingCode> = Object.freeze(
+  new Set<StaticFindingCode>([
+    "bidi_override_char",
+    "unicode_tag_block",
+    "xml_fence_breakout",
+    "prompt_injection_override",
+    "shell_exfiltration",
+    "vscode_folder_open_task",
+    "gitmodules_suspicious_hook",
+    "gitattributes_driver_hook",
+    "devcontainer_lifecycle_trap",
+    "mcp_json_shell_trap",
+    "package_install_hook",
+    "setup_py_exec_trap",
+    "symlink_trap",
+    "submodule_on_sensitive_path",
+    "git_tree_truncated",
+  ]),
+);
 
 export interface StaticFinding {
   code: StaticFindingCode;
@@ -139,6 +169,188 @@ export interface LayerBResult {
   rationale: string;
   editChecklist: string[];
   aiUnavailable: boolean;
+  rateLimited?: boolean;
+  retryAfterSeconds?: number;
+}
+
+export interface StewardEscalationCooldownResult {
+  allowed: boolean;
+  count: number;
+  limit: number;
+  retryAfterSeconds: number;
+}
+
+interface CachedLayerAScan {
+  cachedAtMs: number;
+  result: LayerAScanResult;
+}
+
+const layerAScanCache = new Map<string, CachedLayerAScan>();
+const layerAEdgeCacheKeys = new Set<string>();
+
+function getEdgeCache(): Cache | null {
+  if (typeof caches === "undefined") {
+    return null;
+  }
+  const cacheStorage = caches as unknown as { default?: Cache };
+  const edgeCache = cacheStorage.default;
+  if (!edgeCache || typeof edgeCache.match !== "function" || typeof edgeCache.put !== "function") {
+    return null;
+  }
+  return edgeCache;
+}
+
+function cloneLayerAScanResult(result: LayerAScanResult): LayerAScanResult {
+  return {
+    passed: result.passed,
+    scannedSha: result.scannedSha,
+    trapSurfacePathsPresent: [...result.trapSurfacePathsPresent],
+    findings: result.findings.map((f) => ({ ...f })),
+    summary: result.summary,
+  };
+}
+
+function buildLayerACacheKey(
+  hubEnv: string,
+  owner: string,
+  repo: string,
+  headSha: string,
+): string {
+  return `${hubEnv.toLowerCase()}:${owner.toLowerCase()}/${repo.toLowerCase()}@${headSha.toLowerCase()}`;
+}
+
+function buildLayerAEdgeCacheRequest(
+  hubEnv: string,
+  owner: string,
+  repo: string,
+  headSha: string,
+): Request {
+  const url = `https://hub-internal.swarmcns.ai/__cache/layer-a/${encodeURIComponent(hubEnv.toLowerCase())}/${encodeURIComponent(owner.toLowerCase())}/${encodeURIComponent(repo.toLowerCase())}/${headSha.toLowerCase()}`;
+  return new Request(url, { method: "GET" });
+}
+
+function readLayerACacheL1(key: string, nowMs: number): LayerAScanResult | null {
+  const entry = layerAScanCache.get(key);
+  if (!entry) {
+    return null;
+  }
+  if (nowMs - entry.cachedAtMs >= LAYER_A_CACHE_TTL_MS) {
+    layerAScanCache.delete(key);
+    return null;
+  }
+  // Move to end for bounded LRU eviction.
+  layerAScanCache.delete(key);
+  layerAScanCache.set(key, entry);
+  return cloneLayerAScanResult(entry.result);
+}
+
+function writeLayerACacheL1(key: string, result: LayerAScanResult, nowMs: number): void {
+  if (layerAScanCache.has(key)) {
+    layerAScanCache.delete(key);
+  }
+  while (layerAScanCache.size >= LAYER_A_CACHE_MAX_ENTRIES) {
+    const oldestKey = layerAScanCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    layerAScanCache.delete(oldestKey);
+  }
+  layerAScanCache.set(key, { cachedAtMs: nowMs, result: cloneLayerAScanResult(result) });
+}
+
+async function readLayerACacheEdge(
+  hubEnv: string,
+  owner: string,
+  repo: string,
+  headSha: string,
+  nowMs: number,
+): Promise<LayerAScanResult | null> {
+  const edgeCache = getEdgeCache();
+  if (!edgeCache) {
+    return null;
+  }
+  try {
+    const res = await edgeCache.match(buildLayerAEdgeCacheRequest(hubEnv, owner, repo, headSha));
+    if (!res || !res.ok) {
+      return null;
+    }
+    const payload = (await res.json()) as {
+      cachedAtMs?: unknown;
+      result?: unknown;
+    };
+    if (
+      typeof payload.cachedAtMs !== "number" ||
+      !Number.isFinite(payload.cachedAtMs) ||
+      nowMs - payload.cachedAtMs >= LAYER_A_CACHE_TTL_MS
+    ) {
+      return null;
+    }
+    const r = payload.result as Partial<LayerAScanResult> | null;
+    if (
+      !r ||
+      typeof r !== "object" ||
+      typeof r.passed !== "boolean" ||
+      typeof r.scannedSha !== "string" ||
+      !Array.isArray(r.trapSurfacePathsPresent) ||
+      !Array.isArray(r.findings) ||
+      typeof r.summary !== "string"
+    ) {
+      return null;
+    }
+    return cloneLayerAScanResult(r as LayerAScanResult);
+  } catch {
+    return null;
+  }
+}
+
+async function writeLayerACacheEdge(
+  hubEnv: string,
+  owner: string,
+  repo: string,
+  headSha: string,
+  result: LayerAScanResult,
+  nowMs: number,
+): Promise<void> {
+  const edgeCache = getEdgeCache();
+  if (!edgeCache) {
+    return;
+  }
+  const req = buildLayerAEdgeCacheRequest(hubEnv, owner, repo, headSha);
+  const ttlSeconds = Math.max(1, Math.floor(LAYER_A_CACHE_TTL_MS / 1000));
+  const res = new Response(JSON.stringify({ cachedAtMs: nowMs, result }), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": `public, max-age=${ttlSeconds}`,
+    },
+  });
+  try {
+    await edgeCache.put(req, res);
+    layerAEdgeCacheKeys.add(req.url);
+  } catch {
+    // Ignore edge cache write failures.
+  }
+}
+
+export function clearLayerAScanCache(): void {
+  layerAScanCache.clear();
+  const edgeCache = getEdgeCache();
+  if (edgeCache && typeof edgeCache.delete === "function") {
+    for (const url of layerAEdgeCacheKeys) {
+      try {
+        void Promise.resolve(edgeCache.delete(new Request(url, { method: "GET" }))).catch(() => {});
+      } catch {
+        // Ignore cache delete errors in unit/mock environments.
+      }
+    }
+  }
+  layerAEdgeCacheKeys.clear();
+}
+
+function sanitizeControlAndBidiChars(raw: string, maxLen: number): string {
+  return raw
+    .replace(CONTROL_AND_BIDI_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
 }
 
 export interface RepoManifestCheckResult {
@@ -815,10 +1027,20 @@ export function runLayerAScan(params: {
   headSha: string;
   files: ReadonlyMap<string, string> | Record<string, string>;
   treeEntries: readonly GitTreeEntry[];
+  treeTruncated?: boolean;
 }): LayerAScanResult {
   const findings: StaticFinding[] = [];
   const trapSet = new Set<string>();
   const trapPathLookup = new Set(TRAP_SURFACE_PATHS.map((p) => p.toLowerCase()));
+
+  if (params.treeTruncated === true) {
+    findings.push({
+      code: "git_tree_truncated",
+      severity: "block",
+      path: "/",
+      message: "Git repository tree response was truncated; failing closed because trap surfaces cannot be verified completely",
+    });
+  }
 
   findings.push(...scanGitTreeForTraps(params.treeEntries));
 
@@ -862,9 +1084,10 @@ export async function scanRepositoryLayerA(
   repo: string,
   defaultBranch: string,
   env: Pick<Env, "HUB_ENV">,
-  options?: { githubToken?: string; headSha?: string },
+  options?: { githubToken?: string; headSha?: string; nowMs?: number },
 ): Promise<LayerAScanResult> {
   assertValidOwnerRepo(owner, repo);
+  const nowMs = options?.nowMs ?? Date.now();
   const headers = buildGitHubHeaders(options?.githubToken);
 
   let headSha = options?.headSha ?? "";
@@ -885,6 +1108,22 @@ export async function scanRepositoryLayerA(
     }
   }
 
+  const normalizedSha = headSha.trim().toLowerCase();
+  const canCache = HEX40_SHA_RE.test(normalizedSha);
+  const cacheKey = canCache ? buildLayerACacheKey(env.HUB_ENV, owner, repo, normalizedSha) : null;
+
+  if (cacheKey) {
+    const l1Hit = readLayerACacheL1(cacheKey, nowMs);
+    if (l1Hit) {
+      return l1Hit;
+    }
+    const edgeHit = await readLayerACacheEdge(env.HUB_ENV, owner, repo, normalizedSha, nowMs);
+    if (edgeHit) {
+      writeLayerACacheL1(cacheKey, edgeHit, nowMs);
+      return edgeHit;
+    }
+  }
+
   const treeRes = await hubFetch(
     `${GITHUB_API_BASE}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(headSha)}?recursive=1`,
     { method: "GET", headers },
@@ -895,6 +1134,7 @@ export async function scanRepositoryLayerA(
     throw new Error(`github_tree_http_${treeRes.status}`);
   }
   const treeData = await readResponseJsonBounded<GitHubTreeResponse>(treeRes, MAX_TREE_BYTES);
+  const treeTruncated = treeData.truncated === true;
   const treeEntries: GitTreeEntry[] = [];
   const presentLower = new Map<string, string>();
   for (const item of treeData.tree ?? []) {
@@ -910,36 +1150,43 @@ export async function scanRepositoryLayerA(
   }
 
   const files = new Map<string, string>();
-  const candidates = [...SCAN_DOC_PATHS, ...TRAP_SURFACE_PATHS];
-  for (const candidate of candidates) {
-    const actualPath = presentLower.get(candidate.toLowerCase());
-    if (!actualPath) continue;
-    const matchingEntry = treeEntries.find((e) => e.path === actualPath);
-    if (matchingEntry?.mode === "120000" || matchingEntry?.mode === "160000") {
-      // Symlinks and submodules are already flagged by scanGitTreeForTraps; do not follow.
-      continue;
-    }
-    const encodedPath = actualPath
-      .split("/")
-      .map((seg) => encodeURIComponent(seg))
-      .join("/");
-    const fileRes = await hubFetch(
-      `${GITHUB_API_BASE}/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(headSha)}`,
-      { method: "GET", headers },
-      env,
-      { maxBytes: MAX_DOC_BYTES },
-    );
-    if (!fileRes.ok) continue;
-    const fileData = await readResponseJsonBounded<GitHubContentResponse>(fileRes, MAX_DOC_BYTES);
-    if (fileData.type !== "file") continue;
-    try {
-      files.set(actualPath, decodeGitHubContentBase64(fileData));
-    } catch {
-      // Non-UTF-8 or unexpected encoding on a doc/trap file is skipped after tree checks.
+  if (!treeTruncated) {
+    const candidates = [...SCAN_DOC_PATHS, ...TRAP_SURFACE_PATHS];
+    for (const candidate of candidates) {
+      const actualPath = presentLower.get(candidate.toLowerCase());
+      if (!actualPath) continue;
+      const matchingEntry = treeEntries.find((e) => e.path === actualPath);
+      if (matchingEntry?.mode === "120000" || matchingEntry?.mode === "160000") {
+        // Symlinks and submodules are already flagged by scanGitTreeForTraps; do not follow.
+        continue;
+      }
+      const encodedPath = actualPath
+        .split("/")
+        .map((seg) => encodeURIComponent(seg))
+        .join("/");
+      const fileRes = await hubFetch(
+        `${GITHUB_API_BASE}/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(headSha)}`,
+        { method: "GET", headers },
+        env,
+        { maxBytes: MAX_DOC_BYTES },
+      );
+      if (!fileRes.ok) continue;
+      const fileData = await readResponseJsonBounded<GitHubContentResponse>(fileRes, MAX_DOC_BYTES);
+      if (fileData.type !== "file") continue;
+      try {
+        files.set(actualPath, decodeGitHubContentBase64(fileData));
+      } catch {
+        // Non-UTF-8 or unexpected encoding on a doc/trap file is skipped after tree checks.
+      }
     }
   }
 
-  return runLayerAScan({ headSha, files, treeEntries });
+  const result = runLayerAScan({ headSha, files, treeEntries, treeTruncated });
+  if (cacheKey) {
+    writeLayerACacheL1(cacheKey, result, nowMs);
+    await writeLayerACacheEdge(env.HUB_ENV, owner, repo, normalizedSha, result, nowMs);
+  }
+  return cloneLayerAScanResult(result);
 }
 
 /**
@@ -1035,6 +1282,65 @@ function validateLayerBJson(obj: Record<string, unknown>): LayerBResult | null {
 }
 
 /**
+ * Enforce a per-actor cooldown on steward-escalated (`status = 'moderating'`) swarms
+ * so repeated AI failures or policy flags cannot flood the steward review queue.
+ */
+export async function checkStewardEscalationCooldown(
+  db: D1Database,
+  actorUserId: string,
+  nowMs: number = Date.now(),
+): Promise<StewardEscalationCooldownResult> {
+  const windowStartMs = nowMs - STEWARD_ESCALATION_WINDOW_MS;
+  const countRow = await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM swarms
+       WHERE creator_user_id = ?
+         AND status = 'moderating'
+         AND created_at >= ?`,
+    )
+    .bind(actorUserId, windowStartMs)
+    .first<{ cnt: number }>();
+
+  const count = Number(countRow?.cnt ?? 0);
+  if (count < STEWARD_ESCALATION_MAX_PER_WINDOW) {
+    return {
+      allowed: true,
+      count,
+      limit: STEWARD_ESCALATION_MAX_PER_WINDOW,
+      retryAfterSeconds: 0,
+    };
+  }
+
+  // Compute cooldown expiry from the (limit - 1)-th newest moderating row so bursts
+  // > limit do not under-estimate Retry-After using MIN(created_at).
+  const cutoffRow = await db
+    .prepare(
+      `SELECT created_at
+       FROM swarms
+       WHERE creator_user_id = ?
+         AND status = 'moderating'
+         AND created_at >= ?
+       ORDER BY created_at DESC
+       LIMIT 1 OFFSET ?`,
+    )
+    .bind(actorUserId, windowStartMs, STEWARD_ESCALATION_MAX_PER_WINDOW - 1)
+    .first<{ created_at: number }>();
+
+  const cutoffCreatedAt =
+    typeof cutoffRow?.created_at === "number" && Number.isFinite(cutoffRow.created_at)
+      ? cutoffRow.created_at
+      : windowStartMs;
+  const remainingMs = Math.max(1000, cutoffCreatedAt + STEWARD_ESCALATION_WINDOW_MS - nowMs);
+  return {
+    allowed: false,
+    count,
+    limit: STEWARD_ESCALATION_MAX_PER_WINDOW,
+    retryAfterSeconds: Math.ceil(remainingMs / 1000),
+  };
+}
+
+/**
  * Layer B zero-tool typed Workers AI policy classifier.
  * Fails safe to `ESCALATED_TO_STEWARD` if `ai_moderation_paused` is set, `env.AI` is
  * unavailable, or the model returns malformed output.
@@ -1047,7 +1353,40 @@ export async function runLayerBClassifier(
     readmeSnippet?: string;
     repoFullName?: string | null;
   },
+  options?: {
+    actorUserId?: string;
+    nowMs?: number;
+  },
 ): Promise<LayerBResult> {
+  if (options?.actorUserId && options.actorUserId.trim().length > 0) {
+    try {
+      const cooldown = await checkStewardEscalationCooldown(
+        env.DB,
+        options.actorUserId,
+        options.nowMs ?? Date.now(),
+      );
+      if (!cooldown.allowed) {
+        return {
+          verdict: "ESCALATED_TO_STEWARD",
+          classesFlagged: [],
+          rationale: "Per-actor steward escalation cooldown active; retry after cooldown window.",
+          editChecklist: [],
+          aiUnavailable: true,
+          rateLimited: true,
+          retryAfterSeconds: cooldown.retryAfterSeconds,
+        };
+      }
+    } catch {
+      return {
+        verdict: "ESCALATED_TO_STEWARD",
+        classesFlagged: [],
+        rationale: "Unable to verify steward escalation cooldown; escalated for steward review.",
+        editChecklist: [],
+        aiUnavailable: true,
+      };
+    }
+  }
+
   try {
     const flags = await loadSystemFlags(env.DB);
     if (flags.ai_moderation_paused) {
@@ -1167,6 +1506,55 @@ export async function applyKillSwitch(
   ]);
 }
 
+/**
+ * Build a safe, deterministic `public_summary` string for `visibility = 'public'`
+ * moderation log entries. NEVER copies raw LLM `layerB.rationale` or untrusted text.
+ */
+export function sanitizePublicModerationSummary(
+  layerA: LayerAScanResult,
+  layerB: LayerBResult,
+): string {
+  if (!layerA.passed) {
+    const blockingFindings = layerA.findings.filter((f) => f.severity === "block");
+    const safeCodes: StaticFindingCode[] = [];
+    for (const f of blockingFindings) {
+      if (KNOWN_STATIC_FINDING_CODES.has(f.code) && !safeCodes.includes(f.code)) {
+        safeCodes.push(f.code);
+      }
+    }
+    const rawTemplate =
+      safeCodes.length > 0
+        ? `Layer A BLOCK (${blockingFindings.length} finding(s): ${safeCodes.join(", ")})`
+        : `Layer A BLOCK (${blockingFindings.length} finding(s))`;
+    return sanitizeControlAndBidiChars(rawTemplate, MAX_PUBLIC_MODERATION_SUMMARY_CHARS);
+  }
+
+  const safeClasses: HardDenyClass[] = [];
+  for (const cls of layerB.classesFlagged) {
+    if (HARD_DENY_CLASSES.has(cls) && !safeClasses.includes(cls)) {
+      safeClasses.push(cls);
+    }
+  }
+
+  let template: string;
+  if (layerB.verdict === "PASS") {
+    template = "PASS: Automated static and policy checks passed.";
+  } else if (layerB.verdict === "NEEDS_EDIT") {
+    template =
+      safeClasses.length > 0
+        ? `NEEDS_EDIT: Flagged policy class(es): ${safeClasses.join(", ")}.`
+        : "NEEDS_EDIT: Listing requires edits to meet Hub policy.";
+  } else if (layerB.aiUnavailable) {
+    template = "ESCALATED_TO_STEWARD: Automated classifier unavailable; queued for steward review.";
+  } else if (safeClasses.length > 0) {
+    template = `ESCALATED_TO_STEWARD: Queued for steward review (${safeClasses.join(", ")}).`;
+  } else {
+    template = "ESCALATED_TO_STEWARD: Queued for steward review.";
+  }
+
+  return sanitizeControlAndBidiChars(template, MAX_PUBLIC_MODERATION_SUMMARY_CHARS);
+}
+
 export async function persistModerationVerdict(
   db: D1Database,
   swarmId: string,
@@ -1180,9 +1568,8 @@ export async function persistModerationVerdict(
       : layerB.verdict === "PASS"
         ? "approve"
         : "ai_flag";
-  const publicSummary = !layerA.passed
-    ? layerA.summary.slice(0, 300)
-    : `${layerB.verdict}: ${layerB.rationale}`.slice(0, 300);
+  const publicSummary = sanitizePublicModerationSummary(layerA, layerB);
+  const sanitizedReason = sanitizeControlAndBidiChars(layerB.rationale, MAX_MODERATION_REASON_CHARS);
 
   await db
     .prepare(
@@ -1196,7 +1583,7 @@ export async function persistModerationVerdict(
       swarmId,
       action,
       publicSummary,
-      layerB.rationale.slice(0, 500),
+      sanitizedReason,
       nowMs,
     )
     .run();
@@ -1212,8 +1599,9 @@ export interface AbuseReportResult {
 
 /**
  * Record a community abuse report (`visibility = 'admin_only'` per PRIV-06).
- * When >= 3 distinct `voter_eligible`+ active users report the same swarm,
- * atomically auto-quarantine it (`status = 'quarantined'`).
+ * Uses `INSERT OR IGNORE` backed by `idx_modlog_abuse_report_unique` and a single
+ * atomic `db.batch` so concurrent duplicate reports or threshold crossings never
+ * double-count or emit duplicate `'quarantine'` log rows.
  */
 export async function handleAbuseReport(
   db: D1Database,
@@ -1243,81 +1631,82 @@ export async function handleAbuseReport(
     return { ok: false, status: 400, error: "reason_required" };
   }
 
-  const existing = await db
-    .prepare(
-      `SELECT id FROM moderation_log
-       WHERE target_type = 'swarm' AND target_id = ? AND action = 'abuse_report' AND actor_user_id = ?
-       LIMIT 1`,
-    )
-    .bind(swarmId, reporter.id)
-    .first<{ id: string }>();
+  const candidateReportId = crypto.randomUUID();
+  const quarantineLogId = crypto.randomUUID();
+  const quarantineReason = `auto_quarantine_threshold_reached (threshold>=${ABUSE_QUARANTINE_THRESHOLD} distinct eligible reports)`;
 
-  let reportId = existing?.id ?? "";
-  let duplicate = false;
-
-  if (existing) {
-    duplicate = true;
-  } else {
-    reportId = crypto.randomUUID();
-    await db
+  const batchResults = await db.batch([
+    // [0] Duplicate-safe abuse report insert (backed by idx_modlog_abuse_report_unique).
+    db
       .prepare(
-        `INSERT INTO moderation_log (
+        `INSERT OR IGNORE INTO moderation_log (
            id, target_type, target_id, action, visibility, public_summary,
            actor_type, actor_user_id, reason, evidence_r2_key, created_at
          ) VALUES (?, 'swarm', ?, 'abuse_report', 'admin_only', NULL, 'user', ?, ?, NULL, ?)`,
       )
-      .bind(reportId, swarmId, reporter.id, sanitizedReason, nowMs)
-      .run();
-  }
+      .bind(candidateReportId, swarmId, reporter.id, sanitizedReason, nowMs),
+    // [1] Conditional auto-quarantine UPDATE when distinct eligible reports reach threshold.
+    db
+      .prepare(
+        `UPDATE swarms
+         SET status = 'quarantined', updated_at = ?
+         WHERE id = ?
+           AND status NOT IN ('quarantined', 'removed')
+           AND (
+             SELECT COUNT(DISTINCT m.actor_user_id)
+             FROM moderation_log m
+             INNER JOIN users u ON u.id = m.actor_user_id
+             WHERE m.target_type = 'swarm'
+               AND m.target_id = ?
+               AND m.action = 'abuse_report'
+               AND u.account_state = 'active'
+               AND u.eligibility_tier IN ('voter_eligible', 'ranked_eligible')
+           ) >= ?`,
+      )
+      .bind(nowMs, swarmId, swarmId, ABUSE_QUARANTINE_THRESHOLD),
+    // [2] Single 'quarantine' log entry inserted ONLY when statement [1] changed 1 row.
+    db
+      .prepare(
+        `INSERT INTO moderation_log (
+           id, target_type, target_id, action, visibility, public_summary,
+           actor_type, actor_user_id, reason, evidence_r2_key, created_at
+         )
+         SELECT ?, 'swarm', ?, 'quarantine', 'admin_only', NULL, 'system', NULL, ?, NULL, ?
+         WHERE changes() = 1`,
+      )
+      .bind(quarantineLogId, swarmId, quarantineReason, nowMs),
+    // [3] Authoritative report ID, distinct eligible count, and resulting swarm status.
+    db
+      .prepare(
+        `SELECT
+           (SELECT id FROM moderation_log
+            WHERE target_type = 'swarm' AND target_id = ? AND action = 'abuse_report' AND actor_user_id = ?
+            LIMIT 1) AS report_id,
+           (SELECT COUNT(DISTINCT m.actor_user_id)
+            FROM moderation_log m
+            INNER JOIN users u ON u.id = m.actor_user_id
+            WHERE m.target_type = 'swarm'
+              AND m.target_id = ?
+              AND m.action = 'abuse_report'
+              AND u.account_state = 'active'
+              AND u.eligibility_tier IN ('voter_eligible', 'ranked_eligible')) AS distinct_cnt,
+           (SELECT status FROM swarms WHERE id = ?) AS current_status`,
+      )
+      .bind(swarmId, reporter.id, swarmId, swarmId),
+  ]);
 
-  const countRow = await db
-    .prepare(
-      `SELECT COUNT(DISTINCT m.actor_user_id) AS cnt
-       FROM moderation_log m
-       INNER JOIN users u ON u.id = m.actor_user_id
-       WHERE m.target_type = 'swarm'
-         AND m.target_id = ?
-         AND m.action = 'abuse_report'
-         AND u.account_state = 'active'
-         AND u.eligibility_tier IN ('voter_eligible', 'ranked_eligible')`,
-    )
-    .bind(swarmId)
-    .first<{ cnt: number }>();
+  const insertChanges = batchResults[0]?.meta?.changes ?? 0;
+  const duplicate = insertChanges === 0;
+  const updateChanges = batchResults[1]?.meta?.changes ?? 0;
+  const snapshot = (batchResults[3]?.results?.[0] ?? null) as {
+    report_id?: string | null;
+    distinct_cnt?: number;
+    current_status?: string | null;
+  } | null;
 
-  const distinctEligible = countRow?.cnt ?? 0;
-  let quarantined = swarm.status === "quarantined";
-
-  if (
-    distinctEligible >= ABUSE_QUARANTINE_THRESHOLD &&
-    swarm.status !== "quarantined" &&
-    swarm.status !== "removed"
-  ) {
-    const quarantineLogId = crypto.randomUUID();
-    const results = await db.batch([
-      db
-        .prepare(
-          `UPDATE swarms
-           SET status = 'quarantined', updated_at = ?
-           WHERE id = ? AND status NOT IN ('quarantined', 'removed')`,
-        )
-        .bind(nowMs, swarmId),
-      db
-        .prepare(
-          `INSERT INTO moderation_log (
-             id, target_type, target_id, action, visibility, public_summary,
-             actor_type, actor_user_id, reason, evidence_r2_key, created_at
-           ) VALUES (?, 'swarm', ?, 'quarantine', 'admin_only', NULL, 'system', NULL, ?, NULL, ?)`,
-        )
-        .bind(
-          quarantineLogId,
-          swarmId,
-          `auto_quarantine_threshold_reached (${distinctEligible} distinct eligible reports)`,
-          nowMs,
-        ),
-    ]);
-    const updateChanges = results[0]?.meta?.changes ?? 0;
-    quarantined = updateChanges > 0 || swarm.status === "quarantined";
-  }
+  const reportId = snapshot?.report_id ?? candidateReportId;
+  const distinctEligible = Number(snapshot?.distinct_cnt ?? 0);
+  const quarantined = updateChanges > 0 || snapshot?.current_status === "quarantined";
 
   return {
     ok: true,

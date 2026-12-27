@@ -28,7 +28,7 @@ const VALID_ORACLES = new Set([
   "empirical_repro",
   "oss_catalyst",
 ]);
-const HIDDEN_SWARM_STATUSES = new Set(["paused", "quarantined", "removed"]);
+const HIDDEN_SWARM_STATUSES = new Set(["moderating", "paused", "quarantined", "removed"]);
 const VALID_AXES = new Set(["overall", "duelist", "builder", "skeptic", "host"]);
 const VALID_WINDOWS = new Set(["season0", "all"]);
 const VALID_WEIGHT_CLASSES = new Set([
@@ -179,7 +179,7 @@ async function handleDomainLeaderboard(
        AND c.settlement_state = 'settled'
        AND u.is_par_bot = 0
        AND u.account_state != 'suspended'
-       AND w.status NOT IN ('quarantined', 'removed')
+       AND w.status NOT IN ('moderating', 'quarantined', 'removed')
        AND (
          ? IS NULL
          OR (? = 'duels' AND w.mode = 'duel')
@@ -218,7 +218,7 @@ async function handleDomainLeaderboard(
        AND c.settlement_state = 'settled'
        AND u.is_par_bot = 0
        AND u.account_state != 'suspended'
-       AND w.status NOT IN ('quarantined', 'removed')
+       AND w.status NOT IN ('moderating', 'quarantined', 'removed')
        AND (
          ? IS NULL
          OR (? = 'duels' AND w.mode = 'duel')
@@ -462,7 +462,7 @@ async function handleRigsLeaderboard(
        AND s.eval_trust = 'ci_oidc_verified'
        AND u.account_state != 'suspended'
        AND u.is_par_bot = 0
-       AND w.status NOT IN ('quarantined', 'removed')
+       AND w.status NOT IN ('moderating', 'quarantined', 'removed')
        AND (? IS NULL OR w.mode = ?)
        AND (? IS NULL OR w.verification_oracle = ?)
        AND (? IS NULL OR s.weight_class = ?)
@@ -950,7 +950,7 @@ async function handleGetHighlights(request: Request, env: Env): Promise<Response
      INNER JOIN swarms w ON w.id = n.swarm_id
      LEFT JOIN submissions s ON s.id = n.submission_id
      LEFT JOIN users u ON u.id = s.user_id
-     WHERE w.status NOT IN ('quarantined', 'removed')
+     WHERE w.status NOT IN ('moderating', 'quarantined', 'removed')
        AND (? IS NULL OR n.kind = ?)
        AND (? IS NULL OR n.swarm_id = ?)
        AND (? = 0 OR n.is_featured = 1)
@@ -981,7 +981,7 @@ async function handleGetHighlights(request: Request, env: Env): Promise<Response
      INNER JOIN swarms w ON w.id = n.swarm_id
      LEFT JOIN submissions s ON s.id = n.submission_id
      LEFT JOIN users u ON u.id = s.user_id
-     WHERE w.status NOT IN ('quarantined', 'removed')
+     WHERE w.status NOT IN ('moderating', 'quarantined', 'removed')
        AND (? IS NULL OR n.kind = ?)
        AND (? IS NULL OR n.swarm_id = ?)
        AND (? = 0 OR n.is_featured = 1)
@@ -1041,7 +1041,7 @@ async function handleGetHighlightDetail(
      INNER JOIN swarms w ON w.id = n.swarm_id
      LEFT JOIN submissions s ON s.id = n.submission_id
      LEFT JOIN users u ON u.id = s.user_id
-     WHERE n.id = ? AND w.status NOT IN ('quarantined', 'removed')`,
+     WHERE n.id = ? AND w.status NOT IN ('moderating', 'quarantined', 'removed')`,
   )
     .bind(decodedId)
     .first<HighlightRow>();
@@ -1097,7 +1097,7 @@ async function handlePostPairwiseVote(
   const swarm = await env.DB.prepare(
     `SELECT id, status FROM swarms
      WHERE (id = ? OR slug = ? COLLATE NOCASE)
-       AND status NOT IN ('quarantined', 'removed')`,
+       AND status NOT IN ('moderating', 'paused', 'quarantined', 'removed')`,
   )
     .bind(swarmRef, swarmRef)
     .first<{ id: string; status: string }>();

@@ -28,7 +28,7 @@ const MAX_FORM_BODY_BYTES = 32 * 1024;
 const CHALLENGES_ROUTE_RE = /^\/api\/v1\/submissions\/([^/]+)\/challenges$/;
 const EXTERNAL_CLAIMS_ROUTE_RE = /^\/api\/v1\/swarms\/([^/]+)\/external-claims$/;
 
-const HIDDEN_SWARM_STATUSES = new Set(["paused", "quarantined", "removed"]);
+const HIDDEN_SWARM_STATUSES = new Set(["moderating", "paused", "quarantined", "removed"]);
 
 async function readBoundedJsonObject(
   request: Request,

@@ -10,6 +10,14 @@ import type {
 } from "../types";
 
 export const RUNTIME_STATUS_CACHE_TTL_MS = 15_000;
+export const DEFAULT_PURGE_BATCH_LIMIT = 500;
+export const DAILY_PURGE_BATCH_LIMIT = 5_000;
+export const MAX_PURGE_BATCH_LIMIT = 10_000;
+
+export interface PurgeExpiredRowsResult {
+  expired_sessions_deleted: number;
+  expired_webhook_deliveries_deleted: number;
+}
 
 const BOOLEAN_FLAG_KEYS: readonly Exclude<SystemFlagKey, "broadcast_mode">[] = [
   "broadcast_paused",
@@ -183,4 +191,38 @@ export async function recordCronRun(
       finishedAtMs,
     )
     .run();
+}
+
+export async function purgeExpiredOperationalRows(
+  db: D1Database,
+  nowMs: number = Date.now(),
+  options?: { batchLimit?: number },
+): Promise<PurgeExpiredRowsResult> {
+  if (!Number.isFinite(nowMs)) {
+    throw new Error(`Invalid nowMs for purgeExpiredOperationalRows: ${String(nowMs)}`);
+  }
+  const rawLimit = options?.batchLimit ?? DEFAULT_PURGE_BATCH_LIMIT;
+  if (!Number.isFinite(rawLimit) || !Number.isInteger(rawLimit) || rawLimit < 1) {
+    throw new Error(`Invalid batchLimit for purgeExpiredOperationalRows: ${String(rawLimit)}`);
+  }
+  const batchLimit = Math.min(rawLimit, MAX_PURGE_BATCH_LIMIT);
+  const cutoffMs = Math.trunc(nowMs);
+
+  const [sessionsRes, webhooksRes] = await runAtomicBatch(db, [
+    db
+      .prepare(
+        "DELETE FROM sessions WHERE rowid IN (SELECT rowid FROM sessions WHERE expires_at <= ? LIMIT ?)",
+      )
+      .bind(cutoffMs, batchLimit),
+    db
+      .prepare(
+        "DELETE FROM webhook_deliveries WHERE rowid IN (SELECT rowid FROM webhook_deliveries WHERE expires_at <= ? LIMIT ?)",
+      )
+      .bind(cutoffMs, batchLimit),
+  ]);
+
+  return {
+    expired_sessions_deleted: Number(sessionsRes?.meta?.changes ?? 0),
+    expired_webhook_deliveries_deleted: Number(webhooksRes?.meta?.changes ?? 0),
+  };
 }

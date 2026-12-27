@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { loadAllMigrationSql, splitSqlStatements } from "./helpers/migrations";
 import { clearRuntimeStatusCache } from "../src/db/client";
 import { SESSION_COOKIE_NAME, createSession } from "../src/lib/auth";
 import { handleAdminRoute } from "../src/routes/admin";
@@ -15,43 +15,12 @@ import type { Env, HubQueueMessage } from "../src/types";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
-const MIGRATION_PATH = path.join(REPO_ROOT, "migrations", "0001_init.sql");
 
 const HUB_ORIGIN = "http://127.0.0.1:8787";
 const SIGNING_KEY = "test-s309-signing-key-32-bytes-minimum!!";
 const OWNER_GITHUB_ID = 9001;
 const REGULAR_GITHUB_ID = 9002;
 const SPOOF_ADMIN_GITHUB_ID = 9003;
-
-function splitSqlStatements(sql: string): string[] {
-  const statements: string[] = [];
-  let current = "";
-  let inTriggerBody = false;
-
-  for (const rawLine of sql.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith("--") || trimmed.length === 0) continue;
-    current += rawLine + "\n";
-    if (/^BEGIN\b/i.test(trimmed)) {
-      inTriggerBody = true;
-      continue;
-    }
-    if (inTriggerBody) {
-      if (/^END\s*;/i.test(trimmed)) {
-        inTriggerBody = false;
-        statements.push(current.trim());
-        current = "";
-      }
-      continue;
-    }
-    if (trimmed.endsWith(";")) {
-      statements.push(current.trim());
-      current = "";
-    }
-  }
-  if (current.trim().length > 0) statements.push(current.trim());
-  return statements;
-}
 
 function makeBrowserSessionRequest(params: {
   method: "GET" | "POST" | "PUT";
@@ -85,7 +54,7 @@ describe("S3-09 Multi-Leaderboards, Public Status API & Owner Browser Auth", () 
   let mf: Miniflare;
   let db: D1Database;
   let env: Env;
-  const migrationStatements = splitSqlStatements(fs.readFileSync(MIGRATION_PATH, "utf8"));
+  const migrationStatements = splitSqlStatements(loadAllMigrationSql(REPO_ROOT));
   const baseTs = 1_765_000_000_000;
 
   async function seedUser(params: {

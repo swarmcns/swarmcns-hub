@@ -11,9 +11,14 @@ export const OIDC_MAX_IAT_AGE_SECONDS = 300;
 export const OIDC_CLOCK_SKEW_SECONDS = 30;
 export const OIDC_JWKS_CACHE_TTL_MS = 60 * 60 * 1000;
 export const OIDC_JWKS_MIN_REFRESH_INTERVAL_MS = 60 * 1000;
+export const OIDC_JWKS_REFRESH_FLOOR_MS = 2_000;
+export const OIDC_UNKNOWN_KID_CACHE_TTL_MS = 60 * 1000;
+export const OIDC_UNKNOWN_KID_CACHE_MAX_ENTRIES = 256;
 
 export const MAX_ATTESTATION_GZIP_BYTES = 256 * 1024;
 export const MAX_ATTESTATION_RAW_BYTES = 768 * 1024;
+
+const JWKS_FETCHED_AT_HEADER = "X-Jwks-Fetched-At";
 
 const HEX40_RE = /^[0-9a-f]{40}$/i;
 const REPO_FULL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -41,12 +46,87 @@ interface JsonWebKeyWithMeta extends JsonWebKey {
   use?: string;
 }
 
+export interface PrecheckedOidcClaims {
+  kid: string;
+  iss: string;
+  aud: string;
+  exp: number;
+  iat: number;
+  repository_id: number;
+  run_id: number;
+}
+
 let jwksCache: CachedJwks | null = null;
-let lastForcedRefreshMs = 0;
+let jwksInFlight: Promise<CachedJwks> | null = null;
+let jwksCacheGeneration = 0;
+let lastMissRefreshMs = 0;
+const unknownKidCache = new Map<string, number>();
+
+function getEdgeCache(): Cache | null {
+  if (typeof caches === "undefined") {
+    return null;
+  }
+  const cacheStorage = caches as unknown as { default?: Cache };
+  const edgeCache = cacheStorage.default;
+  if (!edgeCache || typeof edgeCache.match !== "function" || typeof edgeCache.put !== "function") {
+    return null;
+  }
+  return edgeCache;
+}
+
+function getJwksEdgeCacheRequest(): Request {
+  return new Request(GITHUB_OIDC_JWKS_URL, { method: "GET" });
+}
+
+function isUnknownKidCached(kid: string, nowMs: number): boolean {
+  const cachedAt = unknownKidCache.get(kid);
+  if (cachedAt === undefined) {
+    return false;
+  }
+  if (nowMs - cachedAt < OIDC_UNKNOWN_KID_CACHE_TTL_MS) {
+    // Refresh insertion order for bounded LRU eviction.
+    unknownKidCache.delete(kid);
+    unknownKidCache.set(kid, cachedAt);
+    return true;
+  }
+  unknownKidCache.delete(kid);
+  return false;
+}
+
+function recordUnknownKid(kid: string, nowMs: number): void {
+  if (unknownKidCache.has(kid)) {
+    unknownKidCache.delete(kid);
+  }
+  while (unknownKidCache.size >= OIDC_UNKNOWN_KID_CACHE_MAX_ENTRIES) {
+    const oldestKey = unknownKidCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    unknownKidCache.delete(oldestKey);
+  }
+  unknownKidCache.set(kid, nowMs);
+}
+
+function getKeysetFingerprint(keys: readonly JsonWebKeyWithMeta[]): string {
+  return keys
+    .map((k) => (k && typeof k.kid === "string" ? k.kid : ""))
+    .filter((kid) => kid.length > 0)
+    .sort()
+    .join(",");
+}
 
 export function clearJwksCache(): void {
   jwksCache = null;
-  lastForcedRefreshMs = 0;
+  jwksInFlight = null;
+  jwksCacheGeneration += 1;
+  lastMissRefreshMs = 0;
+  unknownKidCache.clear();
+  const edgeCache = getEdgeCache();
+  if (edgeCache && typeof edgeCache.delete === "function") {
+    try {
+      void Promise.resolve(edgeCache.delete(getJwksEdgeCacheRequest())).catch(() => {});
+    } catch {
+      // Ignore cache delete errors in unit/mock environments.
+    }
+  }
 }
 
 function parsePositiveSafeInt(value: unknown, field: string): number {
@@ -113,6 +193,88 @@ async function fetchJwks(env: Pick<Env, "HUB_ENV">): Promise<JsonWebKeyWithMeta[
   return (body as { keys: JsonWebKeyWithMeta[] }).keys;
 }
 
+async function readJwksFromEdgeCache(nowMs: number): Promise<CachedJwks | null> {
+  const edgeCache = getEdgeCache();
+  if (!edgeCache) {
+    return null;
+  }
+  try {
+    const cachedRes = await edgeCache.match(getJwksEdgeCacheRequest());
+    if (!cachedRes || !cachedRes.ok) {
+      return null;
+    }
+    const fetchedHeader = cachedRes.headers.get(JWKS_FETCHED_AT_HEADER);
+    const parsedFetchedAt =
+      fetchedHeader !== null && /^\d+$/.test(fetchedHeader.trim())
+        ? Number.parseInt(fetchedHeader.trim(), 10)
+        : NaN;
+    const fetchedAtMs = Number.isSafeInteger(parsedFetchedAt) ? parsedFetchedAt : nowMs;
+    if (nowMs - fetchedAtMs >= OIDC_JWKS_CACHE_TTL_MS) {
+      return null;
+    }
+    const body = await readResponseJsonBounded<{ keys?: unknown }>(cachedRes, 128 * 1024);
+    if (!body || typeof body !== "object" || !Array.isArray(body.keys)) {
+      return null;
+    }
+    return {
+      fetchedAtMs,
+      keys: body.keys as JsonWebKeyWithMeta[],
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function writeJwksToEdgeCache(entry: CachedJwks): Promise<void> {
+  const edgeCache = getEdgeCache();
+  if (!edgeCache) {
+    return;
+  }
+  const ttlSeconds = Math.max(1, Math.floor(OIDC_JWKS_CACHE_TTL_MS / 1000));
+  const response = new Response(JSON.stringify({ keys: entry.keys }), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": `public, max-age=${ttlSeconds}`,
+      [JWKS_FETCHED_AT_HEADER]: String(entry.fetchedAtMs),
+    },
+  });
+  try {
+    await edgeCache.put(getJwksEdgeCacheRequest(), response);
+  } catch {
+    // Edge cache write failure must not break OIDC verification.
+  }
+}
+
+function fetchJwksSingleFlight(
+  env: Pick<Env, "HUB_ENV">,
+  nowMs: number,
+): Promise<CachedJwks> {
+  if (jwksInFlight) {
+    return jwksInFlight;
+  }
+  const generation = jwksCacheGeneration;
+  let flight: Promise<CachedJwks> | null = null;
+  const promise = (async (): Promise<CachedJwks> => {
+    try {
+      const keys = await fetchJwks(env);
+      const entry: CachedJwks = { fetchedAtMs: nowMs, keys };
+      if (generation === jwksCacheGeneration) {
+        jwksCache = entry;
+        await writeJwksToEdgeCache(entry);
+      }
+      return entry;
+    } finally {
+      if (flight !== null && jwksInFlight === flight) {
+        jwksInFlight = null;
+      }
+    }
+  })();
+  flight = promise;
+  jwksInFlight = promise;
+  return promise;
+}
+
 async function resolveSigningKeyByKid(
   kid: string,
   env: Pick<Env, "HUB_ENV">,
@@ -129,24 +291,61 @@ async function resolveSigningKeyByKid(
         (k.use === undefined || k.use === "sig"),
     );
 
-  if (jwksCache && nowMs - jwksCache.fetchedAtMs < OIDC_JWKS_CACHE_TTL_MS) {
+  const l1Warm = jwksCache !== null && nowMs - jwksCache.fetchedAtMs < OIDC_JWKS_CACHE_TTL_MS;
+  if (l1Warm && jwksCache) {
     const cachedKey = findKey(jwksCache.keys);
     if (cachedKey) {
       return cachedKey;
     }
-    // Rate-limit forced JWKS refreshes to at most once per 60s.
-    if (nowMs - lastForcedRefreshMs < OIDC_JWKS_MIN_REFRESH_INTERVAL_MS) {
-      throw new AttestationError(401, "unknown_oidc_kid", "Unknown OIDC signing key");
-    }
-    lastForcedRefreshMs = nowMs;
   }
 
-  const keys = await fetchJwks(env);
-  jwksCache = { fetchedAtMs: nowMs, keys };
-  const matched = findKey(keys);
-  if (!matched) {
+  // Short-circuit confirmed-unknown kids immediately (60s TTL, max 256 LRU).
+  if (isUnknownKidCached(kid, nowMs)) {
     throw new AttestationError(401, "unknown_oidc_kid", "Unknown OIDC signing key");
   }
+
+  // L2 shared Cloudflare edge cache check (cross-isolate rotation hits cache with 0 upstream calls).
+  const edgeEntry = await readJwksFromEdgeCache(nowMs);
+  if (edgeEntry) {
+    if (!l1Warm || (jwksCache && edgeEntry.fetchedAtMs > jwksCache.fetchedAtMs)) {
+      jwksCache = edgeEntry;
+    }
+    const edgeKey = findKey(edgeEntry.keys);
+    if (edgeKey) {
+      return edgeKey;
+    }
+  }
+
+  const warmBeforeRefresh =
+    jwksCache !== null && nowMs - jwksCache.fetchedAtMs < OIDC_JWKS_CACHE_TTL_MS;
+  const prevFingerprint = jwksCache ? getKeysetFingerprint(jwksCache.keys) : "";
+
+  if (
+    warmBeforeRefresh &&
+    lastMissRefreshMs > 0 &&
+    nowMs - lastMissRefreshMs < OIDC_JWKS_REFRESH_FLOOR_MS
+  ) {
+    throw new AttestationError(401, "unknown_oidc_kid", "Unknown OIDC signing key");
+  }
+
+  const fresh = await fetchJwksSingleFlight(env, nowMs);
+  const keysetChanged =
+    warmBeforeRefresh && getKeysetFingerprint(fresh.keys) !== prevFingerprint;
+  if (keysetChanged) {
+    // Reset refresh floor immediately when origin rotates or changes its keyset.
+    lastMissRefreshMs = 0;
+  }
+
+  const matched = findKey(fresh.keys);
+  if (!matched) {
+    recordUnknownKid(kid, nowMs);
+    if (warmBeforeRefresh && !keysetChanged) {
+      lastMissRefreshMs = nowMs;
+    }
+    throw new AttestationError(401, "unknown_oidc_kid", "Unknown OIDC signing key");
+  }
+
+  unknownKidCache.delete(kid);
   return matched;
 }
 
@@ -169,16 +368,17 @@ function decodeJwtJsonPart(part: string, label: string): Record<string, unknown>
   return parsed as Record<string, unknown>;
 }
 
-/**
- * Verify a GitHub Actions RS256 OIDC JWT strictly via Web Crypto.
- * Rejects `alg: none`, `HS256`, `ES256`, missing `kid`, bad `iss`/`aud`, expired `exp`,
- * future `nbf`, and stale `iat` (`now - iat > 300s`).
- */
-export async function verifyGitHubOidcJwt(
+function parseJwtEnvelopeAndBaseClaims(
   token: string,
-  env: Pick<Env, "HUB_ENV" | "HUB_ORIGIN">,
-  nowMs: number = Date.now(),
-): Promise<VerifiedOidcClaims> {
+  env: Pick<Env, "HUB_ORIGIN">,
+  nowMs: number,
+): {
+  headerB64: string;
+  payloadB64: string;
+  sigB64: string;
+  claims: Record<string, unknown>;
+  prechecked: PrecheckedOidcClaims;
+} {
   const cleaned = token.trim();
   if (cleaned.length === 0 || cleaned.length > 16_384 || /\s/.test(cleaned)) {
     throw new AttestationError(401, "malformed_oidc_jwt", "Malformed bearer token");
@@ -200,38 +400,6 @@ export async function verifyGitHubOidcJwt(
     throw new AttestationError(401, "malformed_oidc_jwt", "JWT is missing signature segment");
   }
   const kid = parseNonEmptyString(header.kid, "kid", 128);
-
-  const jwk = await resolveSigningKeyByKid(kid, env, nowMs);
-  let cryptoKey: CryptoKey;
-  try {
-    cryptoKey = await crypto.subtle.importKey(
-      "jwk",
-      jwk,
-      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-      false,
-      ["verify"],
-    );
-  } catch {
-    throw new AttestationError(401, "invalid_oidc_jwk", "Failed to import OIDC RSA public key");
-  }
-
-  let sigBytes: Uint8Array;
-  try {
-    sigBytes = base64UrlDecode(sigB64);
-  } catch {
-    throw new AttestationError(401, "malformed_oidc_jwt", "Invalid JWT signature encoding");
-  }
-
-  const signingInput = encodeUtf8(`${headerB64}.${payloadB64}`);
-  const signatureOk = await crypto.subtle.verify(
-    "RSASSA-PKCS1-v1_5",
-    cryptoKey,
-    toArrayBuffer(sigBytes),
-    toArrayBuffer(signingInput),
-  );
-  if (!signatureOk) {
-    throw new AttestationError(401, "invalid_oidc_signature", "OIDC JWT signature verification failed");
-  }
 
   const claims = decodeJwtJsonPart(payloadB64, "payload");
   const iss = parseNonEmptyString(claims.iss, "iss", 256);
@@ -267,9 +435,8 @@ export async function verifyGitHubOidcJwt(
     throw new AttestationError(401, "oidc_token_expired", "OIDC token has expired");
   }
 
-  let nbf: number | null = null;
   if (claims.nbf !== undefined && claims.nbf !== null) {
-    nbf = parseFiniteInt(claims.nbf, "nbf");
+    const nbf = parseFiniteInt(claims.nbf, "nbf");
     if (nbf > nowSec + OIDC_CLOCK_SKEW_SECONDS) {
       throw new AttestationError(401, "oidc_token_not_yet_valid", "OIDC token is not yet valid");
     }
@@ -283,12 +450,97 @@ export async function verifyGitHubOidcJwt(
     throw new AttestationError(401, "oidc_iat_stale", "OIDC token age exceeds 300 seconds");
   }
 
+  const repositoryId = parsePositiveSafeInt(claims.repository_id, "repository_id");
+  const runId = parsePositiveSafeInt(claims.run_id, "run_id");
+
+  return {
+    headerB64,
+    payloadB64,
+    sigB64,
+    claims,
+    prechecked: {
+      kid,
+      iss,
+      aud,
+      exp,
+      iat,
+      repository_id: repositoryId,
+      run_id: runId,
+    },
+  };
+}
+
+/**
+ * Lightweight structural pre-check for a GitHub Actions OIDC JWT.
+ * Validates header (`alg === "RS256"`, valid `kid`) and base claims (`iss`, `aud`,
+ * `exp`, `nbf`, `iat`, `repository_id`, `run_id`) before JWKS lookup or rate-limit keying.
+ *
+ * SECURITY: Returned claims are UNTRUSTED until full RS256 verification succeeds via
+ * `verifyGitHubOidcJwt()`.
+ */
+export function precheckGitHubOidcJwt(
+  token: string,
+  env: Pick<Env, "HUB_ORIGIN">,
+  nowMs: number = Date.now(),
+): PrecheckedOidcClaims {
+  return parseJwtEnvelopeAndBaseClaims(token, env, nowMs).prechecked;
+}
+
+/**
+ * Verify a GitHub Actions RS256 OIDC JWT strictly via Web Crypto.
+ * Rejects `alg: none`, `HS256`, `ES256`, missing `kid`, bad `iss`/`aud`, expired `exp`,
+ * future `nbf`, and stale `iat` (`now - iat > 300s`).
+ */
+export async function verifyGitHubOidcJwt(
+  token: string,
+  env: Pick<Env, "HUB_ENV" | "HUB_ORIGIN">,
+  nowMs: number = Date.now(),
+): Promise<VerifiedOidcClaims> {
+  const { headerB64, payloadB64, sigB64, claims, prechecked } =
+    parseJwtEnvelopeAndBaseClaims(token, env, nowMs);
+
+  const jwk = await resolveSigningKeyByKid(prechecked.kid, env, nowMs);
+  let cryptoKey: CryptoKey;
+  try {
+    cryptoKey = await crypto.subtle.importKey(
+      "jwk",
+      jwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+  } catch {
+    throw new AttestationError(401, "invalid_oidc_jwk", "Failed to import OIDC RSA public key");
+  }
+
+  let sigBytes: Uint8Array;
+  try {
+    sigBytes = base64UrlDecode(sigB64);
+  } catch {
+    throw new AttestationError(401, "malformed_oidc_jwt", "Invalid JWT signature encoding");
+  }
+
+  const signingInput = encodeUtf8(`${headerB64}.${payloadB64}`);
+  const signatureOk = await crypto.subtle.verify(
+    "RSASSA-PKCS1-v1_5",
+    cryptoKey,
+    toArrayBuffer(sigBytes),
+    toArrayBuffer(signingInput),
+  );
+  if (!signatureOk) {
+    throw new AttestationError(401, "invalid_oidc_signature", "OIDC JWT signature verification failed");
+  }
+
+  const nbf: number | null =
+    claims.nbf !== undefined && claims.nbf !== null
+      ? parseFiniteInt(claims.nbf, "nbf")
+      : null;
+
   const jti = parseNonEmptyString(claims.jti, "jti", 256);
   const repository = parseNonEmptyString(claims.repository, "repository", 200);
   if (!REPO_FULL_NAME_RE.test(repository)) {
     throw new AttestationError(401, "invalid_oidc_claim", "Invalid repository claim format");
   }
-  const repositoryId = parsePositiveSafeInt(claims.repository_id, "repository_id");
   const repositoryOwner = parseNonEmptyString(claims.repository_owner, "repository_owner", 100);
   const visibilityRaw = parseNonEmptyString(
     claims.repository_visibility,
@@ -299,7 +551,6 @@ export async function verifyGitHubOidcJwt(
     throw new AttestationError(401, "invalid_oidc_claim", "Invalid repository_visibility claim");
   }
 
-  const runId = parsePositiveSafeInt(claims.run_id, "run_id");
   const runAttempt =
     claims.run_attempt !== undefined && claims.run_attempt !== null
       ? parsePositiveSafeInt(claims.run_attempt, "run_attempt")
@@ -330,17 +581,17 @@ export async function verifyGitHubOidcJwt(
       : "";
 
   return {
-    iss,
-    aud,
+    iss: prechecked.iss,
+    aud: prechecked.aud,
     jti,
-    exp,
+    exp: prechecked.exp,
     nbf,
-    iat,
+    iat: prechecked.iat,
     repository,
-    repository_id: repositoryId,
+    repository_id: prechecked.repository_id,
     repository_owner: repositoryOwner,
     repository_visibility: visibilityRaw,
-    run_id: runId,
+    run_id: prechecked.run_id,
     run_attempt: runAttempt,
     sha,
     ref,

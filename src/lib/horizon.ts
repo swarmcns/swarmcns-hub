@@ -18,8 +18,9 @@ import {
   CRED_POINTS,
   DAY_MS,
   TRUST_TIER_CONFIG,
+  buildPromoteRankedEligibleStatement,
+  buildRecomputeUserBalanceStatement,
   computeCredEntryHash,
-  recomputeUserCredBalances,
   type TrustTier,
 } from "./cred";
 import { base64Decode, decodeUtf8Strict } from "./crypto";
@@ -528,44 +529,6 @@ export async function verifyExternalCitationTier1(
   };
 }
 
-function buildRecomputeUserBalanceStmt(
-  db: D1Database,
-  userId: string,
-  nowMs: number,
-): D1PreparedStatement {
-  return db
-    .prepare(
-      `UPDATE users
-       SET duelist_cred = COALESCE((
-             SELECT SUM(delta) FROM cred_ledger
-             WHERE user_id = ? AND bucket = 'ranked' AND axis = 'duelist' AND settlement_state = 'settled'
-           ), 0),
-           builder_cred = COALESCE((
-             SELECT SUM(delta) FROM cred_ledger
-             WHERE user_id = ? AND bucket = 'ranked' AND axis = 'builder' AND settlement_state = 'settled'
-           ), 0),
-           skeptic_cred = COALESCE((
-             SELECT SUM(delta) FROM cred_ledger
-             WHERE user_id = ? AND bucket = 'ranked' AND axis = 'skeptic' AND settlement_state = 'settled'
-           ), 0),
-           host_cred = COALESCE((
-             SELECT SUM(delta) FROM cred_ledger
-             WHERE user_id = ? AND bucket = 'ranked' AND axis = 'host' AND settlement_state = 'settled'
-           ), 0),
-           total_cred = COALESCE((
-             SELECT SUM(delta) FROM cred_ledger
-             WHERE user_id = ? AND bucket = 'ranked' AND settlement_state = 'settled'
-           ), 0),
-           community_cred = COALESCE((
-             SELECT SUM(delta) FROM cred_ledger
-             WHERE user_id = ? AND bucket = 'community' AND settlement_state = 'settled'
-           ), 0),
-           updated_at = ?
-       WHERE id = ?`,
-    )
-    .bind(userId, userId, userId, userId, userId, userId, nowMs, userId);
-}
-
 /**
  * Submit an external-solution ("Solved Elsewhere") claim for a swarm.
  * Tier-1 corroborated claims immediately resolve the swarm to `resolved_externally`,
@@ -615,7 +578,13 @@ export async function submitExternalSolutionClaim(
       external_refs_json: string;
     }>();
 
-  if (!swarm || swarm.status === "quarantined" || swarm.status === "removed") {
+  if (
+    !swarm ||
+    swarm.status === "moderating" ||
+    swarm.status === "paused" ||
+    swarm.status === "quarantined" ||
+    swarm.status === "removed"
+  ) {
     return { ok: false, status: 404, error: "swarm_not_found" };
   }
   if (swarm.status === "resolved_externally") {
@@ -726,7 +695,8 @@ export async function submitExternalSolutionClaim(
        SET status = 'resolved_externally',
            external_resolution_json = ?,
            updated_at = ?
-       WHERE id = ? AND status != 'resolved_externally'`,
+       WHERE id = ?
+         AND status NOT IN ('resolved_externally', 'moderating', 'paused', 'quarantined', 'removed')`,
     ).bind(resolutionJson, nowMs, swarm.id),
     env.DB.prepare(
       `INSERT INTO moderation_log (
@@ -776,7 +746,8 @@ export async function submitExternalSolutionClaim(
         entryHash,
         nowMs,
       ),
-      buildRecomputeUserBalanceStmt(env.DB, params.reporterUserId, nowMs),
+      buildRecomputeUserBalanceStatement(env.DB, params.reporterUserId, nowMs),
+      buildPromoteRankedEligibleStatement(env.DB, params.reporterUserId, nowMs),
     );
   }
 
@@ -813,7 +784,8 @@ export async function confirmExternalSolutionClaim(
   const row = await env.DB.prepare(
     `SELECT c.id, c.swarm_id, c.reporter_user_id, c.citation_url, c.citation_source,
             c.external_published_at, c.status,
-            w.slug AS swarm_slug, w.title AS swarm_title, w.trust_tier AS swarm_trust_tier
+            w.slug AS swarm_slug, w.title AS swarm_title, w.status AS swarm_status,
+            w.trust_tier AS swarm_trust_tier
      FROM external_solution_claims c
      INNER JOIN swarms w ON w.id = c.swarm_id
      WHERE c.id = ?`,
@@ -829,11 +801,20 @@ export async function confirmExternalSolutionClaim(
       status: string;
       swarm_slug: string;
       swarm_title: string;
+      swarm_status: string;
       swarm_trust_tier: TrustTier;
     }>();
 
   if (!row) {
     return { ok: false, status: 404, error: "claim_not_found" };
+  }
+  if (
+    row.swarm_status === "moderating" ||
+    row.swarm_status === "paused" ||
+    row.swarm_status === "quarantined" ||
+    row.swarm_status === "removed"
+  ) {
+    return { ok: false, status: 409, error: "swarm_unavailable_for_resolution" };
   }
   if (row.status === "verified") {
     return { ok: false, status: 409, error: "claim_already_verified" };
@@ -878,7 +859,8 @@ export async function confirmExternalSolutionClaim(
        SET status = 'resolved_externally',
            external_resolution_json = ?,
            updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+         AND status NOT IN ('moderating', 'paused', 'quarantined', 'removed')`,
     ).bind(resolutionJson, nowMs, row.swarm_id),
   ];
 
@@ -917,14 +899,12 @@ export async function confirmExternalSolutionClaim(
         entryHash,
         nowMs,
       ),
-      buildRecomputeUserBalanceStmt(env.DB, row.reporter_user_id, nowMs),
+      buildRecomputeUserBalanceStatement(env.DB, row.reporter_user_id, nowMs),
+      buildPromoteRankedEligibleStatement(env.DB, row.reporter_user_id, nowMs),
     );
   }
 
   await env.DB.batch(statements);
-  if (scoutDelta > 0) {
-    await recomputeUserCredBalances(env.DB, row.reporter_user_id, nowMs);
-  }
 
   return {
     ok: true,
@@ -977,6 +957,7 @@ export async function runHorizonWatcherCron(
      INNER JOIN swarms w ON w.id = c.swarm_id
      WHERE c.status IN ('pending', 'under_review')
        AND c.citation_source IN ('crossref_doi', 'teorth_erdos')
+       AND w.status NOT IN ('moderating', 'paused', 'quarantined', 'removed')
      ORDER BY c.created_at ASC
      LIMIT 50`,
   ).all<{
@@ -1042,7 +1023,8 @@ export async function runHorizonWatcherCron(
            SET status = 'resolved_externally',
                external_resolution_json = ?,
                updated_at = ?
-           WHERE id = ?`,
+           WHERE id = ?
+             AND status NOT IN ('moderating', 'paused', 'quarantined', 'removed')`,
         ).bind(resolutionJson, nowMs, claim.swarm_id),
       ];
 
@@ -1080,7 +1062,8 @@ export async function runHorizonWatcherCron(
             entryHash,
             nowMs,
           ),
-          buildRecomputeUserBalanceStmt(env.DB, claim.reporter_user_id, nowMs),
+          buildRecomputeUserBalanceStatement(env.DB, claim.reporter_user_id, nowMs),
+          buildPromoteRankedEligibleStatement(env.DB, claim.reporter_user_id, nowMs),
         );
       }
 

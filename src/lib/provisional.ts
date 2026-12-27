@@ -26,11 +26,13 @@ import {
   CRED_POINTS,
   DAY_MS,
   TRUST_TIER_CONFIG,
+  buildPromoteRankedEligibleStatement,
+  buildRecomputeUserBalanceStatement,
   computeCredEntryHash,
-  recomputeUserCredBalances,
   settleSubmissionCred,
   type TrustTier,
 } from "./cred";
+import { getCachedGitHubAppToken } from "./githubAppAuth";
 import { hubFetch, readResponseJsonBounded } from "./hubFetch";
 import { detectAndRecordNotableResults } from "./notable";
 
@@ -137,11 +139,14 @@ interface SubmissionChallengeRow {
   user_id: string;
   repo_full_name: string;
   commit_sha: string;
+  run_id: number;
+  triggering_run_id: number | null;
   status: string;
   provisional_expires_at: number | null;
   provisional_extensions_count: number;
   attested_at: number;
   swarm_trust_tier: TrustTier;
+  swarm_external_refs_json: string;
 }
 
 interface ChallengerRow {
@@ -157,71 +162,91 @@ interface GitHubActionRunSummary {
   status?: string;
   conclusion?: string | null;
   head_sha?: string;
+  path?: string;
   repository?: {
     full_name?: string;
   };
+}
+
+const DISALLOWED_REFUTATION_WORKFLOW_PATHS: ReadonlySet<string> = Object.freeze(
+  new Set<string>([
+    ".github/workflows/cns-hub-eval.yml",
+    ".github/workflows/cns-hub-report.yml",
+  ]),
+);
+
+function getConfiguredStage1WorkflowPath(externalRefsJson: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(externalRefsJson);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const val = (parsed as Record<string, unknown>).stage1_workflow_path;
+      if (typeof val === "string" && val.trim().startsWith(".github/workflows/")) {
+        return val.trim().toLowerCase();
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export function classifyClaimKind(claimKind: ChallengeClaimKind): ChallengeTier {
   return CLASS_A_CLAIM_KINDS.has(claimKind) ? "machine_verifiable" : "steward_triaged";
 }
 
-function buildRecomputeUserBalanceStmt(
-  db: D1Database,
-  userId: string,
-  nowMs: number,
-): D1PreparedStatement {
-  return db
-    .prepare(
-      `UPDATE users
-       SET duelist_cred = COALESCE((
-             SELECT SUM(delta) FROM cred_ledger
-             WHERE user_id = ? AND bucket = 'ranked' AND axis = 'duelist' AND settlement_state = 'settled'
-           ), 0),
-           builder_cred = COALESCE((
-             SELECT SUM(delta) FROM cred_ledger
-             WHERE user_id = ? AND bucket = 'ranked' AND axis = 'builder' AND settlement_state = 'settled'
-           ), 0),
-           skeptic_cred = COALESCE((
-             SELECT SUM(delta) FROM cred_ledger
-             WHERE user_id = ? AND bucket = 'ranked' AND axis = 'skeptic' AND settlement_state = 'settled'
-           ), 0),
-           host_cred = COALESCE((
-             SELECT SUM(delta) FROM cred_ledger
-             WHERE user_id = ? AND bucket = 'ranked' AND axis = 'host' AND settlement_state = 'settled'
-           ), 0),
-           total_cred = COALESCE((
-             SELECT SUM(delta) FROM cred_ledger
-             WHERE user_id = ? AND bucket = 'ranked' AND settlement_state = 'settled'
-           ), 0),
-           community_cred = COALESCE((
-             SELECT SUM(delta) FROM cred_ledger
-             WHERE user_id = ? AND bucket = 'community' AND settlement_state = 'settled'
-           ), 0),
-           updated_at = ?
-       WHERE id = ?`,
-    )
-    .bind(userId, userId, userId, userId, userId, userId, nowMs, userId);
-}
-
 /**
  * Verify a Class A `hub-evaluator` refutation run receipt server-side via `hubFetch`.
  * Never trusts client-supplied booleans; non-reproducing runs fail closed.
+ * Authenticates using the cached GitHub App installation token (falling back to
+ * `GITHUB_SYNC_TOKEN`) to avoid the unauthenticated 60 req/hr/IP GitHub rate cliff.
  */
 async function verifyRefutationRunReceipt(
-  env: Pick<Env, "HUB_ENV">,
+  env: Pick<Env, "HUB_ENV" | "GITHUB_APP_ID" | "GITHUB_APP_PRIVATE_KEY" | "GITHUB_SYNC_TOKEN">,
   params: {
     repoFullName: string;
     commitSha: string;
     runId: number;
+    externalRefsJson?: string;
   },
 ): Promise<{ reproduced: boolean; error?: string; message?: string }> {
   const candidateRepos = [params.repoFullName];
   if (params.repoFullName.toLowerCase() !== EVALUATOR_REPO) {
     candidateRepos.push(EVALUATOR_REPO);
   }
+  const configuredStage1Path = params.externalRefsJson
+    ? getConfiguredStage1WorkflowPath(params.externalRefsJson)
+    : null;
 
   for (const repo of candidateRepos) {
+    const headers = new Headers({
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+    });
+    let authToken = "";
+    try {
+      authToken =
+        (await getCachedGitHubAppToken(env, {
+          repoFullName: repo,
+          allowFallbackFirstInstallation: true,
+        })) ?? "";
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          level: "error",
+          event: "provisional_github_app_token_failed",
+          repo,
+          error: err instanceof Error ? err.message : "unknown_error",
+        }),
+      );
+    }
+    if (authToken.length === 0) {
+      authToken = env.GITHUB_SYNC_TOKEN?.trim() ?? "";
+    }
+    if (authToken.length > 0) {
+      headers.set("Authorization", `Bearer ${authToken}`);
+    }
+
     const url = `${GITHUB_API_BASE}/repos/${repo}/actions/runs/${params.runId}`;
     let res: Response;
     try {
@@ -229,10 +254,7 @@ async function verifyRefutationRunReceipt(
         url,
         {
           method: "GET",
-          headers: {
-            Accept: "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-          },
+          headers,
         },
         env,
         { maxBytes: 128 * 1024 },
@@ -297,16 +319,29 @@ async function verifyRefutationRunReceipt(
     }
 
     if (
-      typeof data.head_sha === "string" &&
-      data.head_sha.length > 0 &&
-      returnedRepo === params.repoFullName.toLowerCase() &&
-      data.head_sha.toLowerCase() !== params.commitSha.toLowerCase()
+      typeof data.head_sha !== "string" ||
+      data.head_sha.trim().length === 0 ||
+      data.head_sha.trim().toLowerCase() !== params.commitSha.toLowerCase()
     ) {
       return {
         reproduced: false,
         error: "refutation_sha_mismatch",
         message: "Refutation run head_sha does not match submission commit_sha",
       };
+    }
+
+    if (typeof data.path === "string" && data.path.trim().length > 0) {
+      const normalizedPath = (data.path.trim().toLowerCase().split("@", 1)[0] ?? "").trim();
+      if (
+        DISALLOWED_REFUTATION_WORKFLOW_PATHS.has(normalizedPath) ||
+        (configuredStage1Path !== null && normalizedPath === configuredStage1Path)
+      ) {
+        return {
+          reproduced: false,
+          error: "refutation_workflow_disallowed",
+          message: "Refutation receipt cannot reference a standard Stage 1/2 evaluation workflow",
+        };
+      }
     }
 
     return { reproduced: true };
@@ -342,9 +377,11 @@ export async function fileProvisionalChallenge(
   const tier = classifyClaimKind(input.claimKind);
 
   const sub = await env.DB.prepare(
-    `SELECT s.id, s.swarm_id, s.user_id, s.repo_full_name, s.commit_sha, s.status,
+    `SELECT s.id, s.swarm_id, s.user_id, s.repo_full_name, s.commit_sha,
+            s.run_id, s.triggering_run_id, s.status,
             s.provisional_expires_at, s.provisional_extensions_count, s.attested_at,
-            w.trust_tier AS swarm_trust_tier
+            w.trust_tier AS swarm_trust_tier,
+            w.external_refs_json AS swarm_external_refs_json
      FROM submissions s
      INNER JOIN swarms w ON w.id = s.swarm_id
      WHERE s.id = ?`,
@@ -410,10 +447,36 @@ export async function fileProvisionalChallenge(
       };
     }
 
+    if (runId === sub.run_id || runId === sub.triggering_run_id) {
+      return {
+        ok: false,
+        status: 422,
+        error: "refutation_run_reuses_submission_run",
+        message: "Refutation run ID cannot reuse the submission's own Stage 1 or Stage 2 run",
+      };
+    }
+
+    const reusedRun = await env.DB.prepare(
+      `SELECT 1 AS found FROM submissions
+       WHERE swarm_id = ? AND (run_id = ? OR triggering_run_id = ?)
+       LIMIT 1`,
+    )
+      .bind(sub.swarm_id, runId, runId)
+      .first<{ found: number }>();
+    if (reusedRun) {
+      return {
+        ok: false,
+        status: 422,
+        error: "refutation_run_reuses_submission_run",
+        message: "Refutation run ID cannot reuse an existing submission evaluation run",
+      };
+    }
+
     const verification = await verifyRefutationRunReceipt(env, {
       repoFullName: sub.repo_full_name,
       commitSha: sub.commit_sha,
       runId,
+      externalRefsJson: sub.swarm_external_refs_json,
     });
     if (!verification.reproduced) {
       const result: FileChallengeResult = {
@@ -513,15 +576,8 @@ export async function fileProvisionalChallenge(
           entryHash,
           nowMs,
         ),
-        buildRecomputeUserBalanceStmt(env.DB, challenger.id, nowMs),
-        env.DB.prepare(
-          `UPDATE users
-           SET eligibility_tier = 'ranked_eligible',
-               updated_at = ?
-           WHERE id = ?
-             AND eligibility_tier IN ('probationary', 'voter_eligible')
-             AND total_cred >= 1`,
-        ).bind(nowMs, challenger.id),
+        buildRecomputeUserBalanceStatement(env.DB, challenger.id, nowMs),
+        buildPromoteRankedEligibleStatement(env.DB, challenger.id, nowMs),
       );
     }
 
@@ -840,7 +896,8 @@ export async function resolveProvisionalChallenge(
             entryHash,
             nowMs,
           ),
-          buildRecomputeUserBalanceStmt(env.DB, row.challenger_user_id, nowMs),
+          buildRecomputeUserBalanceStatement(env.DB, row.challenger_user_id, nowMs),
+          buildPromoteRankedEligibleStatement(env.DB, row.challenger_user_id, nowMs),
         );
       }
     }
@@ -891,14 +948,11 @@ export async function resolveProvisionalChallenge(
          updated_at = ?
          WHERE id = ?`,
       ).bind(cooldownUntil, cooldownUntil, nowMs, row.challenger_user_id),
-      buildRecomputeUserBalanceStmt(env.DB, row.challenger_user_id, nowMs),
+      buildRecomputeUserBalanceStatement(env.DB, row.challenger_user_id, nowMs),
     );
   }
 
   await env.DB.batch(statements);
-  if (skepticDelta !== 0) {
-    await recomputeUserCredBalances(env.DB, row.challenger_user_id, nowMs);
-  }
 
   return {
     ok: true,

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { clearGitHubAppTokenCache } from "../src/lib/githubAppAuth";
+import { applyAllMigrations } from "./helpers/migrations";
 import { createSession } from "../src/lib/auth";
 import { DAY_MS } from "../src/lib/cred";
 import { setTestHubFetch } from "../src/lib/hubFetch";
@@ -35,47 +36,12 @@ import type { Env, HubQueueMessage } from "../src/types";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
-const MIGRATION_PATH = path.join(REPO_ROOT, "migrations", "0001_init.sql");
 const HUB_ORIGIN = "http://127.0.0.1:8787";
 const SIGNING_KEY = "test-oracle-signing-key-32-bytes-minimum!!";
 const LOCKED_SHA = "a".repeat(64);
 const ALT_SHA = "b".repeat(64);
 const COMMIT_SHA = "c".repeat(40);
 const BASE_NOW = 1_760_000_000_000;
-
-function splitSqlStatements(sql: string): string[] {
-  const statements: string[] = [];
-  let current = "";
-  let inTriggerBody = false;
-
-  for (const rawLine of sql.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith("--") || trimmed.length === 0) {
-      continue;
-    }
-    current += rawLine + "\n";
-    if (/^BEGIN\b/i.test(trimmed)) {
-      inTriggerBody = true;
-      continue;
-    }
-    if (inTriggerBody) {
-      if (/^END\s*;/i.test(trimmed)) {
-        inTriggerBody = false;
-        statements.push(current.trim());
-        current = "";
-      }
-      continue;
-    }
-    if (trimmed.endsWith(";")) {
-      statements.push(current.trim());
-      current = "";
-    }
-  }
-  if (current.trim().length > 0) {
-    statements.push(current.trim());
-  }
-  return statements;
-}
 
 async function resetDb(db: D1Database): Promise<void> {
   const tables = [
@@ -260,10 +226,7 @@ describe("S2-05 4-Oracle, Provisional Window, Horizon Radar & Editorial Desk", (
       d1Databases: { DB: "s205-test-db" },
     });
     db = await mf.getD1Database("DB");
-    const sql = fs.readFileSync(MIGRATION_PATH, "utf8");
-    for (const stmt of splitSqlStatements(sql)) {
-      await db.prepare(stmt).run();
-    }
+    await applyAllMigrations(db, REPO_ROOT);
     const fakeQueue = {
       async send(msg: HubQueueMessage) {
         queueMessages.push(msg);
@@ -293,6 +256,7 @@ describe("S2-05 4-Oracle, Provisional Window, Horizon Radar & Editorial Desk", (
   beforeEach(async () => {
     queueMessages.length = 0;
     setTestHubFetch(null);
+    clearGitHubAppTokenCache();
     await resetDb(db);
   });
 
