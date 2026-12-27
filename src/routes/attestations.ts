@@ -38,6 +38,12 @@ import {
   checkAttestationVolumeCap,
   getActiveBudgetCeilingBlock,
 } from "../lib/spendGuard";
+import {
+  LensValidationError,
+  type ValidatedLensSnapshot,
+  storeVerifiedLensSnapshot,
+  validateHubLensPayload,
+} from "../lib/missionLens";
 
 const GITHUB_API_BASE = "https://api.github.com";
 const WEBHOOK_DELIVERY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -1019,6 +1025,20 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
     const bodySha256 = await sha256Hex(rawBytes);
     const envelope = parseEnvelope(rawBytes);
 
+    // 3a. Optional Tier-1 Declarative Mission Lens snapshot (cns.hub.lens.v1, <=512 KiB).
+    let validatedLens: ValidatedLensSnapshot | null = null;
+    try {
+      const parsedRaw = JSON.parse(decodeUtf8Strict(rawBytes)) as Record<string, unknown>;
+      if (parsedRaw.lens !== undefined && parsedRaw.lens !== null) {
+        validatedLens = await validateHubLensPayload(parsedRaw.lens);
+      }
+    } catch (lensErr) {
+      if (lensErr instanceof LensValidationError) {
+        throw new AttestationError(lensErr.status, lensErr.code, lensErr.message);
+      }
+      throw new AttestationError(422, "invalid_lens_payload", "Invalid mission lens snapshot");
+    }
+
     // 3b. Verify optional replay SHA-256 digest matches eval.replay_sha256 when provided.
     let replaySha256: string | null = null;
     if (envelope.replay_bytes !== null) {
@@ -1699,6 +1719,39 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
     // 11b. Debounced background shard coalescing into swarms.submission_count / verified_submission_count.
     await enqueueCoalesceDebounced(env, swarm.id, nowMs);
 
+    // 11c. Persist verified Stage-2 mission lens snapshot to R2 + D1 (NEVER unverified/failed runs).
+    let lensUpdated = false;
+    let lensR2Key: string | null = null;
+    if (validatedLens !== null && isGithubHosted && envelope.proof.passed) {
+      try {
+        const storedLens = await storeVerifiedLensSnapshot(env, {
+          swarmId: swarm.id,
+          swarmSlug: swarm.slug,
+          validated: validatedLens,
+          nowMs,
+          oidcJti: oidc.jti,
+          writeHistory: true,
+        });
+        lensUpdated = true;
+        lensR2Key = storedLens.r2Key;
+        await purgeHubEdgeCache(env, {
+          swarmId: swarm.id,
+          slug: swarm.slug,
+          ...(swarm.repo_full_name ? { repoFullName: swarm.repo_full_name } : {}),
+        });
+      } catch (lensStoreErr) {
+        console.error(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            level: "error",
+            event: "attestation_lens_persist_failed",
+            submission_id: submissionId,
+            error: lensStoreErr instanceof Error ? lensStoreErr.message : "unknown_lens_error",
+          }),
+        );
+      }
+    }
+
     // 12. For 0-day verified submissions, settle Cred and emit Notable Results (+ auto-enqueue broadcasts).
     let credAwarded = 0;
     if (submissionStatus === "verified") {
@@ -1743,6 +1796,8 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
         user_account_state: contributor.user.account_state,
         r2_proof_key: r2ProofKey,
         replay_r2_key: replayR2Key,
+        lens_updated: lensUpdated,
+        lens_r2_key: lensR2Key,
         proof_sha256: bodySha256,
         cred_awarded: credAwarded,
       },

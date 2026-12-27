@@ -55,6 +55,17 @@ import {
   checkGlobalWriteBudgetGuard,
   getActiveBudgetCeilingBlock,
 } from "../lib/spendGuard";
+import {
+  LensValidationError,
+  readBoundedLensRequestBody,
+  serveCachedLensResponse,
+  storeVerifiedLensSnapshot,
+  validateHubLensBytes,
+} from "../lib/missionLens";
+import {
+  AttestationError,
+  verifyGitHubOidcJwt,
+} from "../lib/oidc";
 import type { Env } from "../types";
 
 export const PROMOTION_VOTE_THRESHOLD = 25;
@@ -151,6 +162,12 @@ interface SwarmPublicRow {
   created_at: number;
   updated_at: number;
   synced_at: number | null;
+  lens_kind: string | null;
+  headline_value: string | null;
+  headline_label: string | null;
+  sparkline_json: string | null;
+  gap_count: number;
+  lens_updated_at: number | null;
 }
 
 interface PublicModLogRow {
@@ -193,7 +210,22 @@ function safeParseStringArray(raw: string): string[] {
   }
 }
 
+function safeParseNumberArray(raw: string | null): number[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v))
+      .slice(-64);
+  } catch {
+    return [];
+  }
+}
+
 function toPublicSwarm(row: SwarmPublicRow): Record<string, unknown> {
+  const sparkline = safeParseNumberArray(row.sparkline_json);
+  const gapCount = typeof row.gap_count === "number" && Number.isFinite(row.gap_count) ? row.gap_count : 0;
   return {
     id: row.id,
     slug: row.slug,
@@ -227,6 +259,22 @@ function toPublicSwarm(row: SwarmPublicRow): Record<string, unknown> {
     created_at: row.created_at,
     updated_at: row.updated_at,
     synced_at: row.synced_at,
+    lens_kind: row.lens_kind ?? null,
+    headline_value: row.headline_value ?? null,
+    headline_label: row.headline_label ?? null,
+    sparkline,
+    gap_count: gapCount,
+    lens_updated_at: row.lens_updated_at ?? null,
+    lens: row.lens_kind
+      ? {
+          lens_kind: row.lens_kind,
+          headline_value: row.headline_value ?? "",
+          headline_label: row.headline_label ?? "",
+          sparkline,
+          gap_count: gapCount,
+          updated_at: row.lens_updated_at ?? null,
+        }
+      : null,
   };
 }
 
@@ -292,7 +340,8 @@ async function findSwarmByIdOrKey(
               weight_classes_json, cns_min_version, verified_scan_sha, has_bounty,
               bounty_usd_cents, vote_count, ready_card_count, done_card_count,
               submission_count, verified_submission_count, github_stars, tags_json,
-              duel_closes_at, creator_user_id, created_at, updated_at, synced_at
+              duel_closes_at, creator_user_id, created_at, updated_at, synced_at,
+              lens_kind, headline_value, headline_label, sparkline_json, gap_count, lens_updated_at
        FROM swarms
        WHERE id = ? OR slug = ? COLLATE NOCASE OR repo_full_name = ? COLLATE NOCASE
        LIMIT 1`,
@@ -337,7 +386,8 @@ const SWARM_SELECT_COLS = `id, slug, repo_full_name, github_repo_id, default_bra
   weight_classes_json, cns_min_version, verified_scan_sha, has_bounty,
   bounty_usd_cents, vote_count, ready_card_count, done_card_count,
   submission_count, verified_submission_count, github_stars, tags_json,
-  duel_closes_at, creator_user_id, created_at, updated_at, synced_at`;
+  duel_closes_at, creator_user_id, created_at, updated_at, synced_at,
+  lens_kind, headline_value, headline_label, sparkline_json, gap_count, lens_updated_at`;
 
 const SWARM_PUBLIC_FILTER_WHERE = `status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
   AND (? IS NULL OR status = ?)
@@ -353,7 +403,8 @@ const SWARM_FTS_SELECT_COLS = `s.id, s.slug, s.repo_full_name, s.github_repo_id,
   s.weight_classes_json, s.cns_min_version, s.verified_scan_sha, s.has_bounty,
   s.bounty_usd_cents, s.vote_count, s.ready_card_count, s.done_card_count,
   s.submission_count, s.verified_submission_count, s.github_stars, s.tags_json,
-  s.duel_closes_at, s.creator_user_id, s.created_at, s.updated_at, s.synced_at`;
+  s.duel_closes_at, s.creator_user_id, s.created_at, s.updated_at, s.synced_at,
+  s.lens_kind, s.headline_value, s.headline_label, s.sparkline_json, s.gap_count, s.lens_updated_at`;
 
 const SWARM_FTS_FILTER_WHERE = `s.status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
   AND (? IS NULL OR s.status = ?)
@@ -1710,6 +1761,175 @@ async function handleCreateBounty(request: Request, env: Env, swarmKey: string):
   return jsonWithHeaders({ ok: true, id: bountyId, swarm_id: swarm.id, bounty: b }, 201);
 }
 
+async function handleGetSwarmLens(
+  request: Request,
+  env: Env,
+  key: string,
+): Promise<Response> {
+  let swarm: SwarmPublicRow | null;
+  try {
+    swarm = await findSwarmByIdOrKey(env.DB, key);
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        level: "error",
+        event: "lens_swarm_lookup_failed",
+        key,
+        error: err instanceof Error ? err.message : "db_unavailable",
+      }),
+    );
+    return jsonWithHeaders({ ok: false, error: "lens_storage_unavailable" }, 503);
+  }
+  if (!swarm || HIDDEN_STATUSES.has(swarm.status)) {
+    return jsonWithHeaders({ ok: false, error: "swarm_not_found" }, 404);
+  }
+  return serveCachedLensResponse(request, env, swarm.slug);
+}
+
+const HEX40_LENS_RE = /^[0-9a-f]{40}$/i;
+const LENS_DELIVERY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+async function handlePostSwarmLens(
+  request: Request,
+  env: Env,
+  key: string,
+): Promise<Response> {
+  try {
+    const nowMs = Date.now();
+    const flags = await loadSystemFlags(env.DB);
+    if (flags.read_only_mode) {
+      return jsonWithHeaders({ ok: false, error: "read_only_mode" }, 503);
+    }
+
+    const authHeader = request.headers.get("Authorization")?.trim() ?? "";
+    const bearerMatch = /^Bearer\s+(\S+)$/i.exec(authHeader);
+    const bearerToken = bearerMatch?.[1] ?? null;
+    if (!bearerToken) {
+      return jsonWithHeaders({ ok: false, error: "missing_oidc_token" }, 401);
+    }
+
+    const oidc = await verifyGitHubOidcJwt(bearerToken, env, nowMs);
+    const allowPrivate =
+      env.HUB_ENV === "staging" && env.HUB_ALLOW_PRIVATE_REPOS === "true";
+    if (oidc.repository_visibility !== "public" && !allowPrivate) {
+      return jsonWithHeaders({ ok: false, error: "private_repo_forbidden" }, 403);
+    }
+
+    const rawBytes = await readBoundedLensRequestBody(request);
+    const validated = await validateHubLensBytes(rawBytes);
+
+    const swarmRow = await env.DB.prepare(
+      `SELECT id, slug, repo_full_name, github_repo_id, status, pinned_workflow_sha
+       FROM swarms
+       WHERE id = ? OR slug = ? COLLATE NOCASE OR repo_full_name = ? COLLATE NOCASE
+       LIMIT 1`,
+    )
+      .bind(key, key, key)
+      .first<{
+        id: string;
+        slug: string;
+        repo_full_name: string | null;
+        github_repo_id: number | null;
+        status: string;
+        pinned_workflow_sha: string | null;
+      }>();
+
+    if (!swarmRow || HIDDEN_STATUSES.has(swarmRow.status)) {
+      return jsonWithHeaders({ ok: false, error: "swarm_not_found" }, 404);
+    }
+    if (
+      swarmRow.github_repo_id !== null &&
+      swarmRow.github_repo_id !== oidc.repository_id
+    ) {
+      return jsonWithHeaders({ ok: false, error: "repo_id_mismatch" }, 403);
+    }
+    if (
+      !swarmRow.pinned_workflow_sha ||
+      !HEX40_LENS_RE.test(swarmRow.pinned_workflow_sha) ||
+      swarmRow.pinned_workflow_sha.toLowerCase() !== oidc.job_workflow_sha.toLowerCase()
+    ) {
+      return jsonWithHeaders({ ok: false, error: "unpinned_workflow_sha" }, 403);
+    }
+
+    const deliveryKey = `oidc-lens:${oidc.jti}`;
+    const existingDelivery = await env.DB.prepare(
+      "SELECT delivery_key FROM webhook_deliveries WHERE delivery_key = ?",
+    )
+      .bind(deliveryKey)
+      .first<{ delivery_key: string }>();
+    if (existingDelivery) {
+      return jsonWithHeaders({ ok: true, status: "idempotent_replay", jti: oidc.jti }, 200);
+    }
+
+    await env.DB.prepare(
+      `INSERT INTO webhook_deliveries (
+         delivery_key, source, repo_full_name, status, http_status, received_at, expires_at
+       ) VALUES (?, 'oidc', ?, 'accepted', 201, ?, ?)`,
+    )
+      .bind(deliveryKey, oidc.repository, nowMs, nowMs + LENS_DELIVERY_TTL_MS)
+      .run();
+
+    let stored;
+    try {
+      stored = await storeVerifiedLensSnapshot(env, {
+        swarmId: swarmRow.id,
+        swarmSlug: swarmRow.slug,
+        validated,
+        nowMs,
+        oidcJti: oidc.jti,
+        writeHistory: true,
+      });
+    } catch (storeErr) {
+      await env.DB.prepare("DELETE FROM webhook_deliveries WHERE delivery_key = ?")
+        .bind(deliveryKey)
+        .run()
+        .catch(() => undefined);
+      throw storeErr;
+    }
+
+    await purgeHubEdgeCache(env, {
+      swarmId: swarmRow.id,
+      slug: swarmRow.slug,
+      ...(swarmRow.repo_full_name ? { repoFullName: swarmRow.repo_full_name } : {}),
+    });
+
+    return jsonWithHeaders(
+      {
+        ok: true,
+        swarm_id: swarmRow.id,
+        slug: swarmRow.slug,
+        r2_key: stored.r2Key,
+        history_r2_key: stored.historyR2Key,
+        sha256: stored.sha256,
+        lens_kind: stored.meta.lens_kind,
+        headline_value: stored.meta.headline_value,
+        headline_label: stored.meta.headline_label,
+        gap_count: stored.meta.gap_count,
+        updated_at: nowMs,
+      },
+      201,
+    );
+  } catch (err) {
+    if (err instanceof AttestationError) {
+      return jsonWithHeaders({ ok: false, error: err.code, message: err.message }, err.status);
+    }
+    if (err instanceof LensValidationError) {
+      return jsonWithHeaders({ ok: false, error: err.code, message: err.message }, err.status);
+    }
+    console.error(
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        level: "error",
+        event: "lens_upload_failed",
+        key,
+        error: err instanceof Error ? err.message : "unknown_lens_error",
+      }),
+    );
+    return jsonWithHeaders({ ok: false, error: "lens_storage_unavailable" }, 503);
+  }
+}
+
 async function handleGetSwarmStatus(env: Env, key: string): Promise<Response> {
   const swarm = await findSwarmByIdOrKey(env.DB, key);
   if (!swarm || HIDDEN_STATUSES.has(swarm.status)) {
@@ -1793,6 +2013,16 @@ export async function handleSwarmsRoute(
     return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
   }
 
+  if (segments.length === 3 && segments[0] && segments[1] && segments[2] === "lens") {
+    if (request.method === "GET" || request.method === "HEAD") {
+      return handleGetSwarmLens(request, env, `${segments[0]}/${segments[1]}`);
+    }
+    if (request.method === "POST") {
+      return handlePostSwarmLens(request, env, `${segments[0]}/${segments[1]}`);
+    }
+    return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+  }
+
   if (segments.length === 2 && segments[0] && segments[1]) {
     const id = segments[0];
     const action = segments[1];
@@ -1801,6 +2031,15 @@ export async function handleSwarmsRoute(
         return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
       }
       return handleGetSwarmStatus(env, id);
+    }
+    if (action === "lens") {
+      if (request.method === "GET" || request.method === "HEAD") {
+        return handleGetSwarmLens(request, env, id);
+      }
+      if (request.method === "POST") {
+        return handlePostSwarmLens(request, env, id);
+      }
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
     }
     if (action === "votes") {
       if (request.method !== "POST") {

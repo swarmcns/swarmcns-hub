@@ -1559,6 +1559,71 @@
     return row;
   }
 
+  function buildMicroSparklineSvg(values) {
+    var svgNs = "http://www.w3.org/2000/svg";
+    var w = 72;
+    var h = 22;
+    var pad = 2;
+    var svg = document.createElementNS(svgNs, "svg");
+    svg.setAttribute("viewBox", "0 0 " + w + " " + h);
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("class", "mission-spark-svg");
+    svg.setAttribute("aria-hidden", "true");
+    if (!Array.isArray(values) || values.length < 2) return svg;
+    var nums = values.filter(function (v) { return typeof v === "number" && Number.isFinite(v); });
+    if (nums.length < 2) return svg;
+    var minV = nums[0];
+    var maxV = nums[0];
+    for (var i = 1; i < nums.length; i++) {
+      if (nums[i] < minV) minV = nums[i];
+      if (nums[i] > maxV) maxV = nums[i];
+    }
+    var span = maxV - minV || 1;
+    var pts = [];
+    for (var j = 0; j < nums.length; j++) {
+      var x = pad + (j / (nums.length - 1)) * (w - pad * 2);
+      var y = h - pad - ((nums[j] - minV) / span) * (h - pad * 2);
+      pts.push(x.toFixed(1) + "," + y.toFixed(1));
+    }
+    var area = pts.slice();
+    area.push((w - pad).toFixed(1) + "," + (h - pad).toFixed(1));
+    area.push(pad.toFixed(1) + "," + (h - pad).toFixed(1));
+    var poly = document.createElementNS(svgNs, "polygon");
+    poly.setAttribute("points", area.join(" "));
+    poly.setAttribute("fill", "#e2553f");
+    poly.setAttribute("fill-opacity", "0.18");
+    svg.appendChild(poly);
+    var line = document.createElementNS(svgNs, "polyline");
+    line.setAttribute("points", pts.join(" "));
+    line.setAttribute("fill", "none");
+    line.setAttribute("stroke", "#e2553f");
+    line.setAttribute("stroke-width", "1.75");
+    line.setAttribute("stroke-linecap", "round");
+    line.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(line);
+    return svg;
+  }
+
+  function buildFrontierMicroStrip(swarm) {
+    var lens = swarm && swarm.lens && typeof swarm.lens === "object" ? swarm.lens : null;
+    if (!lens || !lens.lens_kind) return null;
+    var strip = el("div", "frontier-micro-strip");
+    var left = el("div", "frontier-micro-left");
+    left.appendChild(el("span", "frontier-micro-value", String(lens.headline_value || lens.lens_kind)));
+    if (lens.headline_label) {
+      left.appendChild(el("span", "frontier-micro-label", String(lens.headline_label)));
+    }
+    var gaps = Number(lens.gap_count || 0);
+    if (Number.isFinite(gaps) && gaps > 0) {
+      left.appendChild(el("span", "mission-gap-chip", gaps + (gaps === 1 ? " gap" : " gaps")));
+    }
+    strip.appendChild(left);
+    if (Array.isArray(lens.sparkline) && lens.sparkline.length >= 2) {
+      strip.appendChild(buildMicroSparklineSvg(lens.sparkline));
+    }
+    return strip;
+  }
+
   function buildSwarmCard(swarm) {
     var card = el("article", "swarm-card");
     // Row 1: Mode + Oracle + Trust + Bounty badges
@@ -1572,7 +1637,11 @@
     body.appendChild(el("p", "swarm-card-summary", swarm.summary));
     card.appendChild(body);
 
-    // Row 3: Live telemetry strip with <cns-progress-map mode="micro">
+    // Row 3: Live Frontier micro-strip (when lens snapshot is published) + telemetry
+    var microStrip = buildFrontierMicroStrip(swarm);
+    if (microStrip) {
+      card.appendChild(microStrip);
+    }
     var tel = el("div", "swarm-telemetry");
     tel.appendChild(buildProgressWidget(swarm.done_card_count, (swarm.done_card_count || 0) + (swarm.ready_card_count || 0), swarm.ready_card_count));
     var meta = el("div", "telemetry-meta");
@@ -2818,7 +2887,9 @@
       header.appendChild(hRight);
       mainEl.appendChild(header);
 
+      var hasLens = Boolean(swarm.lens && swarm.lens.lens_kind);
       var tabNames = [
+        { id: "mission", label: "Live Mission" },
         { id: "overview", label: swarm.evaluator_kind === "bot_tournament" ? "Standings & Bot Replays" : "Cards & Progress" },
         { id: "board", label: "SwarmCNS Board" },
         { id: "proofs", label: "Verified PR Proofs (" + subs.length + ")" },
@@ -2826,8 +2897,8 @@
         { id: "rules", label: "Rules, Oracle & Moderation Log" }
       ];
       var requestedTab = (params.get("tab") || "").trim();
-      var validDetailTabs = { overview: true, board: true, proofs: true, participants: true, rules: true };
-      var activeTab = validDetailTabs[requestedTab] ? requestedTab : "overview";
+      var validDetailTabs = { mission: true, overview: true, board: true, proofs: true, participants: true, rules: true };
+      var activeTab = validDetailTabs[requestedTab] ? requestedTab : (hasLens ? "mission" : "overview");
       var tabStrip = el("div", "tab-strip mb-2");
       var tabPanel = el("div", "");
       var tabBtns = [];
@@ -2837,7 +2908,70 @@
         clearNode(tabPanel);
         tabBtns.forEach(function (tb) { tb.el.setAttribute("aria-pressed", String(tb.id === activeTab)); });
 
-        if (activeTab === "overview") {
+        if (activeTab === "mission") {
+          var mPanel = el("section", "panel mission-lens-panel");
+          var mHead = el("div", "board-panel-head");
+          var mTitleWrap = el("div", "");
+          mTitleWrap.appendChild(el("h2", "section-title", "Live Mission"));
+          mTitleWrap.appendChild(el("p", "muted-text", "Tier-1 declarative snapshot rendered locally with zero login wall and zero third-party scripts."));
+          mHead.appendChild(mTitleWrap);
+          if (hasLens) {
+            mHead.appendChild(badge(String(swarm.lens.lens_kind), "coral"));
+          }
+          mPanel.appendChild(mHead);
+
+          var lensHost = el("div", "mission-lens-host");
+          lensHost.appendChild(el("p", "muted-text", "Loading live mission lens…"));
+          mPanel.appendChild(lensHost);
+
+          var joinTargetSlug = swarm.slug || swarm.repo_full_name || slug;
+          var joinCmdLocal = "cns hub join " + joinTargetSlug + " && cns ui";
+          var ctaBox = el("div", "mission-cta-box");
+          var ctaHead = el("div", "mission-cta-head");
+          ctaHead.appendChild(el("strong", "", "Inspect Locally / Join Swarm"));
+          ctaHead.appendChild(badge("Read-only public view · Full write controls locally", "claimed"));
+          ctaBox.appendChild(ctaHead);
+          var ctaRow = el("div", "board-cmd-row");
+          ctaRow.appendChild(el("pre", "cmd-block", joinCmdLocal));
+          var ctaActions = el("div", "mission-cta-actions");
+          var copyMissionBtn = el("button", "btn-outline btn-sm", "Copy Command");
+          copyMissionBtn.type = "button";
+          copyMissionBtn.addEventListener("click", function () {
+            copyText(joinCmdLocal, copyMissionBtn, "Copy Command");
+          });
+          ctaActions.appendChild(copyMissionBtn);
+          var ctaJoinBtn = el("button", "btn-primary btn-sm", "Join Swarm");
+          ctaJoinBtn.type = "button";
+          ctaJoinBtn.addEventListener("click", function () { openJoinDrawer(swarm, { beat: beatHandle }); });
+          ctaActions.appendChild(ctaJoinBtn);
+          ctaRow.appendChild(ctaActions);
+          ctaBox.appendChild(ctaRow);
+          mPanel.appendChild(ctaBox);
+          tabPanel.appendChild(mPanel);
+
+          apiRequest("GET", "/api/v1/swarms/" + encodeURIComponent(swarm.slug) + "/lens").then(function (lres) {
+            if (state.routeVersion !== version || activeTab !== "mission") return;
+            clearNode(lensHost);
+            if (!lres.ok || !lres.data) {
+              var emptyMsg = lres.status === 404
+                ? "No verified mission lens snapshot has been published for this swarm yet. Stage-2 OIDC runs attach snapshots automatically via actions/cns-hub-report."
+                : "Mission lens snapshot is temporarily unavailable (HTTP " + lres.status + ").";
+              lensHost.appendChild(el("div", "empty-state", emptyMsg));
+              return;
+            }
+            if (window.CnsLensWidget && typeof window.CnsLensWidget.render === "function") {
+              window.CnsLensWidget.render(lensHost, lres.data, {
+                dir: document.documentElement.getAttribute("dir") || "ltr"
+              });
+            } else {
+              lensHost.appendChild(el("div", "empty-state", "Mission lens renderer is unavailable."));
+            }
+          }).catch(function (err) {
+            if (state.routeVersion !== version || activeTab !== "mission") return;
+            clearNode(lensHost);
+            lensHost.appendChild(el("div", "empty-state", "Failed to load live mission lens: " + err.message));
+          });
+        } else if (activeTab === "overview") {
           var prog = el("section", "panel");
           prog.appendChild(el("h2", "section-title mb-1", "Live Progress"));
           prog.appendChild(buildProgressWidget(swarm.done_card_count, (swarm.done_card_count || 0) + (swarm.ready_card_count || 0), swarm.ready_card_count));
