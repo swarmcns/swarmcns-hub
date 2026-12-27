@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Env, VerifiedOidcClaims } from "../types";
+import { getRuntimeStatus } from "../db/client";
 import { jsonWithHeaders, upsertOrClaimGitHubUser } from "../lib/auth";
+import { purgeHubEdgeCache } from "../lib/edgeCache";
+import {
+  canonicalJsonBytes,
+  verifyBatchHeatEnvelope,
+} from "../lib/batchHeat";
 import {
   buildIncrementCounterShardStatement,
   enqueueCoalesceDebounced,
 } from "../lib/counters";
+import { enqueueRollupRefreshDebounced } from "../lib/rollups";
 import { settleSubmissionCred } from "../lib/cred";
 import {
   base64Decode,
@@ -74,6 +81,7 @@ interface SwarmLookupRow {
   status: string;
   verification_oracle: string;
   evaluator_kind: string;
+  metric_direction: "maximize" | "minimize" | "pass_fail";
   locked_statement_sha256: string | null;
   pinned_workflow_sha: string | null;
   provisional_window_days: number;
@@ -686,6 +694,27 @@ async function fetchGitHubJson<T>(
   return { status: res.status, data, headers: res.headers };
 }
 
+function getBatchPinnedWorkflowSha(externalRefsJson: string, fallback: string | null): string | null {
+  try {
+    const parsed: unknown = JSON.parse(externalRefsJson);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const val = (parsed as Record<string, unknown>).batch_pinned_workflow_sha;
+      if (typeof val === "string" && HEX40_RE.test(val.trim())) {
+        return val.trim().toLowerCase();
+      }
+    }
+  } catch {
+    // Fall back to swarm.pinned_workflow_sha.
+  }
+  return fallback && HEX40_RE.test(fallback.trim()) ? fallback.trim().toLowerCase() : null;
+}
+
+const VALID_BATCH_STAGE2_EVENTS: ReadonlySet<string> = new Set([
+  "workflow_run",
+  "schedule",
+  "workflow_dispatch",
+]);
+
 function getExpectedStage1WorkflowPath(externalRefsJson: string): string | null {
   try {
     const parsed: unknown = JSON.parse(externalRefsJson);
@@ -909,6 +938,13 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
 
   try {
     const nowMs = Date.now();
+    const runtimeStatus = await getRuntimeStatus(env.DB, env.HUB_ENV, env.HUB_ORIGIN, nowMs);
+    if (runtimeStatus.flags.read_only_mode) {
+      return jsonWithHeaders(
+        { ok: false, error: "read_only_mode", message: "Hub is temporarily in read-only mode" },
+        503,
+      );
+    }
     const ipKey = request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
     const hasRateLimiter = Boolean(env.RATE_LIMITER && typeof env.RATE_LIMITER.limit === "function");
 
@@ -1002,7 +1038,7 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
     // Match slug (owner-repo or slug), repo_full_name (owner/repo), or immutable github_repo_id.
     const swarm = await env.DB.prepare(
       `SELECT id, slug, repo_full_name, github_repo_id, default_branch, status,
-              verification_oracle, evaluator_kind, locked_statement_sha256, pinned_workflow_sha,
+              verification_oracle, evaluator_kind, metric_direction, locked_statement_sha256, pinned_workflow_sha,
               provisional_window_days, external_refs_json
        FROM swarms
        WHERE slug = ? COLLATE NOCASE
@@ -1108,11 +1144,11 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
         `Stage 2 run must be in_progress (got ${stage2.data.status ?? "unknown"})`,
       );
     }
-    if (stage2.data.event !== "workflow_run") {
+    if (!VALID_BATCH_STAGE2_EVENTS.has(stage2.data.event ?? "")) {
       throw new AttestationError(
         403,
         "stage2_wrong_event",
-        "Stage 2 run event must be workflow_run",
+        "Stage 2 run event must be workflow_run, schedule, or workflow_dispatch",
       );
     }
     if (stage2.data.head_branch !== swarm.default_branch) {
@@ -1676,5 +1712,816 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
       }),
     );
     return jsonWithHeaders({ ok: false, error: "attestation_internal_error" }, 500);
+  }
+}
+
+function peekBatchHeatId(rawBytes: Uint8Array): string | null {
+  try {
+    const parsed: unknown = JSON.parse(decodeUtf8Strict(rawBytes));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rawHeatId = (parsed as Record<string, unknown>).heat_id;
+    if (typeof rawHeatId === "string" && rawHeatId.trim().length > 0 && rawHeatId.trim().length <= 128) {
+      return rawHeatId.trim();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+interface ExistingBatchHeatRow {
+  heat_id: string;
+  manifest_sha256: string;
+  swarm_id: string;
+  entry_count: number;
+  r2_manifest_key: string;
+}
+
+async function resolveOrCreateShadowUserById(
+  db: D1Database,
+  githubId: number,
+  nowMs: number,
+): Promise<{ id: string; github_id: number; handle: string; account_state: string }> {
+  const existing = await db
+    .prepare(
+      "SELECT id, github_id, handle, account_state FROM users WHERE github_id = ?",
+    )
+    .bind(githubId)
+    .first<{ id: string; github_id: number; handle: string; account_state: string }>();
+  if (existing) {
+    return existing;
+  }
+  const created = await upsertOrClaimGitHubUser(db, {
+    githubId,
+    handle: `gh-${githubId}`,
+    mode: "shadow_upsert",
+    nowMs,
+  });
+  return {
+    id: created.user.id,
+    github_id: created.user.github_id,
+    handle: created.user.handle,
+    account_state: created.user.account_state,
+  };
+}
+
+/**
+ * Tier-1 Batched PR Heat ingestion (`POST /api/v1/attestations/batch`).
+ *
+ * Verifies RS256 OIDC JWT, repo visibility, rate limit on `(repository_id, 'batch:' + heat_id)`,
+ * pinned `job_workflow_sha`, Stage 2 `workflow_run` state (`in_progress` on `default_branch`),
+ * DSSE provenance against `manifest_sha256`, domain-separated Merkle tree root + every proof,
+ * and rejects `fast_gate`, `ranked_eligible: false`, duplicate `(pr_number, commit_sha)` /
+ * `submission_id` (both within batch and against existing D1 rows), and out-of-bounds batches.
+ */
+export async function handlePostBatchAttestation(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  if (request.method !== "POST") {
+    return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+  }
+
+  try {
+    const nowMs = Date.now();
+    const runtimeStatus = await getRuntimeStatus(env.DB, env.HUB_ENV, env.HUB_ORIGIN, nowMs);
+    if (runtimeStatus.flags.read_only_mode) {
+      return jsonWithHeaders(
+        { ok: false, error: "read_only_mode", message: "Hub is temporarily in read-only mode" },
+        503,
+      );
+    }
+    const ipKey = request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
+    const hasRateLimiter = Boolean(env.RATE_LIMITER && typeof env.RATE_LIMITER.limit === "function");
+
+    // 1. Verify RS256 OIDC JWT BEFORE reading/decompressing body or charging repo/heat bucket.
+    const authHeader = request.headers.get("Authorization")?.trim() ?? "";
+    const bearerMatch = /^Bearer\s+(\S+)$/i.exec(authHeader);
+    const bearerToken = bearerMatch?.[1] ?? null;
+    if (!bearerToken) {
+      if (hasRateLimiter) {
+        const rl = await env.RATE_LIMITER.limit({ key: `attest:unauth:${ipKey}` });
+        if (!rl.success) {
+          return jsonWithHeaders({ ok: false, error: "rate_limited" }, 429);
+        }
+      }
+      throw new AttestationError(401, "missing_oidc_token", "Missing Bearer OIDC JWT");
+    }
+
+    let oidc: VerifiedOidcClaims;
+    try {
+      oidc = await verifyGitHubOidcJwt(bearerToken, env, nowMs);
+    } catch (authErr) {
+      if (authErr instanceof AttestationError && authErr.status === 401 && hasRateLimiter) {
+        const rl = await env.RATE_LIMITER.limit({ key: `attest:unauth:${ipKey}` });
+        if (!rl.success) {
+          return jsonWithHeaders({ ok: false, error: "rate_limited" }, 429);
+        }
+      }
+      throw authErr;
+    }
+
+    // 2. Enforce repo visibility policy.
+    enforceRepoVisibilityPolicy(oidc, env);
+
+    // 3. Read bounded body and rate-limit on `(repository_id, 'batch:' + heat_id)`.
+    const { rawBytes } = await readBoundedAttestationBody(request);
+    if (hasRateLimiter) {
+      const heatIdPeek = peekBatchHeatId(rawBytes);
+      const rl = await env.RATE_LIMITER.limit({
+        key: `attest:${oidc.repository_id}:batch:${heatIdPeek ?? "malformed"}`,
+      });
+      if (!rl.success) {
+        return jsonWithHeaders({ ok: false, error: "rate_limited" }, 429);
+      }
+    }
+
+    // 4. Parse JSON & verify Merkle envelope (canonical JSON, bounds 1..64, sorting, proofs, manifest_sha256).
+    let rawParsed: unknown;
+    try {
+      rawParsed = JSON.parse(decodeUtf8Strict(rawBytes));
+    } catch {
+      throw new AttestationError(400, "invalid_json", "Batch attestation body must be valid UTF-8 JSON");
+    }
+
+    const verification = await verifyBatchHeatEnvelope(rawParsed);
+    if (!verification.ok || !verification.envelope) {
+      if (verification.hasFastGate) {
+        throw new AttestationError(
+          422,
+          "fast_gate_not_ranked_eligible",
+          verification.errors[0] ?? "fast_gate or ranked_eligible=false entries rejected",
+        );
+      }
+      if (verification.hasDuplicate) {
+        throw new AttestationError(
+          409,
+          "duplicate_batch_entry",
+          verification.errors[0] ?? "Duplicate (pr_number, commit_sha) or submission_id in batch",
+        );
+      }
+      if (verification.outOfBounds) {
+        throw new AttestationError(
+          422,
+          "batch_size_out_of_bounds",
+          verification.errors[0] ?? "Batch entry count must be between 1 and 64",
+        );
+      }
+      throw new AttestationError(
+        422,
+        "invalid_batch_manifest",
+        verification.errors.join("; "),
+      );
+    }
+
+    const envelope = verification.envelope;
+
+    // 5. Look up registered swarm & enforce immutable repo_id + pinned_workflow_sha.
+    const swarm = await env.DB.prepare(
+      `SELECT id, slug, repo_full_name, github_repo_id, default_branch, status,
+              verification_oracle, evaluator_kind, metric_direction, locked_statement_sha256, pinned_workflow_sha,
+              provisional_window_days, external_refs_json
+       FROM swarms
+       WHERE slug = ? COLLATE NOCASE
+          OR repo_full_name = ? COLLATE NOCASE
+          OR github_repo_id = ?
+       ORDER BY
+         CASE
+           WHEN slug = ? COLLATE NOCASE THEN 0
+           WHEN repo_full_name = ? COLLATE NOCASE THEN 1
+           ELSE 2
+         END
+       LIMIT 1`,
+    )
+      .bind(
+        envelope.swarm_slug,
+        oidc.repository,
+        oidc.repository_id,
+        envelope.swarm_slug,
+        oidc.repository,
+      )
+      .first<SwarmLookupRow>();
+
+    if (!swarm) {
+      throw new AttestationError(404, "swarm_not_found", "Swarm is not registered on Hub");
+    }
+    if (
+      swarm.status === "moderating" ||
+      swarm.status === "paused" ||
+      swarm.status === "quarantined" ||
+      swarm.status === "removed"
+    ) {
+      throw new AttestationError(403, "swarm_unavailable", "Swarm is not accepting attestations");
+    }
+    if (swarm.github_repo_id !== null && swarm.github_repo_id !== oidc.repository_id) {
+      throw new AttestationError(
+        403,
+        "repo_id_mismatch",
+        "OIDC repository_id does not match registered swarm github_repo_id",
+      );
+    }
+    if (
+      swarm.github_repo_id === null &&
+      (swarm.repo_full_name?.toLowerCase() ?? "") !== oidc.repository.toLowerCase()
+    ) {
+      throw new AttestationError(
+        403,
+        "repo_id_mismatch",
+        "OIDC repository does not match registered swarm repo_full_name",
+      );
+    }
+    const slugLower = envelope.swarm_slug.toLowerCase();
+    const matchesSwarmSlug =
+      slugLower === swarm.slug.toLowerCase() ||
+      (swarm.repo_full_name !== null && slugLower === swarm.repo_full_name.toLowerCase());
+    if (!matchesSwarmSlug) {
+      throw new AttestationError(
+        403,
+        "swarm_slug_mismatch",
+        "Batch envelope swarm_slug does not match the registered swarm for this repository",
+      );
+    }
+    if (
+      swarm.verification_oracle === "lean4_kernel" ||
+      swarm.verification_oracle === "empirical_repro"
+    ) {
+      throw new AttestationError(
+        422,
+        "batch_oracle_unsupported",
+        `Batch heats are not enabled for '${swarm.verification_oracle}' swarms without per-entry oracle audits`,
+      );
+    }
+    const expectedBatchWorkflowSha = getBatchPinnedWorkflowSha(
+      swarm.external_refs_json,
+      swarm.pinned_workflow_sha,
+    );
+    if (
+      !expectedBatchWorkflowSha ||
+      expectedBatchWorkflowSha !== oidc.job_workflow_sha.toLowerCase()
+    ) {
+      throw new AttestationError(
+        403,
+        "unpinned_workflow_sha",
+        "OIDC job_workflow_sha does not match swarm pinned_workflow_sha",
+      );
+    }
+
+    // 6. Fast replay/conflict pre-check before spending GitHub API quota.
+    const deliveryKey = `oidc:${oidc.jti}`;
+    const existingDelivery = await env.DB.prepare(
+      "SELECT delivery_key FROM webhook_deliveries WHERE delivery_key = ?",
+    )
+      .bind(deliveryKey)
+      .first<{ delivery_key: string }>();
+    if (existingDelivery) {
+      return jsonWithHeaders({ ok: true, status: "idempotent_replay", jti: oidc.jti }, 200);
+    }
+
+    const existingHeat = await env.DB.prepare(
+      `SELECT heat_id, manifest_sha256, swarm_id, entry_count, r2_manifest_key
+       FROM batch_heats
+       WHERE heat_id = ? OR manifest_sha256 = ?
+       LIMIT 1`,
+    )
+      .bind(envelope.heat_id, envelope.manifest_sha256)
+      .first<ExistingBatchHeatRow>();
+    if (existingHeat) {
+      if (
+        existingHeat.heat_id === envelope.heat_id &&
+        existingHeat.manifest_sha256.toLowerCase() === envelope.manifest_sha256.toLowerCase()
+      ) {
+        return jsonWithHeaders(
+          {
+            ok: true,
+            status: "idempotent_replay",
+            heat_id: existingHeat.heat_id,
+            manifest_sha256: existingHeat.manifest_sha256,
+            entry_count: existingHeat.entry_count,
+          },
+          200,
+        );
+      }
+      return jsonWithHeaders(
+        { ok: false, error: "batch_heat_conflict", heat_id: existingHeat.heat_id },
+        409,
+      );
+    }
+
+    // Check against existing DB rows for duplicate submission_id or (pr_number, commit_sha).
+    const subIdsJson = JSON.stringify(envelope.entries.map((e) => e.submission_id));
+    const dupIdRow = await env.DB.prepare(
+      `SELECT id FROM submissions
+       WHERE id IN (SELECT value FROM json_each(?))
+       LIMIT 1`,
+    )
+      .bind(subIdsJson)
+      .first<{ id: string }>();
+    if (dupIdRow) {
+      return jsonWithHeaders(
+        { ok: false, error: "duplicate_submission_id", submission_id: dupIdRow.id },
+        409,
+      );
+    }
+
+    const prNumbersJson = JSON.stringify([...new Set(envelope.entries.map((e) => e.pr_number))]);
+    const existingPairsRes = await env.DB.prepare(
+      `SELECT pr_number, commit_sha FROM submissions
+       WHERE swarm_id = ?
+         AND pr_number IN (SELECT value FROM json_each(?))`,
+    )
+      .bind(swarm.id, prNumbersJson)
+      .all<{ pr_number: number; commit_sha: string }>();
+    const existingPairSet = new Set(
+      existingPairsRes.results.map((r) => `${r.pr_number}:${r.commit_sha.toLowerCase()}`),
+    );
+    for (const entry of envelope.entries) {
+      if (existingPairSet.has(`${entry.pr_number}:${entry.commit_sha.toLowerCase()}`)) {
+        return jsonWithHeaders(
+          {
+            ok: false,
+            error: "duplicate_pr_commit",
+            pr_number: entry.pr_number,
+            commit_sha: entry.commit_sha,
+          },
+          409,
+        );
+      }
+    }
+
+    // 7. Server-side GitHub API cross-checks (ONLY 2 calls per 1..64 PR batch!).
+    const ghHeaders = await resolveGitHubReaderHeaders(oidc.repository, env, nowMs);
+    const repoApi = `${GITHUB_API_BASE}/repos/${oidc.repository}`;
+
+    // 7a. Stage 2 run must be in_progress, workflow_run, on default_branch.
+    const stage2 = await fetchGitHubJson<GitHubRunResponse>(
+      `${repoApi}/actions/runs/${oidc.run_id}`,
+      ghHeaders,
+      env,
+      "github_stage2_check_failed",
+      128 * 1024,
+    );
+    if (stage2.data.status !== "in_progress") {
+      throw new AttestationError(
+        403,
+        "stage2_not_in_progress",
+        `Stage 2 run must be in_progress (got ${stage2.data.status ?? "unknown"})`,
+      );
+    }
+    if (!VALID_BATCH_STAGE2_EVENTS.has(stage2.data.event ?? "")) {
+      throw new AttestationError(
+        403,
+        "stage2_wrong_event",
+        "Stage 2 run event must be workflow_run, schedule, or workflow_dispatch",
+      );
+    }
+    if (stage2.data.head_branch !== swarm.default_branch) {
+      throw new AttestationError(
+        403,
+        "stage2_wrong_branch",
+        "Stage 2 run must execute on repository default_branch",
+      );
+    }
+
+    // 7b. DSSE provenance check against manifest_sha256.
+    const attestationsRes = await fetchGitHubJson<GitHubAttestationsResponse>(
+      `${repoApi}/attestations/sha256:${envelope.manifest_sha256}`,
+      ghHeaders,
+      env,
+      "github_attestations_check_failed",
+      512 * 1024,
+    );
+    const stage2Sha = (stage2.data.head_sha ?? oidc.sha ?? "").toLowerCase();
+    verifyDsseProvenanceBundle(attestationsRes.data, {
+      bodySha256: envelope.manifest_sha256,
+      oidcRunId: oidc.run_id,
+      headSha: stage2Sha,
+      stage2Sha,
+      jobWorkflowSha: oidc.job_workflow_sha,
+    });
+
+    // 8. Determine runner trust & submission status.
+    const liveRunnerEnv = (stage2.data.runner_environment ?? "").trim().toLowerCase();
+    const isGithubHosted =
+      oidc.runner_environment === "github-hosted" &&
+      (liveRunnerEnv === "" || liveRunnerEnv === "github-hosted");
+    const runnerEnvironment: "github-hosted" | "self-hosted" = isGithubHosted
+      ? "github-hosted"
+      : "self-hosted";
+    const evalTrust = isGithubHosted ? "ci_oidc_verified" : "unranked_self_hosted";
+
+    let submissionStatus: "verified" | "provisional" | "unranked_self_hosted";
+    let provisionalExpiresAt: number | null = null;
+    let verifiedAt: number | null = null;
+    if (!isGithubHosted) {
+      submissionStatus = "unranked_self_hosted";
+    } else if (swarm.provisional_window_days > 0) {
+      submissionStatus = "provisional";
+      provisionalExpiresAt = nowMs + swarm.provisional_window_days * DAY_MS;
+    } else {
+      submissionStatus = "verified";
+      verifiedAt = nowMs;
+    }
+
+    // 9. Resolve or create shadow_unclaimed users for every distinct author_github_id.
+    const authorUserIds = new Map<number, string>();
+    const uniqueAuthorIds = [...new Set(envelope.entries.map((e) => e.author_github_id))];
+    for (const ghId of uniqueAuthorIds) {
+      const user = await resolveOrCreateShadowUserById(env.DB, ghId, nowMs);
+      authorUserIds.set(ghId, user.id);
+    }
+
+    // 10. Snapshot pre-batch best metric per weight class before DB.batch (for accurate #1 Record Broken detection).
+    const preBatchBestByClass = new Map<string, number | null>();
+    if (submissionStatus === "verified" && swarm.metric_direction !== "pass_fail") {
+      const bestRows =
+        swarm.metric_direction === "minimize"
+          ? await env.DB.prepare(
+              `SELECT weight_class, MIN(primary_metric_value) AS best_val
+               FROM submissions
+               WHERE swarm_id = ? AND status = 'verified' AND passed = 1 AND primary_metric_value IS NOT NULL
+               GROUP BY weight_class`,
+            )
+              .bind(swarm.id)
+              .all<{ weight_class: string; best_val: number | null }>()
+          : await env.DB.prepare(
+              `SELECT weight_class, MAX(primary_metric_value) AS best_val
+               FROM submissions
+               WHERE swarm_id = ? AND status = 'verified' AND passed = 1 AND primary_metric_value IS NOT NULL
+               GROUP BY weight_class`,
+            )
+              .bind(swarm.id)
+              .all<{ weight_class: string; best_val: number | null }>();
+      for (const row of bestRows.results) {
+        preBatchBestByClass.set(row.weight_class, row.best_val);
+      }
+    }
+
+    // 11. Atomic D1 batch FIRST: webhook_deliveries + batch_heats + up to 64 submissions + counter_shards.
+    const r2ManifestKey = `batch-heats/${swarm.id}/${envelope.heat_id}/manifest.json`;
+    const canonicalManifestBytes = canonicalJsonBytes(envelope);
+    const verifiedCount =
+      submissionStatus === "verified"
+        ? envelope.entries.filter((e) => e.passed).length
+        : 0;
+
+    const batchStmts: D1PreparedStatement[] = [
+      env.DB.prepare(
+        `INSERT INTO webhook_deliveries (
+           delivery_key, source, repo_full_name, status, http_status, received_at, expires_at
+         ) VALUES (?, 'oidc_batch', ?, 'accepted', 201, ?, ?)`,
+      ).bind(deliveryKey, oidc.repository, nowMs, nowMs + WEBHOOK_DELIVERY_TTL_MS),
+      env.DB.prepare(
+        `INSERT INTO batch_heats (
+           heat_id, swarm_id, epoch_pack_id, merkle_root, manifest_sha256,
+           entry_count, runner_environment, run_id, run_attempt, r2_manifest_key, attested_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        envelope.heat_id,
+        swarm.id,
+        envelope.epoch_pack_id,
+        envelope.merkle_root,
+        envelope.manifest_sha256,
+        envelope.entry_count,
+        runnerEnvironment,
+        oidc.run_id,
+        oidc.run_attempt,
+        r2ManifestKey,
+        nowMs,
+      ),
+    ];
+
+    for (let idx = 0; idx < envelope.entries.length; idx += 1) {
+      const entry = envelope.entries[idx]!;
+      const proofRec = envelope.proofs[idx]!;
+      const userId = authorUserIds.get(entry.author_github_id)!;
+      const effectiveWeightClass = resolveVerifiedWeightClass({
+        requestedWeightClass: entry.weight_class,
+        evalWeightClass: entry.weight_class,
+        telemetryTrust: "none",
+        verifiedCostMicros: null,
+        swarmEvaluatorKind: swarm.evaluator_kind,
+      });
+      const entryStatus = entry.passed ? submissionStatus : "disqualified";
+      const entryProvisionalExp = entry.passed ? provisionalExpiresAt : null;
+      const entryVerifiedAt = entry.passed ? verifiedAt : null;
+
+      batchStmts.push(
+        env.DB.prepare(
+          `INSERT INTO submissions (
+             id, swarm_id, user_id, repo_full_name, github_repo_id, pr_number,
+             commit_sha, git_ref, workflow_ref, job_workflow_sha, runner_environment,
+             run_id, triggering_run_id, run_attempt, eval_trust, telemetry_trust,
+             verification_oracle, verdict, passed, primary_metric_value,
+             verified_cost_usd_micros, wall_clock_s, substantive_diff_lines,
+             cross_model_distinct, writer_model_family, auditor_model_family,
+             signed_commits, weight_class, rig_json, lean_audit_json,
+             replay_r2_key, r2_proof_key, proof_sha256, status,
+             provisional_expires_at, verified_at, attested_at, batch_heat_id
+           ) VALUES (
+             ?, ?, ?, ?, ?, ?,
+             ?, ?, ?, ?, ?,
+             ?, NULL, ?, ?, 'none',
+             ?, ?, ?, ?,
+             NULL, NULL, 0,
+             0, NULL, NULL,
+             0, ?, '{}', NULL,
+             NULL, ?, ?, ?,
+             ?, ?, ?, ?
+           )`,
+        ).bind(
+          entry.submission_id,
+          swarm.id,
+          userId,
+          oidc.repository,
+          oidc.repository_id,
+          entry.pr_number,
+          entry.commit_sha,
+          oidc.ref || null,
+          oidc.job_workflow_ref || null,
+          oidc.job_workflow_sha,
+          runnerEnvironment,
+          oidc.run_id,
+          oidc.run_attempt,
+          evalTrust,
+          swarm.verification_oracle,
+          entry.passed ? "pass" : "fail",
+          entry.passed ? 1 : 0,
+          entry.metric_value,
+          effectiveWeightClass,
+          r2ManifestKey,
+          proofRec.leaf_hash,
+          entryStatus,
+          entryProvisionalExp,
+          entryVerifiedAt,
+          nowMs,
+          envelope.heat_id,
+        ),
+      );
+    }
+
+    batchStmts.push(
+      buildIncrementCounterShardStatement(env.DB, {
+        entityType: "swarm",
+        entityId: swarm.id,
+        metric: "submission_count",
+        delta: envelope.entry_count,
+        shardKey: envelope.heat_id,
+        nowMs,
+      }),
+    );
+    if (verifiedCount > 0) {
+      batchStmts.push(
+        buildIncrementCounterShardStatement(env.DB, {
+          entityType: "swarm",
+          entityId: swarm.id,
+          metric: "verified_submission_count",
+          delta: verifiedCount,
+          shardKey: envelope.heat_id,
+          nowMs,
+        }),
+      );
+    }
+
+    try {
+      await env.DB.batch(batchStmts);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.includes("UNIQUE") || msg.includes("PRIMARY KEY")) {
+        const dupDelivery = await env.DB.prepare(
+          "SELECT delivery_key FROM webhook_deliveries WHERE delivery_key = ?",
+        )
+          .bind(deliveryKey)
+          .first<{ delivery_key: string }>();
+        if (dupDelivery) {
+          return jsonWithHeaders({ ok: true, status: "idempotent_replay", jti: oidc.jti }, 200);
+        }
+        const racedHeat = await env.DB.prepare(
+          `SELECT heat_id, manifest_sha256, entry_count
+           FROM batch_heats
+           WHERE heat_id = ? OR manifest_sha256 = ?
+           LIMIT 1`,
+        )
+          .bind(envelope.heat_id, envelope.manifest_sha256)
+          .first<{ heat_id: string; manifest_sha256: string; entry_count: number }>();
+        if (
+          racedHeat &&
+          racedHeat.heat_id === envelope.heat_id &&
+          racedHeat.manifest_sha256.toLowerCase() === envelope.manifest_sha256.toLowerCase()
+        ) {
+          return jsonWithHeaders(
+            {
+              ok: true,
+              status: "idempotent_replay",
+              heat_id: racedHeat.heat_id,
+              manifest_sha256: racedHeat.manifest_sha256,
+              entry_count: racedHeat.entry_count,
+            },
+            200,
+          );
+        }
+        return jsonWithHeaders(
+          { ok: false, error: "batch_heat_conflict", heat_id: racedHeat?.heat_id ?? envelope.heat_id },
+          409,
+        );
+      }
+      throw err;
+    }
+
+    // 11. Persist canonical manifest JSON in R2 ARTIFACTS strictly AFTER D1 succeeds.
+    try {
+      await env.ARTIFACTS.put(r2ManifestKey, toArrayBuffer(canonicalManifestBytes), {
+        httpMetadata: { contentType: "application/json" },
+        customMetadata: {
+          sha256: envelope.manifest_sha256,
+          merkle_root: envelope.merkle_root,
+          swarm_id: swarm.id,
+          heat_id: envelope.heat_id,
+          oidc_jti: oidc.jti,
+        },
+      });
+    } catch (r2Err) {
+      console.error(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          level: "error",
+          event: "batch_heat_r2_put_failed",
+          heat_id: envelope.heat_id,
+          error: r2Err instanceof Error ? r2Err.message : "unknown_r2_error",
+        }),
+      );
+      if (typeof env.ARTIFACTS.delete === "function") {
+        try {
+          await env.ARTIFACTS.delete(r2ManifestKey);
+        } catch {
+          // Best-effort cleanup before D1 rollback.
+        }
+      }
+      try {
+        const rollbackStmts: D1PreparedStatement[] = [
+          buildIncrementCounterShardStatement(env.DB, {
+            entityType: "swarm",
+            entityId: swarm.id,
+            metric: "submission_count",
+            delta: -envelope.entry_count,
+            shardKey: envelope.heat_id,
+            nowMs,
+          }),
+        ];
+        if (verifiedCount > 0) {
+          rollbackStmts.push(
+            buildIncrementCounterShardStatement(env.DB, {
+              entityType: "swarm",
+              entityId: swarm.id,
+              metric: "verified_submission_count",
+              delta: -verifiedCount,
+              shardKey: envelope.heat_id,
+              nowMs,
+            }),
+          );
+        }
+        rollbackStmts.push(
+          env.DB.prepare("DELETE FROM submissions WHERE batch_heat_id = ?").bind(envelope.heat_id),
+          env.DB.prepare("DELETE FROM batch_heats WHERE heat_id = ?").bind(envelope.heat_id),
+          env.DB.prepare("DELETE FROM webhook_deliveries WHERE delivery_key = ?").bind(deliveryKey),
+        );
+        await env.DB.batch(rollbackStmts);
+      } catch (rollbackErr) {
+        console.error(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            level: "error",
+            event: "batch_heat_r2_rollback_failed",
+            heat_id: envelope.heat_id,
+            error: rollbackErr instanceof Error ? rollbackErr.message : "unknown_rollback_error",
+          }),
+        );
+      }
+      throw new AttestationError(
+        503,
+        "artifact_storage_unavailable",
+        "Failed to persist batch heat manifest; please retry",
+      );
+    }
+
+    // 12. Settle Cred & detect notable results for 0-day verified passing rows.
+    let totalCredAwarded = 0;
+    const winningByClass = new Map<
+      string,
+      { submissionId: string; metric: number; previousBest: number | null }
+    >();
+    if (submissionStatus === "verified") {
+      for (const entry of envelope.entries) {
+        if (!entry.passed) continue;
+        try {
+          const settleRes = await settleSubmissionCred(env, entry.submission_id, { nowMs });
+          totalCredAwarded += settleRes.total_ranked_minted + settleRes.total_community_minted;
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              ts: new Date().toISOString(),
+              level: "error",
+              event: "batch_heat_cred_settlement_failed",
+              heat_id: envelope.heat_id,
+              submission_id: entry.submission_id,
+              error: err instanceof Error ? err.message : "unknown_error",
+            }),
+          );
+        }
+        if (swarm.metric_direction !== "pass_fail") {
+          const wc = resolveVerifiedWeightClass({
+            requestedWeightClass: entry.weight_class,
+            evalWeightClass: entry.weight_class,
+            telemetryTrust: "none",
+            verifiedCostMicros: null,
+            swarmEvaluatorKind: swarm.evaluator_kind,
+          });
+          const preBest = preBatchBestByClass.get(wc) ?? null;
+          const beatsPre =
+            preBest === null ||
+            (swarm.metric_direction === "minimize"
+              ? entry.metric_value < preBest
+              : entry.metric_value > preBest);
+          if (beatsPre) {
+            const cur = winningByClass.get(wc);
+            const beatsCur =
+              !cur ||
+              (swarm.metric_direction === "minimize"
+                ? entry.metric_value < cur.metric
+                : entry.metric_value > cur.metric);
+            if (beatsCur) {
+              winningByClass.set(wc, {
+                submissionId: entry.submission_id,
+                metric: entry.metric_value,
+                previousBest: preBest,
+              });
+            }
+          }
+        }
+      }
+      for (const winner of winningByClass.values()) {
+        try {
+          await detectAndRecordNotableResults(env, winner.submissionId, {
+            nowMs,
+            previousBestOverride: winner.previousBest,
+          });
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              ts: new Date().toISOString(),
+              level: "error",
+              event: "batch_heat_notable_detection_failed",
+              heat_id: envelope.heat_id,
+              submission_id: winner.submissionId,
+              error: err instanceof Error ? err.message : "unknown_error",
+            }),
+          );
+        }
+      }
+    }
+
+    // 13. Enqueue debounced shard coalescing & rollup refresh AFTER Cred settlement, then purge edge cache.
+    await enqueueCoalesceDebounced(env, swarm.id, nowMs);
+    await enqueueRollupRefreshDebounced(env, nowMs);
+    await purgeHubEdgeCache(env, {
+      swarmId: swarm.id,
+      slug: swarm.slug,
+      ...(swarm.repo_full_name ? { repoFullName: swarm.repo_full_name } : {}),
+    });
+
+    return jsonWithHeaders(
+      {
+        ok: true,
+        heat_id: envelope.heat_id,
+        epoch_pack_id: envelope.epoch_pack_id,
+        merkle_root: envelope.merkle_root,
+        manifest_sha256: envelope.manifest_sha256,
+        entry_count: envelope.entry_count,
+        verified_count: verifiedCount,
+        status: submissionStatus,
+        eval_trust: evalTrust,
+        runner_environment: runnerEnvironment,
+        r2_manifest_key: r2ManifestKey,
+        submission_ids: envelope.entries.map((e) => e.submission_id),
+        cred_awarded: totalCredAwarded,
+      },
+      201,
+    );
+  } catch (err) {
+    if (err instanceof AttestationError) {
+      return jsonWithHeaders(
+        { ok: false, error: err.code, message: err.message },
+        err.status,
+      );
+    }
+    const detail = err instanceof Error ? err.message : "batch_attestation_internal_error";
+    console.error(
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        level: "error",
+        event: "batch_attestation_handler_failed",
+        error: detail,
+      }),
+    );
+    return jsonWithHeaders({ ok: false, error: "batch_attestation_internal_error" }, 500);
   }
 }

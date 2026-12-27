@@ -588,6 +588,7 @@ async function handleSwarmStandings(
      INNER JOIN users u ON u.id = s.user_id
      WHERE s.swarm_id = ?
        AND s.status = 'verified'
+       AND s.passed = 1
        AND u.account_state != 'suspended'
        AND (? IS NULL OR s.weight_class = ?)
        AND (
@@ -631,6 +632,7 @@ async function handleSwarmStandings(
              INNER JOIN users u ON u.id = s.user_id
              WHERE s.swarm_id = ?
                AND s.status = 'verified'
+               AND s.passed = 1
                AND u.account_state != 'suspended'
                AND (? IS NULL OR s.weight_class = ?)
                AND (
@@ -689,6 +691,7 @@ async function handleSwarmStandings(
              INNER JOIN users u ON u.id = s.user_id
              WHERE s.swarm_id = ?
                AND s.status = 'verified'
+               AND s.passed = 1
                AND u.account_state != 'suspended'
                AND (? IS NULL OR s.weight_class = ?)
                AND (
@@ -750,6 +753,7 @@ async function handleSwarmStandings(
              INNER JOIN users u ON u.id = s.user_id
              WHERE s.swarm_id = ?
                AND s.status = 'verified'
+               AND s.passed = 1
                AND u.account_state != 'suspended'
                AND (? IS NULL OR s.weight_class = ?)
                AND (
@@ -780,6 +784,7 @@ async function handleSwarmStandings(
              INNER JOIN users u ON u.id = s.user_id
              WHERE s.swarm_id = ?
                AND s.status = 'verified'
+               AND s.passed = 1
                AND u.account_state != 'suspended'
                AND (? IS NULL OR s.weight_class = ?)
                AND (

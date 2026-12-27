@@ -8,3 +8,4 @@ coverage/
 internal/
 .cns-local/
 .cns-board/
+.miniflare-bundle/

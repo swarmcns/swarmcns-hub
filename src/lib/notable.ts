@@ -23,6 +23,8 @@ export interface NotableEnv {
 export interface DetectNotableOptions {
   nowMs?: number;
   parCostUsdMicros?: number | null;
+  /** When provided (even as null), compares #1 takeover against this pre-batch best instead of querying siblings. */
+  previousBestOverride?: number | null;
   skepticCatch?: boolean;
   botMatchOfTheDay?: boolean;
   megaSwarmShipped?: boolean;
@@ -83,9 +85,19 @@ function formatUsdFromMicros(micros: number): string {
 async function isNumberOneRecord(
   db: D1Database,
   sub: SubmissionContextRow,
+  previousBestOverride?: number | null,
 ): Promise<{ isRecord: boolean; previousBest: number | null }> {
   if (sub.primary_metric_value === null || sub.swarm_metric_direction === "pass_fail") {
     return { isRecord: false, previousBest: null };
+  }
+
+  if (previousBestOverride !== undefined) {
+    const isRecord =
+      previousBestOverride === null ||
+      (sub.swarm_metric_direction === "maximize"
+        ? sub.primary_metric_value > previousBestOverride
+        : sub.primary_metric_value < previousBestOverride);
+    return { isRecord, previousBest: previousBestOverride };
   }
 
   if (sub.swarm_metric_direction === "maximize") {
@@ -191,7 +203,7 @@ export async function detectAndRecordNotableResults(
   }> = [];
 
   // 1. #1 Record Broken takeover
-  const recordCheck = await isNumberOneRecord(env.DB, sub);
+  const recordCheck = await isNumberOneRecord(env.DB, sub, options.previousBestOverride);
   if (recordCheck.isRecord && sub.primary_metric_value !== null) {
     const metricLabel = sub.swarm_metric_name ?? "score";
     const heroDelta =

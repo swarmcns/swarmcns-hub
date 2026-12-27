@@ -114,6 +114,7 @@ export async function handleUsersRoute(
      INNER JOIN swarms w ON w.id = s.swarm_id
      WHERE s.user_id = ?
        AND s.status = 'verified'
+       AND s.passed = 1
        AND w.status NOT IN ('moderating', 'quarantined', 'removed')
      ORDER BY COALESCE(s.verified_at, s.attested_at) DESC
      LIMIT 20`,

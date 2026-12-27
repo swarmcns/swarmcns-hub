@@ -27,7 +27,14 @@ import { runProvisionalGraduationCron } from "./lib/provisional";
 import { refreshAllRollups } from "./lib/rollups";
 import { runBiweeklyRotationCron, runHeroHealthGuard } from "./lib/rotation";
 import { handleAdminRoute } from "./routes/admin";
-import { handlePostAttestation } from "./routes/attestations";
+import {
+  handlePostAttestation,
+  handlePostBatchAttestation,
+} from "./routes/attestations";
+import {
+  handleGetFederatedQuorum,
+  handlePostFederatedAttestation,
+} from "./lib/federatedQuorum";
 import { handleBroadcastsRoute } from "./routes/broadcasts";
 import { handleChallengesRoute } from "./routes/challenges";
 import { handleLeaderboardRoute } from "./routes/leaderboards";
@@ -79,6 +86,19 @@ async function handleApiRequest(request: Request, env: Env, pathname: string): P
 
   if (pathname === "/api/v1/attestations") {
     return handlePostAttestation(request, env);
+  }
+
+  if (pathname === "/api/v1/attestations/batch") {
+    return handlePostBatchAttestation(request, env);
+  }
+
+  if (pathname === "/api/v1/attestations/federated") {
+    return handlePostFederatedAttestation(request, env);
+  }
+
+  if (pathname.startsWith("/api/v1/attestations/federated/")) {
+    const rawDigest = pathname.slice("/api/v1/attestations/federated/".length);
+    return handleGetFederatedQuorum(request, env, rawDigest);
   }
 
   if (pathname.startsWith("/api/v1/replays/")) {

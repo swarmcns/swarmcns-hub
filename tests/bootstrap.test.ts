@@ -43,6 +43,10 @@ const EXPECTED_TABLES = [
   "abuse_steward_holds",
   "swarms_fts",
   "users_fts",
+  // Wave 3 batched heats & federated quorum tables (migrations/0004_wave3_batch_heats_and_quorum.sql)
+  "batch_heats",
+  "federated_operators",
+  "federated_quorum_votes",
 ];
 
 const COMPOSITE_INDEX_CHECKS: Array<{ index: string; sql: string }> = [
@@ -176,6 +180,47 @@ const COMPOSITE_INDEX_CHECKS: Array<{ index: string; sql: string }> = [
     index: "idx_users_lb_nonsusp_host",
     sql: "SELECT id FROM users WHERE is_par_bot = 0 AND account_state != 'suspended' ORDER BY host_cred DESC, id ASC LIMIT 50",
   },
+  // Wave 3 batched heats & federated quorum indexes (migrations/0004_wave3_batch_heats_and_quorum.sql)
+  {
+    index: "idx_batch_heats_swarm_attested",
+    sql: "SELECT heat_id FROM batch_heats WHERE swarm_id = 'sw1' ORDER BY attested_at DESC LIMIT 20",
+  },
+  {
+    index: "idx_batch_heats_swarm_epoch",
+    sql: "SELECT heat_id FROM batch_heats WHERE swarm_id = 'sw1' AND epoch_pack_id = 'E01' ORDER BY attested_at DESC LIMIT 20",
+  },
+  {
+    index: "idx_batch_heats_merkle",
+    sql: "SELECT heat_id FROM batch_heats WHERE merkle_root = 'abc'",
+  },
+  {
+    index: "idx_fed_ops_status",
+    sql: "SELECT operator_id FROM federated_operators WHERE status = 'active' ORDER BY operator_id ASC LIMIT 50",
+  },
+  {
+    index: "idx_fed_quorum_digest_state",
+    sql: "SELECT operator_id, verdict FROM federated_quorum_votes WHERE submission_digest = 'abc' AND quorum_state = 'pending'",
+  },
+  {
+    index: "idx_fed_quorum_swarm_created",
+    sql: "SELECT submission_digest FROM federated_quorum_votes WHERE swarm_id = 'sw1' ORDER BY created_at DESC LIMIT 50",
+  },
+  {
+    index: "idx_fed_quorum_operator_created",
+    sql: "SELECT submission_digest FROM federated_quorum_votes WHERE operator_id = 'op1' ORDER BY created_at DESC LIMIT 50",
+  },
+  {
+    index: "idx_fed_quorum_attestation",
+    sql: "SELECT submission_digest FROM federated_quorum_votes WHERE attestation_sha256 = 'abc'",
+  },
+  {
+    index: "idx_sub_batch_heat",
+    sql: "SELECT id FROM submissions WHERE batch_heat_id = 'heat-1'",
+  },
+  {
+    index: "idx_sub_swarm_pr_commit",
+    sql: "SELECT id FROM submissions WHERE swarm_id = 'sw1' AND pr_number = 1 AND commit_sha = 'abc'",
+  },
 ];
 
 describe("swarmcns-hub bootstrap (real Miniflare D1 + R2)", () => {
@@ -238,6 +283,7 @@ describe("swarmcns-hub bootstrap (real Miniflare D1 + R2)", () => {
     expect(applied).toContain("0001_init.sql");
     expect(applied).toContain("0002_wave1_indexes_and_uniqueness.sql");
     expect(applied).toContain("0003_wave2_hyperscale_counters_fts5.sql");
+    expect(applied).toContain("0004_wave3_batch_heats_and_quorum.sql");
   });
 
   afterAll(async () => {

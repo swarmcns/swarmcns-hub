@@ -52,9 +52,9 @@ export async function invalidateRollupWatermarks(
   }
 }
 
-async function enqueueRollupRefreshDebounced(
+export async function enqueueRollupRefreshDebounced(
   env: RollupEnv | undefined,
-  nowMs: number,
+  nowMs: number = Date.now(),
 ): Promise<boolean> {
   if (!env?.HUB_SYNC_QUEUE || typeof env.HUB_SYNC_QUEUE.send !== "function") {
     return false;
@@ -336,7 +336,8 @@ async function readRigSourceWatermark(
        INNER JOIN swarms w ON w.id = s.swarm_id
        INNER JOIN users u ON u.id = s.user_id
        WHERE s.status = 'verified'
-         AND s.eval_trust = 'ci_oidc_verified'
+         AND s.passed = 1
+         AND s.eval_trust IN ('ci_oidc_verified', 'federated_attested')
          AND u.account_state != 'suspended'
          AND u.is_par_bot = 0
          AND w.status NOT IN ('moderating', 'quarantined', 'removed')`,
@@ -537,7 +538,8 @@ async function runRefreshRigRollups(
          INNER JOIN users u ON u.id = s.user_id
          WHERE s.id > ?
            AND s.status = 'verified'
-           AND s.eval_trust = 'ci_oidc_verified'
+           AND s.passed = 1
+           AND s.eval_trust IN ('ci_oidc_verified', 'federated_attested')
            AND u.account_state != 'suspended'
            AND u.is_par_bot = 0
            AND w.status NOT IN ('moderating', 'quarantined', 'removed')

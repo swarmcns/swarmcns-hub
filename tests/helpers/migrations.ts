@@ -81,8 +81,9 @@ export async function applyAllMigrations(db: D1Database, repoRoot: string): Prom
   const files = listMigrationFiles(repoRoot);
   for (const name of files) {
     const sql = fs.readFileSync(path.join(migrationsDir, name), "utf8");
-    for (const stmt of splitSqlStatements(sql)) {
-      await db.prepare(stmt).run();
+    const stmts = splitSqlStatements(sql).map((stmt) => db.prepare(stmt));
+    if (stmts.length > 0) {
+      await db.batch(stmts);
     }
   }
   await db.prepare("PRAGMA foreign_keys = ON").run();

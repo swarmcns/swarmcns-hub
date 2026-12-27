@@ -1058,7 +1058,8 @@ export async function runProvisionalGraduationCron(
       `SELECT id, swarm_id
        FROM submissions
        WHERE id IN (SELECT value FROM json_each(?))
-         AND status = 'verified'`,
+         AND status = 'verified'
+         AND passed = 1`,
     )
       .bind(JSON.stringify(strandedIds))
       .all<{ id: string; swarm_id: string }>();
@@ -1098,6 +1099,7 @@ export async function runProvisionalGraduationCron(
                verified_at = ?
            WHERE id = ?
              AND status = 'provisional'
+             AND passed = 1
              AND provisional_expires_at <= ?
              AND NOT EXISTS (
                SELECT 1 FROM provisional_challenges

@@ -617,7 +617,7 @@ async function computeRebuiltRigBadges(
   const rows = await db
     .prepare(
       `SELECT rig_json FROM submissions
-       WHERE user_id = ? AND status = 'verified' AND eval_trust = 'ci_oidc_verified'
+       WHERE user_id = ? AND status = 'verified' AND eval_trust IN ('ci_oidc_verified', 'federated_attested')
        ORDER BY attested_at DESC
        LIMIT 50`,
     )
@@ -699,7 +699,11 @@ export async function settleSubmissionCred(
       total_community_minted: 0,
     };
   }
-  if (sub.eval_trust !== "ci_oidc_verified" || sub.runner_environment !== "github-hosted") {
+  const isTrustedOidc =
+    sub.eval_trust === "ci_oidc_verified" && sub.runner_environment === "github-hosted";
+  const isTrustedFederated =
+    sub.eval_trust === "federated_attested" && sub.runner_environment === "federated";
+  if (!isTrustedOidc && !isTrustedFederated) {
     return {
       ok: true,
       submission_id: sub.id,

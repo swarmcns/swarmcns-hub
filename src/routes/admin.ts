@@ -13,6 +13,10 @@
  *   - POST /api/v1/admin/bounties/:id/verify-sponsor          (`admin:full`)
  *   - POST /api/v1/admin/broadcasts/:id/decision              (`steward:moderate`)
  *   - POST / PUT /api/v1/admin/flags/:key                     (`admin:full`)
+ *   - POST /api/v1/admin/og/rerender                          (`admin:full`)
+ *   - GET  /api/v1/admin/federated-operators                  (`ops:read`)
+ *   - POST /api/v1/admin/federated-operators                  (`admin:full`)
+ *   - POST /api/v1/admin/federated-operators/:id/revoke       (`admin:full`)
  */
 
 import type { Env } from "../types";
@@ -31,6 +35,11 @@ import {
   verifySponsorBounty,
 } from "../lib/adminControl";
 import { jsonWithHeaders } from "../lib/auth";
+import {
+  listFederatedOperators,
+  registerFederatedOperator,
+  revokeFederatedOperator,
+} from "../lib/federatedQuorum";
 
 const MAX_ADMIN_BODY_BYTES = 32 * 1024;
 
@@ -380,6 +389,63 @@ export async function handleAdminRoute(
       }
     }
     return jsonWithHeaders({ ok: true, enqueued: ids.length, ids }, 200, "no-store");
+  }
+
+  // 12. GET / POST /api/v1/admin/federated-operators
+  if (segments.length === 1 && segments[0] === "federated-operators") {
+    if (request.method === "GET" || request.method === "HEAD") {
+      const auth = await authenticateAdminRequest(request, env, rawBody, {
+        requiredScope: "ops:read",
+        nowMs,
+      });
+      if (!auth.ok) return auth.response;
+
+      const res = await listFederatedOperators(env);
+      return jsonWithHeaders(res, 200, "no-store");
+    }
+    if (request.method === "POST") {
+      const auth = await authenticateAdminRequest(request, env, rawBody, {
+        requiredScope: "admin:full",
+        nowMs,
+      });
+      if (!auth.ok) return auth.response;
+
+      const json = parseJsonObjectText(rawBody);
+      if (!json.ok) return json.response;
+
+      const res = await registerFederatedOperator(env, auth.principal, json.data, nowMs);
+      if (!res.ok) {
+        return jsonWithHeaders({ ok: false, error: res.error }, res.status);
+      }
+      return jsonWithHeaders(res, 201, "no-store");
+    }
+    return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+  }
+
+  // 13. POST /api/v1/admin/federated-operators/:id/revoke
+  if (
+    segments.length === 3 &&
+    segments[0] === "federated-operators" &&
+    segments[2] === "revoke" &&
+    segments[1]
+  ) {
+    if (request.method !== "POST") {
+      return jsonWithHeaders({ ok: false, error: "method_not_allowed" }, 405);
+    }
+    const auth = await authenticateAdminRequest(request, env, rawBody, {
+      requiredScope: "admin:full",
+      nowMs,
+    });
+    if (!auth.ok) return auth.response;
+
+    const json = parseJsonObjectText(rawBody);
+    if (!json.ok) return json.response;
+
+    const res = await revokeFederatedOperator(env, auth.principal, segments[1], json.data, nowMs);
+    if (!res.ok) {
+      return jsonWithHeaders({ ok: false, error: res.error }, res.status);
+    }
+    return jsonWithHeaders(res, 200, "no-store");
   }
 
   return jsonWithHeaders({ ok: false, error: "not_found", path: pathname }, 404);
