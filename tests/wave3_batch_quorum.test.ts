@@ -321,12 +321,12 @@ describe("EPIC 066 Wave 3 — v1.2.0 Batched Heats & Federated 2-of-3 Quorum", (
     if (mf) await mf.dispose();
   });
 
-  it("reports HUB_VERSION 1.2.0 in /api/v1/health", async () => {
-    expect(HUB_VERSION).toBe("1.2.0");
+  it("reports HUB_VERSION 1.3.0 in /api/v1/health", async () => {
+    expect(HUB_VERSION).toBe("1.3.0");
     const res = await mf.dispatchFetch(`${HUB_ORIGIN}/api/v1/health`);
     expect(res.status).toBe(200);
     const json = (await res.json()) as { version: string };
-    expect(json.version).toBe("1.2.0");
+    expect(json.version).toBe("1.3.0");
   });
 
   it("migration 0004 preserves existing rows, elo_version, FK integrity, and widens CHECK constraints", async () => {

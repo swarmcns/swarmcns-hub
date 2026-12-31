@@ -12,6 +12,14 @@ import { readEffectiveSwarmCounters } from "./counters";
 import { base64Decode, decodeUtf8Strict } from "./crypto";
 import { purgeHubEdgeCache } from "./edgeCache";
 import { hubFetch, readResponseJsonBounded } from "./hubFetch";
+import {
+  type MicroSwarmRubric,
+  type TopologyPreset,
+  MicroSwarmMetaError,
+  safeParseMicroSwarmRubricJson,
+  validateMicroSwarmRubric,
+  validateTopologyPreset,
+} from "./microSwarmMeta";
 import { invalidateRollupWatermarks } from "./rollups";
 
 const GITHUB_API_BASE = "https://api.github.com";
@@ -110,6 +118,8 @@ export interface HubManifest {
   cns_min_version?: string;
   tags: string[];
   weight_classes: string[];
+  topology_preset?: TopologyPreset;
+  micro_swarm_rubric?: MicroSwarmRubric;
 }
 
 export interface GitTreeEntry {
@@ -453,6 +463,7 @@ export function parseHubYaml(yamlText: string): HubManifest {
   const nestedScalars = new Map<string, string>();
   const lists = new Map<string, string[]>();
   const sectionStack: Array<{ indent: number; key: string }> = [];
+  const rubricUnknownKeys: string[] = [];
   let activeListKey: string | null = null;
   let activeListIndent = -1;
 
@@ -494,6 +505,14 @@ export function parseHubYaml(yamlText: string): HubManifest {
 
     const key = trimmed.slice(0, colonIdx).trim();
     if (!isSafeYamlKey(key)) {
+      if (
+        sectionStack[0]?.key === "micro_swarm_rubric" &&
+        key !== "__proto__" &&
+        key !== "constructor" &&
+        key !== "prototype"
+      ) {
+        rubricUnknownKeys.push(key);
+      }
       activeListKey = null;
       activeListIndent = -1;
       continue;
@@ -545,6 +564,11 @@ export function parseHubYaml(yamlText: string): HubManifest {
     tags: lists.get("tags") ?? [],
     weight_classes: lists.get("weight_classes") ?? [],
   };
+
+  // Kill-switch ALWAYS wins: never let invalid/future optional metadata block hub_opt_in: false.
+  if (!hub_opt_in) {
+    return manifest;
+  }
 
   const assignDirect = (
     key: "slug" | "title" | "summary" | "mode" | "status",
@@ -636,6 +660,60 @@ export function parseHubYaml(yamlText: string): HubManifest {
   const contRaw = scalars.get("continuous_frontier")?.toLowerCase();
   if (contRaw === "true" || contRaw === "false") {
     manifest.continuous_frontier = contRaw === "true";
+  }
+
+  // Hub v1.3 optional topology_preset (strict validation; rejects unknown presets)
+  if (scalars.has("topology_preset") || (lists.has("topology_preset") && !scalars.has("topology_preset"))) {
+    const rawPreset = scalars.get("topology_preset") ?? "";
+    const validatedPreset = validateTopologyPreset(rawPreset);
+    if (validatedPreset !== null) {
+      manifest.topology_preset = validatedPreset;
+    }
+  }
+
+  // Hub v1.3 optional micro_swarm_rubric nested block (strict validation; rejects scalar form, advisory_only: false, out-of-range caps, unknown keys)
+  if (scalars.has("micro_swarm_rubric")) {
+    throw new MicroSwarmMetaError(
+      422,
+      "invalid_micro_swarm_rubric",
+      "micro_swarm_rubric must be an object",
+    );
+  }
+  if (rubricUnknownKeys.length > 0) {
+    throw new MicroSwarmMetaError(
+      422,
+      "invalid_micro_swarm_rubric",
+      `Unknown key '${rubricUnknownKeys[0]}' in micro_swarm_rubric`,
+    );
+  }
+  const rubricPrefix = "micro_swarm_rubric.";
+  let hasRubricSection = lists.has("micro_swarm_rubric");
+  const rubricRaw: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const [k, v] of nestedScalars.entries()) {
+    if (!k.startsWith(rubricPrefix)) continue;
+    hasRubricSection = true;
+    const subKey = k.slice(rubricPrefix.length);
+    if (subKey === "advisory_only") {
+      const lowered = v.toLowerCase();
+      rubricRaw.advisory_only = lowered === "true" ? true : lowered === "false" ? false : v;
+    } else if (subKey === "max_usd_per_burst") {
+      const num = Number(v);
+      rubricRaw.max_usd_per_burst = v.length > 0 && Number.isFinite(num) ? num : v;
+    } else {
+      rubricRaw[subKey] = v;
+    }
+  }
+  for (const [k, v] of lists.entries()) {
+    if (!k.startsWith(rubricPrefix)) continue;
+    hasRubricSection = true;
+    const subKey = k.slice(rubricPrefix.length);
+    rubricRaw[subKey] = v;
+  }
+  if (hasRubricSection) {
+    const validatedRubric = validateMicroSwarmRubric(rubricRaw);
+    if (validatedRubric !== null) {
+      manifest.micro_swarm_rubric = validatedRubric;
+    }
   }
 
   return manifest;
@@ -810,7 +888,15 @@ export async function verifyRepoManifest(
     return { ok: false, reason: code, defaultBranch };
   }
 
-  const manifest = parseHubYaml(rawContent);
+  let manifest: HubManifest;
+  try {
+    manifest = parseHubYaml(rawContent);
+  } catch (err) {
+    if (err instanceof MicroSwarmMetaError) {
+      return { ok: false, reason: err.code, defaultBranch };
+    }
+    throw err;
+  }
   const etag = yamlRes.headers.get("ETag");
 
   if (!manifest.hub_opt_in) {
@@ -1373,6 +1459,7 @@ export async function runLayerBClassifier(
     title: string;
     summary: string;
     readmeSnippet?: string;
+    rubricCriteria?: string[];
     repoFullName?: string | null;
   },
   options?: {
@@ -1444,6 +1531,9 @@ export async function runLayerBClassifier(
     `repo: ${input.repoFullName ?? "(idea proposal — no repo yet)"}`,
     `title: ${input.title}`,
     `summary: ${input.summary}`,
+    input.rubricCriteria && input.rubricCriteria.length > 0
+      ? `micro_swarm_rubric_criteria:\n${input.rubricCriteria.map((c) => `- ${c}`).join("\n")}`
+      : "",
     input.readmeSnippet ? `readme:\n${input.readmeSnippet}` : "",
   ]
     .filter((s) => s.length > 0)
@@ -1560,7 +1650,7 @@ export async function retryLayerBModeration(
 ): Promise<RetryLayerBResult> {
   const swarm = await env.DB.prepare(
     `SELECT id, slug, repo_full_name, title, summary, status, editorial_lane,
-            vote_count, verified_scan_sha
+            vote_count, verified_scan_sha, micro_swarm_rubric_json
      FROM swarms
      WHERE id = ?`,
   )
@@ -1575,17 +1665,23 @@ export async function retryLayerBModeration(
       editorial_lane: string;
       vote_count: number;
       verified_scan_sha: string | null;
+      micro_swarm_rubric_json: string | null;
     }>();
 
   if (!swarm || swarm.status === "removed" || swarm.status === "paused" || swarm.status === "quarantined") {
     return { action: "ack", attempt };
   }
 
-  const layerB = await runLayerBClassifier(env, {
+  const parsedRubric = safeParseMicroSwarmRubricJson(swarm.micro_swarm_rubric_json);
+  const retryInput: Parameters<typeof runLayerBClassifier>[1] = {
     title: swarm.title,
     summary: swarm.summary,
     repoFullName: swarm.repo_full_name,
-  });
+  };
+  if (parsedRubric && parsedRubric.criteria.length > 0) {
+    retryInput.rubricCriteria = parsedRubric.criteria;
+  }
+  const layerB = await runLayerBClassifier(env, retryInput);
 
   if (layerB.transientError && attempt < LAYER_B_MAX_RETRIES) {
     const requeued = await enqueueLayerBRetry(env, swarm.id, attempt, nowMs);

@@ -57,6 +57,15 @@ import {
   getActiveBudgetCeilingBlock,
 } from "../lib/spendGuard";
 import {
+  type MicroSwarmRubric,
+  type TopologyPreset,
+  MicroSwarmMetaError,
+  safeParseMicroSwarmRubricJson,
+  safeParseMicroSwarmTelemetryJson,
+  validateMicroSwarmRubric,
+  validateTopologyPreset,
+} from "../lib/microSwarmMeta";
+import {
   LensValidationError,
   readBoundedLensRequestBody,
   serveCachedLensResponse,
@@ -170,6 +179,9 @@ interface SwarmPublicRow {
   sparkline_json: string | null;
   gap_count: number;
   lens_updated_at: number | null;
+  topology_preset: string | null;
+  micro_swarm_rubric_json: string | null;
+  micro_swarm_telemetry_json: string | null;
 }
 
 interface PublicModLogRow {
@@ -277,6 +289,9 @@ function toPublicSwarm(row: SwarmPublicRow): Record<string, unknown> {
           updated_at: row.lens_updated_at ?? null,
         }
       : null,
+    topology_preset: row.topology_preset ?? null,
+    micro_swarm_rubric: safeParseMicroSwarmRubricJson(row.micro_swarm_rubric_json),
+    micro_swarm_telemetry: safeParseMicroSwarmTelemetryJson(row.micro_swarm_telemetry_json),
   };
 }
 
@@ -343,7 +358,8 @@ async function findSwarmByIdOrKey(
               bounty_usd_cents, vote_count, ready_card_count, done_card_count,
               submission_count, verified_submission_count, github_stars, tags_json,
               duel_closes_at, creator_user_id, created_at, updated_at, synced_at,
-              lens_kind, headline_value, headline_label, sparkline_json, gap_count, lens_updated_at
+              lens_kind, headline_value, headline_label, sparkline_json, gap_count, lens_updated_at,
+              topology_preset, micro_swarm_rubric_json, micro_swarm_telemetry_json
        FROM swarms
        WHERE id = ? OR slug = ? COLLATE NOCASE OR repo_full_name = ? COLLATE NOCASE
        LIMIT 1`,
@@ -389,7 +405,8 @@ const SWARM_SELECT_COLS = `id, slug, repo_full_name, github_repo_id, default_bra
   bounty_usd_cents, vote_count, ready_card_count, done_card_count,
   submission_count, verified_submission_count, github_stars, tags_json,
   duel_closes_at, creator_user_id, created_at, updated_at, synced_at,
-  lens_kind, headline_value, headline_label, sparkline_json, gap_count, lens_updated_at`;
+  lens_kind, headline_value, headline_label, sparkline_json, gap_count, lens_updated_at,
+  topology_preset, micro_swarm_rubric_json, micro_swarm_telemetry_json`;
 
 const SWARM_PUBLIC_FILTER_WHERE = `status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
   AND (? IS NULL OR status = ?)
@@ -406,7 +423,8 @@ const SWARM_FTS_SELECT_COLS = `s.id, s.slug, s.repo_full_name, s.github_repo_id,
   s.bounty_usd_cents, s.vote_count, s.ready_card_count, s.done_card_count,
   s.submission_count, s.verified_submission_count, s.github_stars, s.tags_json,
   s.duel_closes_at, s.creator_user_id, s.created_at, s.updated_at, s.synced_at,
-  s.lens_kind, s.headline_value, s.headline_label, s.sparkline_json, s.gap_count, s.lens_updated_at`;
+  s.lens_kind, s.headline_value, s.headline_label, s.sparkline_json, s.gap_count, s.lens_updated_at,
+  s.topology_preset, s.micro_swarm_rubric_json, s.micro_swarm_telemetry_json`;
 
 const SWARM_FTS_FILTER_WHERE = `s.status IN ('active', 'judging', 'provisional', 'proposed', 'needs_host', 'completed', 'resolved_externally')
   AND (? IS NULL OR s.status = ?)
@@ -1011,6 +1029,19 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
     }
   }
 
+  // Optional Hub v1.3 topology_preset and advisory-only micro_swarm_rubric validation.
+  let topologyPreset: TopologyPreset | null = null;
+  let microSwarmRubric: MicroSwarmRubric | null = null;
+  try {
+    topologyPreset = validateTopologyPreset(body.topology_preset);
+    microSwarmRubric = validateMicroSwarmRubric(body.micro_swarm_rubric);
+  } catch (err) {
+    if (err instanceof MicroSwarmMetaError) {
+      return jsonWithHeaders({ ok: false, error: err.code, message: err.message }, err.status);
+    }
+    throw err;
+  }
+
   const nowMs = Date.now();
   let title = typeof body.title === "string" ? body.title.trim().slice(0, 120) : "";
   let summary = typeof body.summary === "string" ? body.summary.trim().slice(0, 1000) : "";
@@ -1089,6 +1120,9 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
     if (m.locked_statement_sha256) lockedStatementSha256 = m.locked_statement_sha256;
     if (m.provisional_window_days !== undefined) provisionalWindowDays = m.provisional_window_days;
     if (m.continuous_frontier !== undefined) continuousFrontier = m.continuous_frontier ? 1 : 0;
+    // Path A is authoritative from default-branch cns/hub.yaml; never allow HTTP body overrides.
+    topologyPreset = m.topology_preset ?? null;
+    microSwarmRubric = m.micro_swarm_rubric ?? null;
     if (m.tags.length > 0 && tags.length === 0) tags = m.tags.slice(0, 10);
     if (m.weight_classes.length > 0) {
       const validW = m.weight_classes.filter((w) => VALID_WEIGHT_CLASSES.has(w));
@@ -1123,6 +1157,9 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
     const textFindings = [
       ...scanTextForHazards("title", title),
       ...scanTextForHazards("summary", summary),
+      ...(microSwarmRubric?.criteria ?? []).flatMap((criterion) =>
+        scanTextForHazards("micro_swarm_rubric.criteria", criterion),
+      ),
     ];
     if (textFindings.some((f) => f.severity === "block")) {
       return jsonWithHeaders(
@@ -1164,6 +1201,9 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
     summary,
     repoFullName: repoRaw,
   };
+  if (microSwarmRubric && microSwarmRubric.criteria.length > 0) {
+    classifierInput.rubricCriteria = microSwarmRubric.criteria;
+  }
   if (readmeSnippet !== undefined) classifierInput.readmeSnippet = readmeSnippet;
   const layerB = await runLayerBClassifier(env, classifierInput, {
     actorUserId: user.id,
@@ -1202,9 +1242,10 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
              pinned_workflow_sha, continuous_frontier, provisional_window_days,
              trust_tier, weight_classes_json, creator_user_id, verified_scan_sha, cns_min_version,
              has_bounty, bounty_usd_cents, github_stars, github_etag, tags_json,
+             topology_preset, micro_swarm_rubric_json,
              created_at, updated_at, synced_at
            )
-           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
            WHERE (
              SELECT COUNT(*)
              FROM swarms
@@ -1240,6 +1281,8 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
           githubStars,
           githubEtag,
           JSON.stringify(tags),
+          topologyPreset,
+          microSwarmRubric ? JSON.stringify(microSwarmRubric) : null,
           nowMs,
           nowMs,
           isPathA ? nowMs : null,
@@ -1255,8 +1298,9 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
              pinned_workflow_sha, continuous_frontier, provisional_window_days,
              trust_tier, weight_classes_json, creator_user_id, verified_scan_sha, cns_min_version,
              has_bounty, bounty_usd_cents, github_stars, github_etag, tags_json,
+             topology_preset, micro_swarm_rubric_json,
              created_at, updated_at, synced_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'community', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).bind(
           swarmId,
           slugCandidate,
@@ -1285,6 +1329,8 @@ async function handleCreateSwarm(request: Request, env: Env): Promise<Response> 
           githubStars,
           githubEtag,
           JSON.stringify(tags),
+          topologyPreset,
+          microSwarmRubric ? JSON.stringify(microSwarmRubric) : null,
           nowMs,
           nowMs,
           isPathA ? nowMs : null,
@@ -2059,6 +2105,9 @@ async function handleGetSwarmStatus(env: Env, key: string): Promise<Response> {
       bounty_usd_cents: swarm.bounty_usd_cents,
       verified_scan_sha: swarm.verified_scan_sha,
       duel_closes_at: swarm.duel_closes_at,
+      topology_preset: publicSwarm.topology_preset,
+      micro_swarm_rubric: publicSwarm.micro_swarm_rubric,
+      micro_swarm_telemetry: publicSwarm.micro_swarm_telemetry,
       updated_at: swarm.updated_at,
       synced_at: swarm.synced_at,
       swarm: publicSwarm,

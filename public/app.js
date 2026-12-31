@@ -60,6 +60,19 @@
     weekly_duel_kickoff: "Duel Kickoffs"
   };
 
+  var TOPOLOGY_LABELS = {
+    peer_to_peer_groups: "Peer-to-Peer Groups",
+    hierarchical: "Hierarchical",
+    debate: "Debate",
+    relay: "Relay",
+    custom: "Custom Topology"
+  };
+
+  var MICRO_SWARM_PRIMITIVE_LABELS = {
+    duel_par: "Duel Par",
+    rubric_judge: "Rubric Judge"
+  };
+
   var VIEW_KEY_EXPLORE = "cns_hub_view_explore";
   var VIEW_KEY_DUELS = "cns_hub_view_duels";
   var VIEW_KEY_HIGHLIGHTS = "cns_hub_view_highlights";
@@ -925,6 +938,17 @@
     bracketField.appendChild(bracketSelect);
     joinDialogBody.appendChild(bracketField);
 
+    var joinTopologyLabel = swarm.topology_preset && Object.prototype.hasOwnProperty.call(TOPOLOGY_LABELS, swarm.topology_preset)
+      ? TOPOLOGY_LABELS[swarm.topology_preset]
+      : "";
+    if (joinTopologyLabel) {
+      var topoNote = "Declared coordination topology: " + joinTopologyLabel + ".";
+      if (swarm.micro_swarm_rubric && typeof swarm.micro_swarm_rubric === "object") {
+        topoNote += " Advisory micro-swarm evaluations earn 0 Cred.";
+      }
+      joinDialogBody.appendChild(el("div", "callout-info mt-1", topoNote));
+    }
+
     var sandboxWrap = el("label", "toggle-box");
     var sandboxCheck = document.createElement("input");
     sandboxCheck.type = "checkbox";
@@ -1550,6 +1574,9 @@
     if (swarm.trust_tier === "official") row.appendChild(badge("Official", "ok"));
     else if (swarm.trust_tier === "verified_oss") row.appendChild(badge("Verified OSS", "ok"));
     if (swarm.editorial_lane === "frontier_curated") row.appendChild(badge("Frontier", "purple"));
+    if (swarm.topology_preset && Object.prototype.hasOwnProperty.call(TOPOLOGY_LABELS, swarm.topology_preset)) {
+      row.appendChild(badge("Topology: " + TOPOLOGY_LABELS[swarm.topology_preset], "claimed"));
+    }
     if (swarm.status === "provisional") row.appendChild(badge("7d Provisional", "warn"));
     if (swarm.status === "resolved_externally") row.appendChild(badge("Solved Elsewhere", "warn"));
     if (swarm.status === "proposed") row.appendChild(badge("Proposed · " + (swarm.vote_count || 0) + "/25", "claimed"));
@@ -1557,6 +1584,101 @@
       row.appendChild(badge("Bounty " + formatUsdCents(swarm.bounty_usd_cents), "warn"));
     }
     return row;
+  }
+
+  function formatMicroPct(val) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return "—";
+    return val.toFixed(1) + "%";
+  }
+
+  function formatMicroInt(val) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return "0";
+    return Math.round(val).toLocaleString();
+  }
+
+  function buildMicroSwarmCard(swarm) {
+    if (!swarm || typeof swarm !== "object") return null;
+    var topoKey = typeof swarm.topology_preset === "string" && Object.prototype.hasOwnProperty.call(TOPOLOGY_LABELS, swarm.topology_preset)
+      ? swarm.topology_preset
+      : "";
+    var hasTopology = topoKey.length > 0;
+    var rubric = swarm.micro_swarm_rubric && typeof swarm.micro_swarm_rubric === "object"
+      ? swarm.micro_swarm_rubric
+      : null;
+    var telemetry = swarm.micro_swarm_telemetry && typeof swarm.micro_swarm_telemetry === "object"
+      ? swarm.micro_swarm_telemetry
+      : null;
+
+    if (!hasTopology && !rubric && !telemetry) return null;
+    if (swarm.mode !== "duel" && !rubric && !telemetry) return null;
+
+    var card = el("article", "panel micro-swarm-card mt-2");
+    var head = el("div", "micro-swarm-head");
+    var titleWrap = el("div", "");
+    titleWrap.appendChild(el("h3", "section-title", "Micro-Swarm & Topology"));
+    titleWrap.appendChild(
+      el(
+        "p",
+        "muted-text",
+        "Read-only coordination metadata and Stage-2 prefix-cache telemetry. Strictly advisory with zero Cred effect."
+      )
+    );
+    head.appendChild(titleWrap);
+
+    var badges = el("div", "badge-row");
+    if (hasTopology) {
+      badges.appendChild(badge("Topology: " + TOPOLOGY_LABELS[topoKey], "claimed"));
+    }
+    badges.appendChild(badge("Advisory Only (0 Cred)", "warn"));
+    head.appendChild(badges);
+    card.appendChild(head);
+
+    if (rubric) {
+      var rubricBox = el("div", "micro-swarm-rubric");
+      var primKey = typeof rubric.primitive === "string" && Object.prototype.hasOwnProperty.call(MICRO_SWARM_PRIMITIVE_LABELS, rubric.primitive)
+        ? rubric.primitive
+        : "rubric_judge";
+      var capVal = typeof rubric.max_usd_per_burst === "number" && Number.isFinite(rubric.max_usd_per_burst)
+        ? "$" + rubric.max_usd_per_burst.toFixed(2)
+        : "$0.25";
+      var rMeta = el("div", "badge-row");
+      rMeta.appendChild(badge("Primitive: " + MICRO_SWARM_PRIMITIVE_LABELS[primKey], "purple"));
+      rMeta.appendChild(badge("Cap: " + capVal + " / burst", ""));
+      rubricBox.appendChild(rMeta);
+
+      if (Array.isArray(rubric.criteria) && rubric.criteria.length > 0) {
+        var cLabel = el("div", "micro-swarm-label mt-1", "Advisory Rubric Criteria");
+        rubricBox.appendChild(cLabel);
+        var cList = el("ul", "micro-swarm-criteria");
+        rubric.criteria.forEach(function (item) {
+          if (typeof item === "string" && item.trim().length > 0) {
+            cList.appendChild(el("li", "", item.trim()));
+          }
+        });
+        rubricBox.appendChild(cList);
+      }
+      card.appendChild(rubricBox);
+    }
+
+    if (telemetry) {
+      var grid = el("div", "micro-swarm-metrics");
+      var metrics = [
+        { label: "Prefix-Cache Hit %", value: formatMicroPct(telemetry.prefix_cache_hit_pct) },
+        { label: "Affinity Stickiness %", value: formatMicroPct(telemetry.affinity_stickiness_pct) },
+        { label: "Prompt Tokens Saved", value: formatMicroInt(telemetry.prompt_tokens_saved) },
+        { label: "Failover Count", value: formatMicroInt(telemetry.failover_count) },
+        { label: "Burst Runs", value: formatMicroInt(telemetry.burst_runs) }
+      ];
+      metrics.forEach(function (m) {
+        var tile = el("div", "micro-swarm-stat");
+        tile.appendChild(el("span", "micro-swarm-stat-label", m.label));
+        tile.appendChild(el("span", "micro-swarm-stat-value", m.value));
+        grid.appendChild(tile);
+      });
+      card.appendChild(grid);
+    }
+
+    return card;
   }
 
   function buildMicroSparklineSvg(values) {
@@ -2983,6 +3105,11 @@
           statsRow.appendChild(badge("Stars: " + (swarm.github_stars || 0)));
           prog.appendChild(statsRow);
           tabPanel.appendChild(prog);
+
+          var microSwarmCard = buildMicroSwarmCard(swarm);
+          if (microSwarmCard) {
+            tabPanel.appendChild(microSwarmCard);
+          }
 
           // Embedded 20s HTML5 <canvas> Code-a-Bot Replay Viewer
           var showReplay = swarm.evaluator_kind === "bot_tournament" || swarm.mode === "duel";

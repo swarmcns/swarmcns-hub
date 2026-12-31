@@ -45,6 +45,11 @@ import {
   storeVerifiedLensSnapshot,
   validateHubLensPayload,
 } from "../lib/missionLens";
+import {
+  type MicroSwarmTelemetry,
+  MicroSwarmMetaError,
+  validateMicroSwarmTelemetry,
+} from "../lib/microSwarmMeta";
 
 const GITHUB_API_BASE = "https://api.github.com";
 const WEBHOOK_DELIVERY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -995,15 +1000,26 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
     const bodySha256 = await sha256Hex(rawBytes);
     const envelope = parseEnvelope(rawBytes);
 
-    // 3a. Optional Tier-1 Declarative Mission Lens snapshot (cns.hub.lens.v1, <=512 KiB).
+    // 3a. Optional Tier-1 Declarative Mission Lens snapshot (cns.hub.lens.v1, <=512 KiB)
+    //     and optional read-only micro_swarm_telemetry (advisory_only: true, 0 Cred).
     let validatedLens: ValidatedLensSnapshot | null = null;
+    let validatedMicroSwarmTelemetry: MicroSwarmTelemetry | null = null;
     try {
       const parsedRaw = JSON.parse(decodeUtf8Strict(rawBytes)) as Record<string, unknown>;
       if (parsedRaw.lens !== undefined && parsedRaw.lens !== null) {
         validatedLens = await validateHubLensPayload(parsedRaw.lens);
       }
+      if (parsedRaw.micro_swarm_telemetry !== undefined && parsedRaw.micro_swarm_telemetry !== null) {
+        validatedMicroSwarmTelemetry = validateMicroSwarmTelemetry(
+          parsedRaw.micro_swarm_telemetry,
+          { defaultUpdatedAtMs: nowMs },
+        );
+      }
     } catch (lensErr) {
       if (lensErr instanceof LensValidationError) {
+        throw new AttestationError(lensErr.status, lensErr.code, lensErr.message);
+      }
+      if (lensErr instanceof MicroSwarmMetaError) {
         throw new AttestationError(lensErr.status, lensErr.code, lensErr.message);
       }
       throw new AttestationError(422, "invalid_lens_payload", "Invalid mission lens snapshot");
@@ -1722,6 +1738,40 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
       }
     }
 
+    // 11d. Persist read-only micro_swarm_telemetry on verified passing GitHub-hosted runs ONLY.
+    //      Strictly advisory: NEVER alters Cred, passed, primary_metric_value, or submission status.
+    let microSwarmTelemetryUpdated = false;
+    if (validatedMicroSwarmTelemetry !== null && isGithubHosted && envelope.proof.passed) {
+      try {
+        const telemetryRecord: MicroSwarmTelemetry = {
+          ...validatedMicroSwarmTelemetry,
+          advisory_only: true,
+          updated_at: validatedMicroSwarmTelemetry.updated_at ?? nowMs,
+        };
+        await env.DB.prepare(
+          "UPDATE swarms SET micro_swarm_telemetry_json = ?, updated_at = ? WHERE id = ?",
+        )
+          .bind(JSON.stringify(telemetryRecord), nowMs, swarm.id)
+          .run();
+        microSwarmTelemetryUpdated = true;
+        await purgeHubEdgeCache(env, {
+          swarmId: swarm.id,
+          slug: swarm.slug,
+          ...(swarm.repo_full_name ? { repoFullName: swarm.repo_full_name } : {}),
+        });
+      } catch (telErr) {
+        console.error(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            level: "error",
+            event: "attestation_micro_swarm_telemetry_persist_failed",
+            submission_id: submissionId,
+            error: telErr instanceof Error ? telErr.message : "unknown_telemetry_error",
+          }),
+        );
+      }
+    }
+
     // 12. For 0-day verified submissions, settle Cred and emit Notable Results (+ auto-enqueue broadcasts).
     let credAwarded = 0;
     if (submissionStatus === "verified") {
@@ -1768,6 +1818,7 @@ export async function handlePostAttestation(request: Request, env: Env): Promise
         replay_r2_key: replayR2Key,
         lens_updated: lensUpdated,
         lens_r2_key: lensR2Key,
+        micro_swarm_telemetry_updated: microSwarmTelemetryUpdated,
         proof_sha256: bodySha256,
         cred_awarded: credAwarded,
       },

@@ -13,6 +13,7 @@ import type { Env, HubQueueMessage } from "../types";
 import { coalesceCounterShards } from "./counters";
 import { purgeHubEdgeCache } from "./edgeCache";
 import { getCachedGitHubAppToken } from "./githubAppAuth";
+import { MicroSwarmMetaError } from "./microSwarmMeta";
 import { hubFetch, readResponseJsonBounded } from "./hubFetch";
 import {
   applyKillSwitch,
@@ -374,7 +375,33 @@ async function syncSwarmBatchGraphql(
       continue;
     }
 
-    const manifest = parseHubYaml(yamlText);
+    let manifest: ReturnType<typeof parseHubYaml>;
+    try {
+      manifest = parseHubYaml(yamlText);
+    } catch (err) {
+      if (err instanceof MicroSwarmMetaError) {
+        console.warn(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            level: "warn",
+            event: "sync_manifest_meta_rejected",
+            swarm_id: swarm.id,
+            code: err.code,
+            error: err.message,
+          }),
+        );
+        statements.push(
+          env.DB.prepare("UPDATE swarms SET github_stars = ?, synced_at = ?, updated_at = ? WHERE id = ?").bind(
+            stars,
+            nowMs,
+            nowMs,
+            swarm.id,
+          ),
+        );
+        continue;
+      }
+      throw err;
+    }
     if (!manifest.hub_opt_in) {
       if (swarm.status !== "paused" && swarm.status !== "removed" && swarm.status !== "quarantined") {
         killSwitchIds.push({
@@ -396,9 +423,17 @@ async function syncSwarmBatchGraphql(
       continue;
     }
 
+    const topologyPreset = manifest.topology_preset ?? null;
+    const rubricJson = manifest.micro_swarm_rubric
+      ? JSON.stringify(manifest.micro_swarm_rubric)
+      : null;
     statements.push(
-      env.DB.prepare("UPDATE swarms SET github_stars = ?, synced_at = ?, updated_at = ? WHERE id = ?").bind(
+      env.DB.prepare(
+        "UPDATE swarms SET github_stars = ?, topology_preset = ?, micro_swarm_rubric_json = ?, synced_at = ?, updated_at = ? WHERE id = ?",
+      ).bind(
         stars,
+        topologyPreset,
+        rubricJson,
         nowMs,
         nowMs,
         swarm.id,
@@ -655,10 +690,14 @@ export async function syncSingleRepoRest(
   if (manifestCheck.ok) {
     const newEtag = res.headers.get("ETag") ?? manifestCheck.etag ?? swarm.github_etag;
     const stars = manifestCheck.stars ?? swarm.github_stars;
+    const topologyPreset = manifestCheck.manifest?.topology_preset ?? null;
+    const rubricJson = manifestCheck.manifest?.micro_swarm_rubric
+      ? JSON.stringify(manifestCheck.manifest.micro_swarm_rubric)
+      : null;
     await env.DB.prepare(
-      "UPDATE swarms SET github_etag = ?, github_stars = ?, synced_at = ?, updated_at = ? WHERE id = ?",
+      "UPDATE swarms SET github_etag = ?, github_stars = ?, topology_preset = ?, micro_swarm_rubric_json = ?, synced_at = ?, updated_at = ? WHERE id = ?",
     )
-      .bind(newEtag, stars, nowMs, nowMs, swarm.id)
+      .bind(newEtag, stars, topologyPreset, rubricJson, nowMs, nowMs, swarm.id)
       .run();
   }
 
@@ -784,14 +823,32 @@ export async function processSyncQueueBody(
       return { action: "ack", killSwitched: true };
     }
 
+    if (!manifestCheck.ok || !manifestCheck.manifest) {
+      console.warn(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          level: "warn",
+          event: "moderate_listing_manifest_invalid",
+          swarm_id: swarm.id,
+          reason: manifestCheck.reason ?? "manifest_verification_failed",
+        }),
+      );
+      return { action: "ack" };
+    }
+
     const scanOpts: Parameters<typeof scanRepositoryLayerA>[4] = {};
     if (resolvedToken.length > 0) scanOpts.githubToken = resolvedToken;
     const layerA = await scanRepositoryLayerA(parsed.owner, parsed.repo, swarm.default_branch, env, scanOpts);
-    const layerB = await runLayerBClassifier(env, {
+    const modClassifierInput: Parameters<typeof runLayerBClassifier>[1] = {
       title: swarm.title,
       summary: swarm.summary,
       repoFullName: swarm.repo_full_name,
-    });
+    };
+    const manifestCriteria = manifestCheck.manifest.micro_swarm_rubric?.criteria;
+    if (manifestCriteria && manifestCriteria.length > 0) {
+      modClassifierInput.rubricCriteria = manifestCriteria;
+    }
+    const layerB = await runLayerBClassifier(env, modClassifierInput);
     if (layerA.passed && layerB.transientError) {
       await enqueueLayerBRetry(env, swarm.id, 0, nowMs);
       return { action: "ack", reScanned: true };
@@ -811,9 +868,21 @@ export async function processSyncQueueBody(
       });
       await invalidateRollupWatermarks(env.DB);
     } else if (layerB.verdict === "PASS") {
-      await env.DB.prepare("UPDATE swarms SET verified_scan_sha = ?, updated_at = ? WHERE id = ?")
-        .bind(layerA.scannedSha, nowMs, swarm.id)
+      const topologyPreset = manifestCheck.manifest.topology_preset ?? null;
+      const rubricJson = manifestCheck.manifest.micro_swarm_rubric
+        ? JSON.stringify(manifestCheck.manifest.micro_swarm_rubric)
+        : null;
+      await env.DB.prepare(
+        "UPDATE swarms SET verified_scan_sha = ?, topology_preset = ?, micro_swarm_rubric_json = ?, updated_at = ? WHERE id = ?",
+      )
+        .bind(layerA.scannedSha, topologyPreset, rubricJson, nowMs, swarm.id)
         .run();
+      await purgeHubEdgeCache(env, {
+        swarmId: swarm.id,
+        slug: swarm.slug,
+        repoFullName: swarm.repo_full_name,
+      });
+      await invalidateRollupWatermarks(env.DB);
     } else {
       await env.DB.prepare(
         "UPDATE swarms SET status = 'moderating', verified_scan_sha = NULL, updated_at = ? WHERE id = ?",
