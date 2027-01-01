@@ -818,16 +818,18 @@
 
   /* ── Router ──────────────────────────────────────────────────────────── */
 
-  function updateActiveNav(pathname) {
+  function updateActiveNav(pathname, overrideNavTarget) {
     var links = document.querySelectorAll(".main-nav .nav-link");
     links.forEach(function (link) {
       var target = link.getAttribute("data-nav");
-      var active =
-        (target === "/" && (pathname === "/" || pathname.startsWith("/s/"))) ||
-        (target === "/duels" && pathname === "/duels") ||
-        (target === "/highlights" && (pathname === "/highlights" || pathname.startsWith("/h/"))) ||
-        (target === "/leaderboard" && (pathname === "/leaderboard" || pathname.startsWith("/@"))) ||
-        (target === "/propose" && pathname === "/propose");
+      var active = overrideNavTarget
+        ? target === overrideNavTarget
+        : (target === "/" && (pathname === "/" || pathname === "/explore" || pathname.startsWith("/s/"))) ||
+          (target === "/duels" && (pathname === "/duels" || pathname.startsWith("/duels/"))) ||
+          (target === "/highlights" && (pathname === "/highlights" || pathname.startsWith("/h/"))) ||
+          (target === "/leaderboard" && (pathname === "/leaderboard" || pathname.startsWith("/@"))) ||
+          (target === "/propose" && pathname === "/propose") ||
+          (target === "/about" && pathname === "/about");
       if (active) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     });
@@ -2921,6 +2923,9 @@
       }
 
       var swarm = res.data.swarm;
+      if (swarm && (swarm.duel_mode || swarm.is_duel || swarm.evaluation_mode === "duel" || swarm.swarm_type === "duel" || swarm.duel_opponent_slug)) {
+        updateActiveNav(window.location.pathname, "/duels");
+      }
       var modLog = Array.isArray(res.data.moderation_log) ? res.data.moderation_log : [];
       var bounties = Array.isArray(res.data.bounties) ? res.data.bounties : [];
       var subs = Array.isArray(res.data.recent_submissions) ? res.data.recent_submissions : [];
